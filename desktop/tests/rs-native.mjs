@@ -261,6 +261,14 @@ async function webviewLatency(samples = 90) {
     }
     return out;`, 60000, true);
 }
+const SHOTS = path.join(DESKTOP, 'tests', 'screenshots');
+/** 整屏截图（原生画面在 WebView 下面，WebView 自己的截图里看不到；锁屏时不截） */
+function shot(name) {
+  if (process.platform !== 'darwin' || screenLocked()) return;
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const r = spawnSync('screencapture', ['-x', path.join(SHOTS, `native-${name}.png`)], { encoding: 'utf8' });
+  if (r.status !== 0) log(`  截图失败：${(r.stderr || '').trim()}`);
+}
 /** 本机屏幕是否锁定（锁定时窗口不上屏：Metal 的 presentedHandler 和 rVFC 都不触发，只能跳过延迟测量） */
 function screenLocked() {
   if (process.platform !== 'darwin') return false;
@@ -360,6 +368,10 @@ async function main() {
   await connect();
   await expectSize('1280x720', '首个画面', 30000);
   assert(await isNative(), '应为原生模式（html.ppdesk-native）');
+  await C.eval('viewer', 'return 1;', 5000, true);
+  await sleep(1500);
+  shot('01-streaming');
+  log(`  呈现诊断 ${JSON.stringify((await nativeStats()).ppdeskNative.presentDiag)}`);
   const s0 = await expectNativeFrames('原生解码', 30);
   assert(/^VideoToolbox/.test(s0.decoderImplementation), '解码器应为 VideoToolbox：' + s0.decoderImplementation);
   assert(s0.ppdeskNative.codec === 'H264', '编码应为 H.264：' + s0.ppdeskNative.codec);
@@ -412,6 +424,7 @@ async function main() {
   stepLog('显示器切换到 fake-2（1920×1080），画面不中断');
   await C.eval('viewer', `document.querySelector('[data-display-id="fake-2"]').click();`);
   await expectSize('1920x1080', '切换显示器');
+  shot('02-display2');
   await expectNativeFrames('切换显示器后');
 
   stepLog('画质「流畅」（限宽 1280）→ 1280×720；「高清」→ 1920×1080');
@@ -439,6 +452,7 @@ async function main() {
   await C.eval('viewer', `window.ppdesk.setFullScreen(false);`);
   await waitFor(async () => !(await C.eval('viewer', `return await window.ppdesk.isFullScreen();`)), '退出全屏', 15000, 300);
   log(`  可绘制区域 ${d0.join('×')} → ${d1.join('×')} → 全屏 ${d2.join('×')}`);
+  shot('03-after-fullscreen');
   await expectNativeFrames('全屏切换后');
 
   stepLog('断开：被控端会话结束、控制端窗口关闭');
@@ -497,6 +511,9 @@ async function main() {
   await connect();
   await expectSize('1280x720', 'WebView 播放出画面', 30000);
   assert(!(await isNative()), 'PPDESK_VIEWER=webview 时不应是原生模式');
+  await C.eval('viewer', 'return 1;', 5000, true);
+  await sleep(1000);
+  shot('04-webview');
   await waitFor(async () => ((await pageStats()).fps >= MIN_FPS ? 1 : null), `WebView ≥${MIN_FPS}fps`, 15000, 500);
   if (!screenLocked()) {
     await C.eval('viewer', 'return 1;', 5000, true);
