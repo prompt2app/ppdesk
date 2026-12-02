@@ -1,0 +1,36 @@
+[package]
+name = "ppdesk-viewer"
+description = "PP远程原生控制端（SPEC-RS §18）：webrtc-rs 收流、组帧与 NACK/PLI、硬件解码（mac VideoToolbox）、VP8 软件解码（libvpx）、Metal 呈现、测量钩子"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ppdesk-rtc.workspace = true
+webrtc.workspace = true
+rtc.workspace = true
+bytes.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "=0.6.5", features = ["exception"] }
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSValue", "NSGeometry", "NSKeyValueCoding", "NSObject", "NSError"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-quartz-core", "objc2-core-foundation", "NSView", "NSResponder", "NSWindow", "NSGraphics"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "objc2-metal", "objc2-core-foundation", "CALayer", "CAMetalLayer", "CABase", "CATransaction"] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "MTLDevice", "MTLTexture", "MTLLibrary", "MTLRenderPipeline", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLPixelFormat", "MTLTypes", "MTLDrawable", "MTLSampler", "MTLResource", "MTLAllocation", "MTLArgument"] }
+objc2-core-foundation = "=0.3.2"
+objc2-core-media = "=0.3.2"
+objc2-core-video = "=0.3.2"
+objc2-video-toolbox = "=0.3.2"
+
+[features]
+default = ["vp8"]
+# VP8 软件解码（libvpx，BSD-3）：找不到 libvpx 时 build.rs 只给警告，运行时退成只接受 H.264（SPEC-RS §18.12）
+vp8 = []
+
+[dev-dependencies]
+ppdesk-host.workspace = true

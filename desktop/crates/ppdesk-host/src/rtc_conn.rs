@@ -8,21 +8,20 @@ use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use rtc::sansio::Protocol;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use webrtc::peer_connection::{
     configure_rtcp_reports, configure_simulcast_extension_headers, configure_twcc_receiver_only, MediaEngine, PeerConnection,
-    PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceServer, RTCPeerConnectionIceEvent,
-    RTCPeerConnectionState, SettingEngineBuilder,
+    PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    SettingEngineBuilder,
 };
 
 pub const H264_PT: u8 = 102;
 pub const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
-pub const MAX_ICE_SERVERS: usize = 16;
-pub const MAX_MESSAGE_SIZE: u32 = 256 * 1024;
+pub use ppdesk_rtc::{ice_servers, sdp_summary, MAX_ICE_SERVERS, MAX_MESSAGE_SIZE};
 /// NACK 响应的发送缓冲（包数，须为 2 的幂）：默认 1024 包在 12Mbps 时不到 1 秒，大 IDR 之后的 NACK 可能已找不到包；
 /// 4096 包约 3 秒（SPEC-RS §18.6）
 pub const NACK_BUFFER: u16 = 4096;
@@ -37,34 +36,6 @@ pub fn h264_codec() -> RTCRtpCodec {
     }
 }
 
-/// 服务器下发的 iceServers → webrtc-rs 能用的（去掉 turns: 和 transport=tcp）
-pub fn ice_servers(v: &Value) -> Vec<RTCIceServer> {
-    let mut out = vec![];
-    for s in v.as_array().into_iter().flatten().take(MAX_ICE_SERVERS) {
-        let urls: Vec<String> = match s.get("urls") {
-            Some(Value::String(u)) => vec![u.clone()],
-            Some(Value::Array(a)) => a.iter().filter_map(|u| u.as_str().map(String::from)).collect(),
-            _ => vec![],
-        };
-        let urls: Vec<String> = urls
-            .into_iter()
-            .filter(|u| {
-                let l = u.to_ascii_lowercase();
-                (l.starts_with("stun:") || l.starts_with("turn:")) && !l.contains("transport=tcp")
-            })
-            .collect();
-        if urls.is_empty() {
-            continue;
-        }
-        out.push(RTCIceServer {
-            urls,
-            username: s.get("username").and_then(|x| x.as_str()).unwrap_or("").to_owned(),
-            credential: s.get("credential").and_then(|x| x.as_str()).unwrap_or("").to_owned(),
-        });
-    }
-    out
-}
-
 /// 连接事件（PC 回调 → 会话 actor）
 pub enum PcEvent {
     State(RTCPeerConnectionState),
@@ -76,14 +47,8 @@ struct Handler(mpsc::UnboundedSender<PcEvent>);
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, ev: RTCPeerConnectionIceEvent) {
-        if let Ok(c) = ev.candidate.to_json() {
-            // 与浏览器 RTCIceCandidate.toJSON() 相同的驼峰字段
-            let _ = self.0.send(PcEvent::Candidate(json!({
-                "candidate": c.candidate,
-                "sdpMid": c.sdp_mid,
-                "sdpMLineIndex": c.sdp_mline_index,
-                "usernameFragment": c.username_fragment,
-            })));
+        if let Some(c) = ppdesk_rtc::candidate_json(&ev) {
+            let _ = self.0.send(PcEvent::Candidate(c));
         }
     }
 
@@ -142,6 +107,68 @@ impl Interceptor for KeyframeRequestInterceptor {
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
+/// 测试用的「网络丢包」：在最靠近网络的位置（NACK 响应缓冲之后）随机丢弃发出的 RTP，
+/// 原包已进 NACK 缓冲，控制端的 NACK 能把它要回来（重传包同样可能再被丢），与真实网络丢包一致。
+/// 与 [`crate::HostConfig::fake_loss`]（打包后直接丢、不可重传，测自适应码率）不同。
+pub struct NetLossInterceptor {
+    permille: u64,
+    rng: u64,
+    read_q: VecDeque<TaggedPacket>,
+    write_q: VecDeque<TaggedPacket>,
+}
+
+impl NetLossInterceptor {
+    pub fn new(loss: f64) -> NetLossInterceptor {
+        NetLossInterceptor {
+            permille: (loss.clamp(0.0, 0.5) * 1000.0).round() as u64,
+            rng: (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            read_q: VecDeque::new(),
+            write_q: VecDeque::new(),
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for NetLossInterceptor {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = rtc::shared::error::Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.read_q.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read_q.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        if matches!(msg.message.packet, Packet::Rtp(_)) && self.permille > 0 {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            if self.rng % 1000 < self.permille {
+                return Ok(());
+            }
+        }
+        self.write_q.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write_q.pop_front()
+    }
+}
+
+impl Interceptor for NetLossInterceptor {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
 /// 与 webrtc-rs 的 register_default_interceptors 相同，只是 NACK 响应缓冲加大到 [`NACK_BUFFER`]；
 /// 被控端只发不收视频，不需要 NACK 生成器
 fn interceptors(me: &mut MediaEngine) -> Result<Registry, String> {
@@ -162,7 +189,7 @@ pub fn has_keyframe_request(pkts: &[Box<dyn rtc::rtcp::Packet>]) -> bool {
     pkts.iter().any(|p| p.as_any().is::<PictureLossIndication>() || p.as_any().is::<FullIntraRequest>())
 }
 
-pub async fn build(ice: &Value, events: mpsc::UnboundedSender<PcEvent>) -> Result<Arc<dyn PeerConnection>, String> {
+pub async fn build(ice: &Value, net_loss: f64, events: mpsc::UnboundedSender<PcEvent>) -> Result<Arc<dyn PeerConnection>, String> {
     let mut me = MediaEngine::default();
     me.register_codec(RTCRtpCodecParameters { rtp_codec: h264_codec(), payload_type: H264_PT }, RtpCodecKind::Video)
         .map_err(|e| format!("注册 H.264 失败：{e}"))?;
@@ -173,6 +200,8 @@ pub async fn build(ice: &Value, events: mpsc::UnboundedSender<PcEvent>) -> Resul
     );
     let reg = interceptors(&mut me)?;
     let reg = reg.with(Slot::from(14_000), KeyframeRequestInterceptor::default());
+    // 比所有内置拦截器都靠近网络（发送方向最后经过）
+    let reg = if net_loss > 0.0 { reg.with(Slot::from(500), NetLossInterceptor::new(net_loss)) } else { reg };
     let servers = ice_servers(ice);
     let cfg = RTCConfigurationBuilder::new().with_ice_servers(servers).build();
     // SCTP 单条消息上限与 Chrome 相同（256KB），剪贴板消息最大 200KB；webrtc-rs 默认只有 64KB
@@ -190,105 +219,7 @@ pub async fn build(ice: &Value, events: mpsc::UnboundedSender<PcEvent>) -> Resul
     Ok(Arc::new(pc))
 }
 
-/// answer 里 webrtc-rs 实际会拿来校验 DTLS 证书的指纹，必须全部在 fmac 覆盖的集合里。
-///
-/// SessionManager 按 auth.js 的 JS 正则语义（`\r`、U+2028/2029 也算行尾，`\s` 不含 U+0085）提取指纹算 fmac，
-/// webrtc-rs 的 rtc-sdp 只按 `\n` 分行、对值做 Unicode trim、每个段只取第一个 `a=fingerprint`。
-/// 两边理解不一致时，信令中间人可以把合法指纹藏在 `\r` 后面（只有 JS 语义看得到）、
-/// 再塞一条末尾带 U+0085 的自己的指纹（只有 rtc-sdp 看得到）：fmac 照样通过，DTLS 却跟中间人握手。
-/// 所以这里用 webrtc-rs 自己的解析结果再核对一遍：所有 fingerprint 属性都必须是 fmac 覆盖过的。
+/// answer 里 webrtc-rs 实际会用的 DTLS 指纹必须全部在 fmac 覆盖的集合里（见 [`ppdesk_rtc::check_fingerprints`]）
 pub fn check_answer_fingerprints(desc: &rtc::peer_connection::sdp::RTCSessionDescription) -> Result<(), String> {
-    let maced: std::collections::HashSet<String> =
-        ppdesk_auth::sdp_fingerprints(&desc.sdp).split(',').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect();
-    let parsed = desc.unmarshal().map_err(|e| format!("解析 answer 失败：{e}"))?;
-    let attrs = parsed.attributes.iter().chain(parsed.media_descriptions.iter().flat_map(|m| m.attributes.iter()));
-    let mut n = 0;
-    for a in attrs.filter(|a| a.key.trim().eq_ignore_ascii_case("fingerprint")) {
-        n += 1;
-        let v = a.value.as_deref().unwrap_or("").to_ascii_lowercase();
-        if !maced.contains(&v) {
-            return Err("answer 里有未经 fmac 认证的 DTLS 指纹".into());
-        }
-    }
-    if n == 0 {
-        return Err("answer 里没有 DTLS 指纹".into());
-    }
-    Ok(())
-}
-
-/// 只记录 SDP 的 m 行和候选类型（不记指纹、ufrag 等）
-pub fn sdp_summary(sdp: &str) -> String {
-    let m: Vec<&str> = sdp.lines().filter(|l| l.starts_with("m=")).collect();
-    m.join(" | ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ice_server_filter() {
-        let v = json!([
-            {"urls": "stun:stun.example.com:3478"},
-            {"urls": ["turn:t.example.com:3478?transport=udp", "turn:t.example.com:3478?transport=tcp", "turns:t.example.com:443"],
-             "username": "u", "credential": "p"},
-            {"urls": ["turns:only.example.com:443"]},
-            {"urls": 5},
-        ]);
-        let s = ice_servers(&v);
-        assert_eq!(s.len(), 2);
-        assert_eq!(s[0].urls, vec!["stun:stun.example.com:3478"]);
-        assert_eq!(s[1].urls, vec!["turn:t.example.com:3478?transport=udp"]);
-        assert_eq!((s[1].username.as_str(), s[1].credential.as_str()), ("u", "p"));
-        assert!(ice_servers(&json!(null)).is_empty());
-        let many: Vec<Value> = (0..40).map(|i| json!({"urls": format!("stun:s{i}.example.com")})).collect();
-        assert_eq!(ice_servers(&Value::Array(many)).len(), MAX_ICE_SERVERS);
-    }
-
-    fn answer_sdp(fp_lines: &str) -> String {
-        format!(
-            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
-             m=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=setup:active\r\n{fp_lines}a=recvonly\r\n"
-        )
-    }
-
-    fn answer(sdp: String) -> rtc::peer_connection::sdp::RTCSessionDescription {
-        rtc::peer_connection::sdp::RTCSessionDescription::answer(sdp).unwrap()
-    }
-
-    #[test]
-    fn answer_fingerprints_must_be_maced() {
-        let legit = (0..32).map(|i| format!("{:02X}", i)).collect::<Vec<_>>().join(":");
-        let evil = (0..32).map(|i| format!("{:02X}", 255 - i)).collect::<Vec<_>>().join(":");
-        // 正常的 answer（浏览器的格式）
-        let ok = answer_sdp(&format!("a=fingerprint:sha-256 {legit}\r\n"));
-        assert_eq!(ppdesk_auth::sdp_fingerprints(&ok), format!("sha-256 {legit}"));
-        assert_eq!(check_answer_fingerprints(&answer(ok)), Ok(()));
-
-        // 中间人构造：合法指纹藏在 \r 后（JS 语义可见、rtc-sdp 看成 x-pad 的值），
-        // 自己的指纹末尾带 U+0085（JS 正则不认、rtc-sdp trim 掉）
-        let forged = answer_sdp(&format!("a=fingerprint:sha-256 {evil}\u{85}\r\na=x-pad:1\ra=fingerprint:sha-256 {legit}\r\n"));
-        // fmac 覆盖的集合只有合法指纹 → SessionManager 的 fmac 校验会通过
-        assert_eq!(ppdesk_auth::sdp_fingerprints(&forged), format!("sha-256 {legit}"));
-        // 而 webrtc-rs 实际用的是中间人的指纹
-        let d = answer(forged);
-        let p = d.unmarshal().unwrap();
-        assert_eq!(p.media_descriptions[0].attribute("fingerprint"), Some(Some(format!("sha-256 {evil}").as_str())));
-        assert!(check_answer_fingerprints(&d).is_err(), "未经 fmac 认证的指纹必须拒绝");
-
-        // 同一段里两条指纹（rtc-sdp 只取第一条）：第一条不在 fmac 集合里
-        let two = answer_sdp(&format!("a=fingerprint:sha-256 {evil}\u{85}\r\na=fingerprint:sha-256 {legit}\r\n"));
-        assert!(check_answer_fingerprints(&answer(two)).is_err());
-        // 没有指纹
-        assert!(check_answer_fingerprints(&answer(answer_sdp(""))).is_err());
-        // 大小写不同但同一个指纹：允许（webrtc-rs 比较时转小写）
-        let lower = answer_sdp(&format!("a=fingerprint:sha-256 {}\r\n", legit.to_lowercase()));
-        assert_eq!(check_answer_fingerprints(&answer(lower)), Ok(()));
-    }
-
-    #[test]
-    fn summary_only_m_lines() {
-        let s = "v=0\r\na=fingerprint:sha-256 AA\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:x\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
-        assert_eq!(sdp_summary(s), "m=video 9 UDP/TLS/RTP/SAVPF 102 | m=application 9 UDP/DTLS/SCTP webrtc-datachannel");
-    }
+    ppdesk_rtc::check_fingerprints(desc)
 }

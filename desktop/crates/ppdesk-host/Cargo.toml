@@ -9,6 +9,7 @@ license.workspace = true
 ppdesk-media.workspace = true
 ppdesk-input.workspace = true
 ppdesk-auth.workspace = true
+ppdesk-rtc.workspace = true
 webrtc.workspace = true
 rtc.workspace = true
 bytes.workspace = true

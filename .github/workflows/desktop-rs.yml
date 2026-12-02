@@ -66,6 +66,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+      - name: libvpx 路径（只含 VP8 解码器，BSD-3，SPEC-RS §18.12）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "PPDESK_LIBVPX_DIR=$RUNNER_TEMP/libvpx-1.17.0" >> "$GITHUB_ENV"
+      - name: libvpx 缓存
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/libvpx-1.17.0
+          key: libvpx-1.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/scripts/build-libvpx.sh') }}
+      - name: 编译 libvpx（已缓存则跳过）
+        if: runner.os == 'macOS'
+        run: bash scripts/build-libvpx.sh
       - name: cargo fmt --check
         if: runner.os == 'macOS'
         run: cargo fmt --all --check
@@ -106,6 +119,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+      - name: libvpx 路径（只含 VP8 解码器，BSD-3，SPEC-RS §18.12）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "PPDESK_LIBVPX_DIR=$RUNNER_TEMP/libvpx-1.17.0" >> "$GITHUB_ENV"
+      - name: libvpx 缓存
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/libvpx-1.17.0
+          key: libvpx-1.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/scripts/build-libvpx.sh') }}
+      - name: 编译 libvpx（已缓存则跳过）
+        if: runner.os == 'macOS'
+        run: bash scripts/build-libvpx.sh
       - name: 安装 Electron 版与信令服务器依赖
         working-directory: .
         run: |
@@ -120,8 +146,14 @@ jobs:
       - name: Electron 控制端 → Rust 被控端（测试画面：出画面、帧率、直连、ping/pong、画质切换、延迟）
         # macOS runner 是虚拟机，VideoToolbox 编码只有约 10fps（本机实测 30fps），帧率门槛放低
         run: SKIP_BUILD=1 E2E_MIN_FPS=8 node tests/electron-to-rs.mjs
-      - name: Rust 控制端 → Electron 被控端（画面、输入、剪贴板、文件）
-        run: SKIP_BUILD=1 node tests/rs-to-electron.mjs
+      - name: Rust 控制端（原生：webrtc-rs 收流 + libvpx 解 VP8 + Metal）→ Electron 被控端（画面、输入、剪贴板、文件）
+        run: SKIP_BUILD=1 E2E_EXPECT_VP8=1 node tests/rs-to-electron.mjs
+      - name: Rust 控制端（PPDESK_VIEWER=webview 回退：WebView 播放）→ Electron 被控端
+        if: ${{ !cancelled() }}
+        run: SKIP_BUILD=1 PPDESK_VIEWER=webview node tests/rs-to-electron.mjs
+      - name: Rust 原生控制端 ↔ Rust 被控端（全流程、丢包 NACK、延迟对比、回退）
+        if: ${{ !cancelled() }}
+        run: SKIP_BUILD=1 E2E_MIN_FPS=8 node tests/rs-native.mjs
       - name: 健壮性（模拟出错只结束本会话、主线程卡住时注入照常、反复断开后资源回到基线）
         if: ${{ !cancelled() }}
         env:

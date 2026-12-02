@@ -318,6 +318,11 @@ impl ppdesk_core::Ui for TauriUi {
                 self.app.state::<crate::host::HostManager>().stop(&conn_id);
             }
             Effect::Overlay(list) => self.overlay(list),
+            Effect::NativeOffer { label, conn_id, sdp, ice_servers } => {
+                self.app.state::<crate::native::NativeManager>().start(&self.app, core, label, conn_id, sdp, ice_servers);
+            }
+            Effect::NativeSignal { label, data } => self.app.state::<crate::native::NativeManager>().signal(&label, data),
+            Effect::NativeStop { label } => self.app.state::<crate::native::NativeManager>().stop(&label),
             Effect::Schedule(..) | Effect::Changed | Effect::Devices => {}
         }
     }
@@ -362,6 +367,7 @@ pub fn on_window_event(window: &Window, ev: &WindowEvent) {
         WindowEvent::Destroyed if label.starts_with("viewer-") => {
             let core = app.state::<Core>().inner().clone();
             core.with(|a| a.sm.viewer_window_closed(&label));
+            window.app_handle().state::<crate::native::NativeManager>().window_closed(&label);
         }
         WindowEvent::Focused(f) if label.starts_with("viewer-") => {
             let _ = app.emit_to(label.as_str(), "viewer:focus", *f);

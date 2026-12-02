@@ -52,6 +52,8 @@ pub struct HostConfig {
     pub fake_input: bool,
     /// 测试用：随机丢弃的视频 RTP 包比例（0~0.5）
     pub fake_loss: f64,
+    /// 测试：在网络出口处随机丢弃 RTP（0–0.5），丢的包可经 NACK 重传恢复（PPDESK_FAKE_NET_LOSS）
+    pub fake_net_loss: f64,
     /// 测试用（PPDESK_FAKE_PANIC）：在某个工作线程里故意 panic，验证出错只结束 / 影响本会话
     pub fake_panic: FakePanic,
     /// 测试画面里把光标画进画面（PPDESK_FAKE_SCREEN_MODE=cursor，cur-caps inFrame:true）

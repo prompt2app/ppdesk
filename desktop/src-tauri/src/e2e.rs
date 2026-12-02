@@ -5,6 +5,7 @@
 //!   结果经 `e2e_result` 命令追加到 `<dir>/result.jsonl`：`{"id":1,"ok":true,"value":...}` / `{"id":1,"ok":false,"error":"..."}`。
 //! - `{"id":2,"blockMainMs":3000}`：让主线程（窗口和事件循环所在的 UI 线程）卡住这么久，模拟远程拖被控端自己窗口标题栏时的模态循环，
 //!   验证注入、光标、心跳不依赖主线程（test/e2e/input-block.mjs 的 Rust 版，desktop/tests/robustness.mjs）。
+//! - `{"id":3,"window":"viewer","resize":[900,600]}`：把窗口改成这个逻辑尺寸。
 //! - 剪贴板打桩：读 `<dir>/clipboard.txt`（不存在为空），写追加到 `<dir>/clipboard-writes.jsonl`，
 //!   测试不碰用户真实的系统剪贴板。
 //! - AppState 变化时写 `<dir>/state.json`（在 ppdesk-core 的运行时里）。
@@ -108,6 +109,14 @@ fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
         append_line("result.jsonl", &json!({"id": id, "ok": false, "error": format!("窗口不存在：{target}")}));
         return;
     };
+    if let Some([w_, h_]) = cmd["resize"].as_array().map(|a| [a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)]) {
+        // 改窗口大小（与用户拖窗口边一样走系统的 resize），验证原生画面层跟着页面布局走
+        if let (Some(cw), Some(ch)) = (w_, h_) {
+            let r = w.set_size(tauri::LogicalSize::new(cw, ch));
+            append_line("result.jsonl", &json!({"id": id, "ok": r.is_ok(), "value": [cw, ch]}));
+            return;
+        }
+    }
     if cmd["focus"] == json!(true) {
         // WKWebView 窗口被遮挡时 requestAnimationFrame 会暂停（viewer 的鼠标移动、滚轮靠它合并发送），测试前先把窗口提到前台
         let _ = w.show();

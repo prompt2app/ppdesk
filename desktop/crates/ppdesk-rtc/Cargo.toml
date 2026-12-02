@@ -1,0 +1,12 @@
+[package]
+name = "ppdesk-rtc"
+description = "PP远程 webrtc-rs 公共部分（被控端与原生控制端共用）：ICE 服务器过滤、DTLS 指纹二次核对、候选 JSON 互转、SDP 摘要"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ppdesk-auth.workspace = true
+webrtc.workspace = true
+rtc.workspace = true
+serde_json.workspace = true

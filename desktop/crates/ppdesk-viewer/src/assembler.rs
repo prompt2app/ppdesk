@@ -1,0 +1,770 @@
+//! 组帧器（SPEC-RS §18.5、§18.6）：包缓冲、组帧、可解码判定、NACK / PLI 决策。纯逻辑，时间由调用方传入（单测用假时钟）。
+//!
+//! 规则（参考 Parsec 公开资料：不为平滑设延迟缓冲）：
+//! - 一帧 = 同一 RTP 时间戳、从帧头到 marker 的连续序号；**完整且前一帧已交给解码器就立即输出**，不看时间戳排期；
+//! - 关键帧总是可解码，并清掉它之前所有等待中的帧；非关键帧只在前一帧已输出（参考链连续）时输出；
+//! - 发现序号缺口**立即 NACK**，距上次 NACK ≥ 1.25×RTT + 10ms 仍缺就重发，最多 3 次；单个缺口超过 256 包直接放弃；
+//! - 最老的等待帧等了 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`，或缺的包 3 次 NACK 都没补回 → 放弃这条参考链，请求关键帧（PLI），
+//!   画面冻结在最后一帧直到关键帧；PLI 发出后 `max(2×RTT + 200ms, 500ms)` 内没等到关键帧就再发；
+//! - 会话开始 300ms 内没有可解码的关键帧也发 PLI；解码器报错（[`Assembler::on_decode_error`]）同样。
+//! - 没有 RTX：Chromium 没协商 RTX 时用原 SSRC 直接重传，重传包和原包一样按序号放进缓冲。
+
+use crate::depack::{self, Codec};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+/// 缓冲里最多保留的序号跨度
+pub const WINDOW: u64 = 2048;
+/// 单个缺口超过这么多包就不 NACK 了（重传比关键帧还慢）
+pub const MAX_GAP: u64 = 256;
+pub const MAX_NACK_TRIES: u32 = 3;
+/// 待解码积压上限（字节）
+pub const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+const START_PLI_AFTER: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Debug)]
+pub struct RtpIn {
+    pub seq: u16,
+    pub ts: u32,
+    pub marker: bool,
+    pub payload: bytes::Bytes,
+    pub arrival: Instant,
+}
+
+/// 组好的一帧（H.264 为 Annex-B，VP8 为去掉描述符的帧）
+#[derive(Clone, Debug)]
+pub struct AssembledFrame {
+    pub codec: Codec,
+    pub data: Vec<u8>,
+    pub key: bool,
+    pub rtp_ts: u32,
+    /// 这一帧第一个包到达的时刻
+    pub first_arrival: Instant,
+    /// 组帧完成（可以交给解码器）的时刻
+    pub complete: Instant,
+    /// 组帧等待：完成时刻 − 本帧最后一个「非重传」包的到达时刻（没丢包时接近 0；等重传、等前一帧时变大）
+    pub wait: Duration,
+    /// 本帧是否有包靠重传补回
+    pub recovered: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Output {
+    pub frames: Vec<AssembledFrame>,
+    /// 要 NACK 的序号（按发送顺序）
+    pub nack: Vec<u16>,
+    pub pli: bool,
+}
+
+impl PartialEq for AssembledFrame {
+    fn eq(&self, o: &Self) -> bool {
+        self.data == o.data && self.key == o.key && self.rtp_ts == o.rtp_ts
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsmStats {
+    pub packets: u64,
+    pub bytes: u64,
+    pub duplicates: u64,
+    pub late: u64,
+    pub padding: u64,
+    /// 发现缺的包数（不含放弃的大缺口）
+    pub missing: u64,
+    pub nack_packets: u64,
+    pub nack_count: u64,
+    pub recovered: u64,
+    /// 靠重传补回的总耗时（ms）
+    pub recover_ms_total: u64,
+    pub pli_count: u64,
+    pub giveups: u64,
+    pub frames: u64,
+    pub keyframes: u64,
+    pub depack_errors: u64,
+    /// 关键帧之前被跳过的等待帧
+    pub skipped_frames: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Pkt {
+    ts: u32,
+    marker: bool,
+    payload: bytes::Bytes,
+    arrival: Instant,
+    recovered: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Miss {
+    detected: Instant,
+    tries: u32,
+    last_sent: Option<Instant>,
+}
+
+pub struct Assembler {
+    codec: Codec,
+    pkts: BTreeMap<u64, Pkt>,
+    /// 可能是关键帧开头的包（扩展序号）
+    key_starts: BTreeSet<u64>,
+    missing: BTreeMap<u64, Miss>,
+    highest: Option<u64>,
+    /// 下一帧的第一个包（参考链连续时已知）；None = 等关键帧
+    next: Option<u64>,
+    /// 小于它的包都已输出或放弃
+    floor: u64,
+    /// 在 next 处卡住的起始时刻（有后续包却组不成帧）
+    blocked_since: Option<Instant>,
+    first_packet: Option<Instant>,
+    got_key: bool,
+    last_pli: Option<Instant>,
+    pending_bytes: usize,
+    rtt: Duration,
+    want_pli: bool,
+    pub stats: AsmStats,
+}
+
+fn unwrap_seq(highest: Option<u64>, s: u16) -> u64 {
+    let Some(h) = highest else { return (1u64 << 32) + s as u64 };
+    let base = h & !0xffff;
+    let cands = [base.wrapping_sub(0x10000) | s as u64, base | s as u64, (base + 0x10000) | s as u64];
+    *cands.iter().min_by_key(|c| (**c as i64 - h as i64).unsigned_abs()).unwrap_or(&(base | s as u64))
+}
+
+impl Assembler {
+    pub fn new(codec: Codec) -> Assembler {
+        Assembler {
+            codec,
+            pkts: BTreeMap::new(),
+            key_starts: BTreeSet::new(),
+            missing: BTreeMap::new(),
+            highest: None,
+            next: None,
+            floor: 0,
+            blocked_since: None,
+            first_packet: None,
+            got_key: false,
+            last_pli: None,
+            pending_bytes: 0,
+            rtt: Duration::from_millis(100),
+            want_pli: false,
+            stats: AsmStats::default(),
+        }
+    }
+
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    /// RTT：ICE 候选对 RTT 与 ctrl ping/pong RTT 的较小值；没有时按 100ms
+    pub fn set_rtt(&mut self, rtt: Duration) {
+        self.rtt = rtt.clamp(Duration::from_millis(1), Duration::from_secs(2));
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.rtt
+    }
+
+    fn resend_after(&self) -> Duration {
+        self.rtt.mul_f64(1.25) + Duration::from_millis(10)
+    }
+
+    /// 放弃期限
+    pub fn giveup_after(&self) -> Duration {
+        (self.rtt.mul_f64(2.5) + Duration::from_millis(30)).clamp(Duration::from_millis(80), Duration::from_millis(700))
+    }
+
+    pub fn pli_interval(&self) -> Duration {
+        (self.rtt * 2 + Duration::from_millis(200)).max(Duration::from_millis(500))
+    }
+
+    /// 是否在等关键帧（画面冻结中）
+    pub fn waiting_keyframe(&self) -> bool {
+        self.next.is_none()
+    }
+
+    pub fn push(&mut self, p: RtpIn) {
+        let now = p.arrival;
+        self.first_packet.get_or_insert(now);
+        let ext = unwrap_seq(self.highest, p.seq);
+        if ext < self.floor || (self.highest.is_some_and(|h| ext + WINDOW < h)) {
+            self.stats.late += 1;
+            return;
+        }
+        if self.pkts.contains_key(&ext) {
+            self.stats.duplicates += 1;
+            return;
+        }
+        self.stats.packets += 1;
+        self.stats.bytes += p.payload.len() as u64;
+        let recovered = match self.missing.remove(&ext) {
+            Some(m) => {
+                if m.tries > 0 {
+                    self.stats.recovered += 1;
+                    self.stats.recover_ms_total += now.saturating_duration_since(m.detected).as_millis() as u64;
+                }
+                true
+            }
+            None => false,
+        };
+        match self.highest {
+            Some(h) if ext > h + 1 => {
+                let gap = ext - h - 1;
+                if gap > MAX_GAP {
+                    // 大面积丢包：不 NACK，放弃当前参考链
+                    log::debug!("[viewer] 缺口 {gap} 包，放弃重传");
+                    self.give_up(now);
+                } else {
+                    self.stats.missing += gap;
+                    for s in h + 1..ext {
+                        self.missing.insert(s, Miss { detected: now, tries: 0, last_sent: None });
+                    }
+                }
+                self.highest = Some(ext);
+            }
+            Some(h) if ext <= h => {}
+            _ => self.highest = Some(ext),
+        }
+        if p.payload.is_empty() {
+            self.stats.padding += 1;
+        } else if depack::is_key_start(self.codec, &p.payload) {
+            self.key_starts.insert(ext);
+        }
+        self.pending_bytes += p.payload.len();
+        self.pkts.insert(ext, Pkt { ts: p.ts, marker: p.marker, payload: p.payload, arrival: p.arrival, recovered });
+        self.prune();
+    }
+
+    /// 解码器报错：这条参考链不能用了，等关键帧
+    pub fn on_decode_error(&mut self, now: Instant) {
+        self.next = None;
+        self.blocked_since = None;
+        self.request_pli(now, true);
+    }
+
+    fn request_pli(&mut self, now: Instant, force: bool) -> bool {
+        if force || self.last_pli.is_none_or(|t| now.saturating_duration_since(t) >= self.pli_interval()) {
+            self.last_pli = Some(now);
+            self.stats.pli_count += 1;
+            self.want_pli = true;
+            return true;
+        }
+        false
+    }
+
+    fn give_up(&mut self, now: Instant) {
+        self.stats.giveups += 1;
+        self.next = None;
+        self.blocked_since = None;
+        // 只丢掉 NACK 状态；包留着（后面可能有完整的关键帧）
+        self.missing.clear();
+        self.request_pli(now, false);
+    }
+
+    fn prune(&mut self) {
+        let Some(h) = self.highest else { return };
+        let min = h.saturating_sub(WINDOW);
+        if self.floor < min {
+            self.floor = min;
+            if self.next.is_some_and(|n| n < min) {
+                self.next = None;
+            }
+        }
+        while let Some((&k, _)) = self.pkts.first_key_value() {
+            if k >= self.floor && self.pending_bytes <= MAX_PENDING_BYTES {
+                break;
+            }
+            if k >= self.floor {
+                // 积压超限：放弃到这里
+                self.floor = k + 1;
+                if self.next.is_some_and(|n| n <= k) {
+                    self.next = None;
+                }
+            }
+            if let Some(p) = self.pkts.remove(&k) {
+                self.pending_bytes -= p.payload.len();
+            }
+        }
+        self.key_starts = self.key_starts.split_off(&self.floor);
+        self.missing = self.missing.split_off(&self.floor);
+    }
+
+    /// 从 start 开始收集一帧：Some((结束序号, 帧)) 或 None（不完整）
+    fn collect(&self, start: u64) -> Option<(u64, Vec<u64>)> {
+        let first = self.pkts.get(&start)?;
+        let mut seqs = vec![start];
+        if first.marker {
+            return Some((start, seqs));
+        }
+        let mut s = start + 1;
+        loop {
+            let p = self.pkts.get(&s)?;
+            if p.ts != first.ts {
+                // 没有 marker 但时间戳变了：上一帧在 s-1 结束（容错）
+                return Some((s - 1, seqs));
+            }
+            seqs.push(s);
+            if p.marker {
+                return Some((s, seqs));
+            }
+            s += 1;
+        }
+    }
+
+    fn take_frame(&mut self, seqs: &[u64], now: Instant) -> Option<AssembledFrame> {
+        let pkts: Vec<Pkt> = seqs.iter().filter_map(|s| self.pkts.remove(s)).collect();
+        for p in &pkts {
+            self.pending_bytes -= p.payload.len();
+        }
+        let first = pkts.first()?;
+        let last_orig = pkts.iter().filter(|p| !p.recovered).map(|p| p.arrival).max().unwrap_or(first.arrival);
+        let recovered = pkts.iter().any(|p| p.recovered);
+        let payloads = pkts.iter().map(|p| p.payload.as_ref());
+        let r = match self.codec {
+            Codec::H264 => depack::h264_frame(payloads).map(|(d, i)| (d, i.idr)),
+            Codec::Vp8 => depack::vp8_frame(payloads),
+        };
+        match r {
+            Ok((data, key)) => Some(AssembledFrame {
+                codec: self.codec,
+                data,
+                key,
+                rtp_ts: first.ts,
+                first_arrival: pkts.iter().map(|p| p.arrival).min().unwrap_or(first.arrival),
+                complete: now,
+                wait: now.saturating_duration_since(last_orig),
+                recovered,
+            }),
+            Err(e) => {
+                self.stats.depack_errors += 1;
+                log::debug!("[viewer] 解包失败 {e}");
+                None
+            }
+        }
+    }
+
+    /// 在 from 之后找一个完整的关键帧
+    fn find_key(&self, from: u64) -> Option<(u64, u64, Vec<u64>)> {
+        self.key_starts.range(from..).find_map(|&k| self.collect(k).map(|(end, seqs)| (k, end, seqs)))
+    }
+
+    /// 跳过开头的填充包
+    fn skip_padding(&mut self, mut s: u64) -> u64 {
+        while let Some(p) = self.pkts.get(&s) {
+            if !p.payload.is_empty() {
+                break;
+            }
+            self.pkts.remove(&s);
+            s += 1;
+        }
+        s
+    }
+
+    /// 输出所有能解码的帧、要发的 NACK 和是否要 PLI。每收到一批包后、以及 [`Self::next_deadline`] 到时调用。
+    pub fn poll(&mut self, now: Instant) -> Output {
+        let mut out = Output::default();
+        loop {
+            if let Some(start) = self.next {
+                let start = self.skip_padding(start);
+                self.next = Some(start);
+                self.floor = self.floor.max(start);
+                if let Some((end, seqs)) = self.collect(start) {
+                    self.advance(end);
+                    if let Some(f) = self.take_frame(&seqs, now) {
+                        self.emit(f, &mut out);
+                    } else {
+                        // 解包失败（理论上不会，序号齐全）：等关键帧
+                        self.next = None;
+                        self.request_pli(now, false);
+                    }
+                    continue;
+                }
+                // 卡住了：后面如果有完整的关键帧，直接跳过去
+                if let Some((k, end, seqs)) = self.find_key(start + 1) {
+                    self.skip_to(k, &mut out);
+                    self.advance(end);
+                    if let Some(f) = self.take_frame(&seqs, now) {
+                        self.emit(f, &mut out);
+                    }
+                    continue;
+                }
+                break;
+            } else {
+                let from = self.floor;
+                if let Some((k, end, seqs)) = self.find_key(from) {
+                    self.skip_to(k, &mut out);
+                    self.advance(end);
+                    if let Some(f) = self.take_frame(&seqs, now) {
+                        self.emit(f, &mut out);
+                    } else {
+                        self.next = None;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        // 卡住判定与放弃
+        match self.next {
+            Some(n) if self.highest.is_some_and(|h| h >= n) => {
+                let since = *self.blocked_since.get_or_insert(now);
+                let exhausted = self.missing.values().any(|m| {
+                    m.tries >= MAX_NACK_TRIES && m.last_sent.is_some_and(|t| now.saturating_duration_since(t) >= self.resend_after())
+                });
+                if now.saturating_duration_since(since) >= self.giveup_after() || exhausted {
+                    self.give_up(now);
+                }
+            }
+            _ => self.blocked_since = None,
+        }
+        // 开头 300ms 没有关键帧 / 等关键帧时按间隔重发 PLI
+        if self.next.is_none() {
+            let started = self.first_packet.is_some_and(|t| now.saturating_duration_since(t) >= START_PLI_AFTER);
+            if self.got_key || started {
+                self.request_pli(now, false);
+            }
+        }
+        // NACK：新缺的立即发，过了重发间隔的再发
+        let resend = self.resend_after();
+        for (&s, m) in self.missing.iter_mut() {
+            let due = match m.last_sent {
+                None => true,
+                Some(t) => m.tries < MAX_NACK_TRIES && now.saturating_duration_since(t) >= resend,
+            };
+            if due && out.nack.len() < MAX_GAP as usize {
+                m.tries += 1;
+                m.last_sent = Some(now);
+                out.nack.push(s as u16);
+            }
+        }
+        if !out.nack.is_empty() {
+            self.stats.nack_count += 1;
+            self.stats.nack_packets += out.nack.len() as u64;
+        }
+        out.pli = std::mem::take(&mut self.want_pli);
+        out
+    }
+
+    fn advance(&mut self, end: u64) {
+        self.next = Some(end + 1);
+        self.floor = end + 1;
+        self.blocked_since = None;
+        self.key_starts = self.key_starts.split_off(&self.floor);
+        self.missing = self.missing.split_off(&self.floor);
+    }
+
+    /// 跳到关键帧 k：丢掉之前的包，计跳过的帧数
+    fn skip_to(&mut self, k: u64, _out: &mut Output) {
+        let mut skipped_ts = BTreeSet::new();
+        let old: Vec<u64> = self.pkts.range(..k).map(|(s, _)| *s).collect();
+        for s in old {
+            if let Some(p) = self.pkts.remove(&s) {
+                self.pending_bytes -= p.payload.len();
+                if !p.payload.is_empty() {
+                    skipped_ts.insert(p.ts);
+                }
+            }
+        }
+        self.stats.skipped_frames += skipped_ts.len() as u64;
+    }
+
+    fn emit(&mut self, f: AssembledFrame, out: &mut Output) {
+        self.stats.frames += 1;
+        if f.key {
+            self.stats.keyframes += 1;
+            self.got_key = true;
+            // 关键帧到了：之前为等它发的 PLI 不再重发
+            self.last_pli = None;
+        }
+        out.frames.push(f);
+    }
+
+    /// 下一次需要调用 poll 的时刻（NACK 重发、放弃、PLI 重发）
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let mut d: Option<Instant> = None;
+        let mut take = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
+        let resend = self.resend_after();
+        for m in self.missing.values() {
+            if let Some(t) = m.last_sent {
+                take(t + resend);
+            }
+        }
+        if let Some(b) = self.blocked_since {
+            take(b + self.giveup_after());
+        }
+        if self.next.is_none() {
+            match (self.last_pli, self.first_packet) {
+                (Some(t), _) => take(t + self.pli_interval()),
+                (None, Some(f)) => take(f + START_PLI_AFTER),
+                _ => {}
+            }
+        }
+        d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 生成 H.264 帧的 RTP 包：关键帧 STAP-A(SPS,PPS) + FU-A(IDR)，P 帧单 NAL 或 FU-A
+    struct Gen {
+        seq: u16,
+        ts: u32,
+        t0: Instant,
+    }
+
+    impl Gen {
+        fn new(seq: u16) -> Gen {
+            Gen { seq, ts: 1000, t0: Instant::now() }
+        }
+        fn frame(&mut self, key: bool, size: usize) -> Vec<RtpIn> {
+            let mut payloads: Vec<Vec<u8>> = vec![];
+            let nal: Vec<u8> =
+                if key { vec![0x65, 0x88] } else { vec![0x41, 0x9a] }.into_iter().chain((0..size).map(|i| (i % 200) as u8 + 1)).collect();
+            if key {
+                payloads.push(vec![24, 0, 3, 0x67, 0x42, 0x1f, 0, 2, 0x68, 0xce]);
+            }
+            if nal.len() <= 1000 {
+                payloads.push(nal);
+            } else {
+                let body = &nal[1..];
+                let chunks: Vec<&[u8]> = body.chunks(1000).collect();
+                for (i, c) in chunks.iter().enumerate() {
+                    let mut h = nal[0] & 0x1f;
+                    if i == 0 {
+                        h |= 0x80;
+                    }
+                    if i == chunks.len() - 1 {
+                        h |= 0x40;
+                    }
+                    let mut v = vec![(nal[0] & 0xe0) | 28, h];
+                    v.extend_from_slice(c);
+                    payloads.push(v);
+                }
+            }
+            let n = payloads.len();
+            let ts = self.ts;
+            self.ts = self.ts.wrapping_add(3000);
+            payloads
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let seq = self.seq;
+                    self.seq = self.seq.wrapping_add(1);
+                    RtpIn { seq, ts, marker: i == n - 1, payload: p.into(), arrival: self.t0 }
+                })
+                .collect()
+        }
+    }
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    fn feed(a: &mut Assembler, pkts: &[RtpIn], now: Instant) -> Output {
+        for p in pkts {
+            a.push(RtpIn { arrival: now, ..p.clone() });
+        }
+        a.poll(now)
+    }
+
+    #[test]
+    fn in_order_frames_emitted_immediately() {
+        let mut g = Gen::new(65530); // 跨序号回绕
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        let o = feed(&mut a, &g.frame(true, 3000), at(t0, 0));
+        assert_eq!(o.frames.len(), 1);
+        assert!(o.frames[0].key);
+        assert!(o.nack.is_empty() && !o.pli);
+        for i in 1..20 {
+            let o = feed(&mut a, &g.frame(false, 1500), at(t0, i * 16));
+            assert_eq!(o.frames.len(), 1, "第 {i} 帧");
+            assert!(!o.frames[0].key);
+            assert_eq!(o.frames[0].wait, Duration::ZERO);
+        }
+        assert_eq!(a.stats.frames, 20);
+        assert_eq!(a.next_deadline(), None);
+    }
+
+    #[test]
+    fn starts_mid_stream_waits_for_keyframe_and_plis() {
+        let mut g = Gen::new(100);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        let _ = g.frame(true, 3000); // 错过了第一个关键帧
+        let o = feed(&mut a, &g.frame(false, 500), at(t0, 0));
+        assert!(o.frames.is_empty());
+        assert!(!o.pli, "300ms 内先不发 PLI");
+        assert_eq!(a.next_deadline(), Some(at(t0, 300)));
+        let o = a.poll(at(t0, 300));
+        assert!(o.pli);
+        let o = a.poll(at(t0, 400));
+        assert!(!o.pli, "PLI 间隔内不重发");
+        let o = a.poll(at(t0, 800));
+        assert!(o.pli, "500ms 后重发");
+        let o = feed(&mut a, &g.frame(true, 2000), at(t0, 900));
+        assert_eq!(o.frames.len(), 1);
+        assert!(o.frames[0].key);
+        assert_eq!(a.stats.skipped_frames, 1);
+        let o = feed(&mut a, &g.frame(false, 500), at(t0, 916));
+        assert_eq!(o.frames.len(), 1);
+    }
+
+    #[test]
+    fn loss_is_nacked_immediately_and_recovered() {
+        let mut g = Gen::new(1);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        a.set_rtt(Duration::from_millis(40));
+        feed(&mut a, &g.frame(true, 3000), at(t0, 0));
+        let f1 = g.frame(false, 2500); // 3 个包
+        let f2 = g.frame(false, 500);
+        assert_eq!(f1.len(), 3);
+        // 丢 f1 的第 2 个包
+        let o = feed(&mut a, &[f1[0].clone(), f1[2].clone()], at(t0, 16));
+        assert!(o.frames.is_empty());
+        assert_eq!(o.nack, vec![f1[1].seq], "发现缺口立即 NACK");
+        let o = feed(&mut a, &f2, at(t0, 32));
+        assert!(o.frames.is_empty(), "f2 依赖 f1，不能先出");
+        assert!(o.nack.is_empty(), "重发间隔未到");
+        // 1.25×40+10 = 60ms 后重发
+        let o = a.poll(at(t0, 76));
+        assert_eq!(o.nack, vec![f1[1].seq]);
+        // 重传到达：f1、f2 一起出（追帧）
+        let o = feed(&mut a, &[f1[1].clone()], at(t0, 80));
+        assert_eq!(o.frames.len(), 2);
+        assert!(o.frames[0].recovered);
+        assert_eq!(o.frames[0].wait, Duration::from_millis(64), "f1 等了重传（80 − 16）");
+        assert_eq!(o.frames[1].wait, Duration::from_millis(48), "f2 等了 f1（80 − 32）");
+        assert_eq!(a.stats.recovered, 1);
+        assert_eq!(a.stats.pli_count, 0);
+    }
+
+    #[test]
+    fn gives_up_after_deadline_and_requests_keyframe() {
+        let mut g = Gen::new(500);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        a.set_rtt(Duration::from_millis(200));
+        assert_eq!(a.giveup_after(), Duration::from_millis(530));
+        feed(&mut a, &g.frame(true, 1000), at(t0, 0));
+        let f1 = g.frame(false, 2500);
+        let o = feed(&mut a, &[f1[0].clone(), f1[2].clone()], at(t0, 16));
+        assert_eq!(o.nack.len(), 1);
+        // 之后的帧照常到达，但都卡在 f1 后面
+        for i in 0..10 {
+            let o = feed(&mut a, &g.frame(false, 300), at(t0, 32 + i * 16));
+            assert!(o.frames.is_empty());
+        }
+        let o = a.poll(at(t0, 16 + 530));
+        assert!(o.pli, "卡住 530ms 放弃并 PLI");
+        assert!(a.waiting_keyframe());
+        // 关键帧到了就恢复
+        let o = feed(&mut a, &g.frame(true, 1000), at(t0, 700));
+        assert_eq!(o.frames.len(), 1);
+        assert!(o.frames[0].key);
+        assert_eq!(a.stats.giveups, 1);
+        assert!(a.stats.skipped_frames >= 10);
+    }
+
+    #[test]
+    fn three_nacks_then_give_up() {
+        let mut g = Gen::new(10);
+        let t0 = g.t0;
+        // 重发间隔 1.25×5+10 = 16.25ms，放弃期限 80ms
+        let mut a2 = Assembler::new(Codec::H264);
+        a2.set_rtt(Duration::from_millis(5));
+        feed(&mut a2, &g.frame(true, 1000), at(t0, 0));
+        let f1 = g.frame(false, 2500);
+        feed(&mut a2, &[f1[0].clone(), f1[2].clone()], at(t0, 10));
+        let mut nacks = 1;
+        let mut pli_at = None;
+        for ms in (11..200).step_by(1) {
+            let o = a2.poll(at(t0, ms));
+            nacks += o.nack.len();
+            if o.pli {
+                pli_at = Some(ms);
+                break;
+            }
+        }
+        assert_eq!(nacks, 3);
+        assert!(pli_at.unwrap() < 80, "3 次 NACK 都没补回就放弃（早于 80ms 期限）：{pli_at:?}");
+    }
+
+    #[test]
+    fn keyframe_after_hole_jumps_ahead() {
+        let mut g = Gen::new(60000);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        feed(&mut a, &g.frame(true, 1000), at(t0, 0));
+        let f1 = g.frame(false, 2500);
+        feed(&mut a, &[f1[0].clone()], at(t0, 16)); // f1 后两个包丢了
+        let k = g.frame(true, 3000);
+        let o = feed(&mut a, &k, at(t0, 40));
+        assert_eq!(o.frames.len(), 1, "后面完整的关键帧直接解");
+        assert!(o.frames[0].key);
+        let o = feed(&mut a, &g.frame(false, 300), at(t0, 56));
+        assert_eq!(o.frames.len(), 1);
+        assert!(o.nack.is_empty());
+    }
+
+    #[test]
+    fn duplicates_reorder_and_padding() {
+        let mut g = Gen::new(7);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        let k = g.frame(true, 2500);
+        // 乱序到达
+        let mut rev = k.clone();
+        rev.reverse();
+        let o = feed(&mut a, &rev, at(t0, 0));
+        assert_eq!(o.frames.len(), 1);
+        // 重复包
+        let o = feed(&mut a, &k, at(t0, 1));
+        assert!(o.frames.is_empty());
+        assert_eq!(a.stats.late, k.len() as u64, "已输出的旧包按迟到丢弃");
+        // 填充包（空负载，占序号）
+        let pad = RtpIn { seq: g.seq, ts: g.ts.wrapping_sub(3000), marker: false, payload: bytes::Bytes::new(), arrival: t0 };
+        g.seq = g.seq.wrapping_add(1);
+        a.push(pad);
+        let o = feed(&mut a, &g.frame(false, 300), at(t0, 16));
+        assert_eq!(o.frames.len(), 1, "跳过填充包");
+        assert!(o.nack.is_empty());
+        assert_eq!(a.stats.padding, 1);
+    }
+
+    #[test]
+    fn huge_gap_is_not_nacked() {
+        let mut g = Gen::new(1);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        feed(&mut a, &g.frame(true, 500), at(t0, 0));
+        g.seq = g.seq.wrapping_add(400);
+        let o = feed(&mut a, &g.frame(false, 500), at(t0, 16));
+        assert!(o.nack.is_empty());
+        assert!(o.pli);
+        assert!(a.waiting_keyframe());
+    }
+
+    #[test]
+    fn decode_error_requests_keyframe() {
+        let mut g = Gen::new(1);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        feed(&mut a, &g.frame(true, 500), at(t0, 0));
+        a.on_decode_error(at(t0, 5));
+        let o = feed(&mut a, &g.frame(false, 500), at(t0, 16));
+        assert!(o.pli);
+        assert!(o.frames.is_empty(), "非关键帧不能接在坏掉的链上");
+        let o = feed(&mut a, &g.frame(true, 500), at(t0, 32));
+        assert_eq!(o.frames.len(), 1);
+    }
+
+    #[test]
+    fn seq_unwrap() {
+        assert_eq!(unwrap_seq(Some((1 << 32) + 65535), 0), (1 << 32) + 65536);
+        assert_eq!(unwrap_seq(Some((1 << 32) + 65536), 65535), (1 << 32) + 65535);
+        assert_eq!(unwrap_seq(Some((1 << 32) + 100), 90), (1 << 32) + 90);
+    }
+}

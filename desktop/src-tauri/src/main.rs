@@ -6,6 +6,7 @@ mod commands;
 mod devflags;
 mod e2e;
 mod host;
+mod native;
 mod platform;
 mod ui;
 
@@ -50,6 +51,10 @@ fn main() {
         })
     });
 
+    ppdesk_viewer::set_fake_fail(&devflags::fake_native_fail());
+    let native_viewer = native::enabled();
+    core.with(|a| a.sm.native_viewer = native_viewer);
+
     let mut builder = tauri::Builder::default();
     if !overridden {
         // 第二个实例启动时聚焦已有主窗口；设置了 PPDESK_USER_DATA 时不加锁（同机跑两个实例做测试）
@@ -61,6 +66,7 @@ fn main() {
         .manage(core.clone())
         .manage(commands::PageLogLimiter::default())
         .manage(host::HostManager::default())
+        .manage(native::NativeManager::default())
         .invoke_handler(commands::handler())
         .on_page_load(ui::on_page_load)
         .on_window_event(ui::on_window_event)

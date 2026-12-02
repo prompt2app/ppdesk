@@ -7,6 +7,8 @@ members = [
   "crates/ppdesk-media",
   "crates/ppdesk-input",
   "crates/ppdesk-host",
+  "crates/ppdesk-rtc",
+  "crates/ppdesk-viewer",
   "src-tauri",
 ]
 
@@ -23,6 +25,8 @@ ppdesk-core = { path = "crates/ppdesk-core" }
 ppdesk-media = { path = "crates/ppdesk-media" }
 ppdesk-input = { path = "crates/ppdesk-input" }
 ppdesk-host = { path = "crates/ppdesk-host" }
+ppdesk-rtc = { path = "crates/ppdesk-rtc" }
+ppdesk-viewer = { path = "crates/ppdesk-viewer" }
 
 num-bigint = "0.4.6"
 num-traits = "0.2"

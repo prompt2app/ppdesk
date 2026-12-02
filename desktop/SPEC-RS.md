@@ -598,6 +598,9 @@ jobs:
 | M3-A：反复断开资源 | 9 次在不同阶段突然断开（输完码即关、出画面后关、传 64MB 文件中途关）：线程 30 → 34（峰值 39），RSS 144 → 146MB；无半截文件 | release + dev-flags（panic=unwind） | robustness.mjs |
 | M3-A：大文件接收内存 | 128MB 接收期间 RSS +1MB；控制端发送约 6.7MB/s，没触发背压（M2 时 24MB 38.8MB/s，同步 main 的控制端后约 5.5MB/s，待查） | 同上 | robustness.mjs |
 | M3-A：mac 光标形状 | 13 种标准光标 + macOS 15 起 24 个窗口边框调整光标按热点 / 尺寸 / 图像摘要比对；箭头与「禁止」同尺寸同热点靠图像区分；没有 NSApplication 的进程取不到（单测里不同步形状） | M5 Max，macOS 27 | `examples/cursor.rs` |
+| M3-B：原生控制端回环（同进程） | 抓屏 → 上屏 中位约 10ms（NullPresenter，不含合成）；VT 解码 1280×720 平均约 2ms；建立原生会话约 130ms | Rust 被控端测试画面 ↔ 原生控制端，debug | `ppdesk-viewer/tests/loopback.rs` |
+| M3-B：被控端出口丢包下的恢复 | 5%：缺 15 包全部经 NACK 补回、放弃 0、冻结 0；20%：缺 72 包补回 69、放弃 3 次（PLI）、冻结 1 次 | 同上，`fake_net_loss` | 同上 |
+| M3-B：原生 vs WebView 播放延迟（GUI） | 见 CI interop-mac「原生控制端延迟对比」步骤摘要；本机测时 Mac 锁屏（窗口不上屏）未取得 | 同一测试画面 1280×720，同机 | `tests/rs-native.mjs` |
 
 ## 18. M3 原生收流与显示（控制端）
 
@@ -902,7 +905,7 @@ enum DecodedFrame { CvPixelBuffer(..), D3d11Texture{tex, subresource}, I420{plan
 ### 18.14 安全
 
 - 原生模式下 SDP、DTLS 指纹、会话密钥都不进页面；页面能调用的原生命令只有 `native_attach/dc_send/stats/layout/close`（dev-flags 下多 `native_lat_*`），capabilities 只授权给 `viewer-*` 窗口，按窗口 label 找会话。
-- `native_dc_send`：只允许本会话已打开的 `ctrl/file/input`；文本 ≤ 256KB（SCTP 上限），二进制单次 ≤ 1MB；`input` 通道只放行 `{t:'mm'}`。
+- `native_dc_send`：只允许本会话已打开的 `ctrl/file/input`；文本 ≤ 256KB（SCTP 上限），二进制单次 ≤ 4MB（垫片把多个 ≤ 256KB 的文件分片合并成一次 invoke，Rust 侧按 16KB 再切开发送）；`input` 通道只放行 `{t:'mm'}`。
 - offer 指纹二次核对（§18.4）；被控端对 answer 的核对（M2）不变。
 - 新增依赖：objc2-metal、objc2-quartz-core、objc2-app-kit（MIT/Apache-2.0/Zlib 系）、windows crate 的 DirectComposition / Direct3D11 / MediaFoundation 特性（MIT/Apache-2.0）、libvpx（BSD-3）；都与 AGPL-3.0-only 兼容。不参考、不复制 RustDesk（AGPL）和 CrossDesk（GPL）的代码。
 
@@ -951,6 +954,24 @@ B 段验收：
 - 真机（gwin 被控端 → 用户的 Mac 控制端，跨公网，同一 RTT 状态下三组对比：Electron 控制端、Rust webview 模式、Rust 原生模式，各 60 次）：原生模式鼠标 → 画面 p50 ≤ RTT + 80ms、p90 ≤ RTT + 150ms；
   RTT ~200ms 有丢包的状态下，原生模式不再出现「多等一个 RTT」（组帧等待 p50 < 10ms），p50 比 Rust webview 模式至少低 RTT 的一半；只显示一个指针、形状跟随；拖窗口、滚网页 ≥ 30fps，冻结次数在统计里可见。
 - 连续 30 分钟原生会话：不掉线，RSS 增长 < 20MB，控制端 CPU（1080p60）记录在 §17。
+
+B 段完成情况（2026-12-02，mac）：
+- 代码：`crates/ppdesk-viewer`（组帧 / 解包 / NACK-PLI 状态机、`pipeline.rs` 解码线程 + 呈现线程 + 最新帧槽、`session.rs` webrtc-rs answerer、`mac/vt.rs` VT 同步解码、`mac/render.rs` Metal、`vpx.rs` libvpx FFI）；
+  `ppdesk-core` 的 `NativeOffer / NativeSignal / NativeStop` 效果与 `NativeState`；`src-tauri/src/native.rs`（画面视图插入、命令）；bridge 里的 `NativePeer` / `NativeDataChannel` 垫片（viewer.js 零改动）。
+- 与设计的差异：
+  - 降级：建立前任一步失败（能力检测、插画面视图、建解码器、协商）都在发 answer 之前，offer 直接交给页面走 WebView 播放（不需要 bye + 重连，用户无感）；
+    运行中失败（连续 3 个关键帧都解不出、解码线程 panic）发 bye `viewer-error`、结束并提示「本机画面解码出错，已改用兼容播放模式，请点击「重新连接」」，
+    该窗口之后一直用 WebView（`no_native`）；「自动重连一次」没做，因为重连要重新输验证码（信任设备可以自动的情况留到 M4 与偏好文件一起做）。
+  - 丢包测试开关改成 `PPDESK_FAKE_NET_LOSS`（被控端在 NACK 缓冲之后丢 RTP，等价于网络丢包，能被重传补回），没做接收端丢包的 `PPDESK_FAKE_RTP_LOSS`：
+    接收端在 SRTP 解密前丢包时，重传包会被 SRTP 重放保护拒绝，测不出 NACK。
+  - 统计：webrtc-rs 的统计按 W3C 改了单位与 id（timestamp 毫秒、jitter 秒、候选 id 去前缀），页面统计栏的「直连 / 中转」才对得上；入站视频统计由管线合成，另有 `ppdeskNative` 字段
+    （编码、平均解码 / 上屏耗时、缺包 / 恢复 / 放弃、可绘制区域与画面落点）。
+  - 测量钩子是 dev-flags 无关的 `native_lat` 命令（只读时间条码，不开就不读）；`harness-native.js` / `latency-rs.mjs` 合进 `tests/rs-native.mjs` 的延迟对比步骤。
+  - 指针：沿用 A 段（系统光标即对方指针，cur-caps inFrame:false），原生模式不另画指针；键鼠仍由 viewer.js 捕获，经垫片 `native_dc_send` 发出（input 通道不排序、带 q；ctrl 补发与滚轮前补位置不变）。
+- 测试：单测（组帧、解包、NACK、几何、统计合成、codec 选择、条码）；`tests/loopback.rs`：同进程 Rust 被控端 ↔ 原生控制端（60 帧、数据通道、文件、延迟样本），
+  被控端出口丢包 5%：120 帧中缺 15 包全部 NACK 补回、无冻结；20%：缺 72 包补回 69、放弃 3、冻结 1 次；
+  `tests/rs-native.mjs`（GUI 全流程，见 README）与 `rs-to-electron.mjs` 的原生（VP8 + libvpx）/ webview 两种模式进 CI interop-mac。
+- 未做：真机（gwin → 用户 Mac 跨公网）三组对比、30 分钟长测、偏好文件「兼容显示模式」、最小化时停止呈现（现在拿不到 drawable 时直接跳过这一帧）。
 
 **C 段：Windows 原生解码渲染 + CI**
 

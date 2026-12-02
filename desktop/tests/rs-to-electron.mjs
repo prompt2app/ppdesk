@@ -219,6 +219,15 @@ async function main() {
   assert(size === '1280x720', '假屏幕应为 1280x720：' + size);
   const stats = await rsWait('viewer', `(() => { const t = (document.getElementById('tb-stats').textContent || '').trim(); return t.includes('直连') ? t : null; })()`, '统计栏显示「直连」', 15000);
   log(`  收到画面 ${size}，统计：${stats.replace(/\s+/g, ' ')}`);
+  // 播放方式（SPEC-RS §18）：mac 默认原生控制端（Rust 收流；Electron 被控端的 offer 首选 VP8 → libvpx 解码），PPDESK_VIEWER=webview 时 WebView 播放
+  const wantNative = process.platform === 'darwin' && (process.env.PPDESK_VIEWER || '').toLowerCase() !== 'webview';
+  const native = await rsEval('viewer', `return document.documentElement.classList.contains('ppdesk-native');`);
+  assert(native === wantNative, `播放方式应为${wantNative ? '原生' : ' WebView'}`);
+  if (native) {
+    const ib = await rsEval('viewer', `const l = await window.__TAURI__.core.invoke('native_stats'); return l.find((s) => s.type === 'inbound-rtp');`);
+    log(`  原生控制端：${ib.ppdeskNative.codec} / ${ib.decoderImplementation}，已解码 ${ib.framesDecoded} 帧`);
+    if (process.env.E2E_EXPECT_VP8) assert(ib.ppdeskNative.codec === 'VP8' && ib.decoderImplementation === 'libvpx', 'Electron 被控端应走 VP8 + libvpx：' + ib.decoderImplementation);
+  }
   await waitFor(() => hostWindows(A).length === 1, 'Electron 被控端有 1 个 host 窗口', 5000);
   await waitFor(() => (rustState().activeSessions || []).some((s) => s.role === 'controller' && s.peerId === A.id), 'Rust 控制端 activeSessions 含对方', 5000);
 

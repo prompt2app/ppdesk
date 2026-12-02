@@ -1,0 +1,746 @@
+//! 原生控制端会话（SPEC-RS §18.3–18.5）：webrtc-rs 作为 answerer。
+//! - answer 只含一个编码：按 offer 里的顺序选第一个本机能解的（Electron 被控端 → VP8，Rust 被控端 → H.264），
+//!   用 offer 的 PT 和 fmtp 注册，保证双方对得上；反馈声明 nack / nack pli / ccm fir / transport-cc；
+//! - 不用 webrtc-rs 的 NACK 生成器和抖动缓冲：RTP 直接交给 [`crate::pipeline`]，由组帧器决定 NACK / PLI，本模块只负责写 RTCP；
+//! - SDP 与 DTLS 指纹不经过页面；offer 的指纹先由 SessionManager 用 fmac 校验，这里再确认 webrtc-rs 用到的指纹都在其中；
+//! - DataChannel、连接状态、画面尺寸以事件交给页面里的 NativePeer 垫片（[`ViewerEnv::emit`]）；
+//!   页面接上之前产生的事件按顺序排队，接上时一次交出（[`ViewerSession::attach`]）。
+
+use crate::depack::Codec;
+use crate::pipeline::{LatSample, PipeEvent, PipeStats, Pipeline};
+use crate::present::{Layout, Presenter};
+use crate::{assembler::RtpIn, decode};
+use rtc::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
+use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtcp::transport_feedbacks::transport_layer_nack::{nack_pairs_from_sequence_numbers, TransportLayerNack};
+use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+use rtc::statistics::report::RTCStatsReportEntry;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    configure_rtcp_reports, configure_twcc_receiver_only, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceConnectionState, RTCPeerConnectionIceEvent, RTCPeerConnectionState, SettingEngineBuilder, StatsSelector,
+};
+
+/// 页面接上之前最多排队的事件数（超过后丢最早的 dc 消息之外的事件也没有意义：直接结束排队）
+const MAX_PAGE_QUEUE: usize = 4000;
+/// 页面一次发来的二进制数据按这个大小切成 DataChannel 消息（与 rtc-common.js 的文件分片相同）
+pub const BIN_CHUNK: usize = 16 * 1024;
+
+pub struct ViewerConfig {
+    pub conn_id: String,
+    pub ice_servers: Value,
+    pub offer_sdp: String,
+}
+
+pub trait ViewerEnv: Send + Sync + 'static {
+    /// 发信令给对方（answer / ice），由 SessionManager 加 fmac 后经服务器转发
+    fn send_signal(&self, data: Value);
+    /// 发给页面的事件（`native:*`）
+    fn emit(&self, event: &str, payload: Value);
+    /// 原生管线出现不可恢复的错误（只调用一次）：外层结束会话、下次连接改用 WebView 播放
+    fn fatal(&self, detail: &str);
+}
+
+/// offer 里本机能解的第一个视频编码：(编码, PT, rtpmap 名, fmtp)
+pub fn choose_codec(sdp: &str) -> Option<(Codec, u8, String, String)> {
+    let mut order: Vec<u8> = vec![];
+    let mut in_video = false;
+    let mut rtpmap: HashMap<u8, String> = HashMap::new();
+    let mut fmtp: HashMap<u8, String> = HashMap::new();
+    for line in sdp.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(m) = line.strip_prefix("m=") {
+            in_video = m.starts_with("video ");
+            if in_video && order.is_empty() {
+                order = m.split_whitespace().skip(3).filter_map(|p| p.parse().ok()).collect();
+            }
+            continue;
+        }
+        if !in_video {
+            continue;
+        }
+        if let Some(r) = line.strip_prefix("a=rtpmap:") {
+            if let Some((pt, name)) = r.split_once(' ') {
+                if let Ok(pt) = pt.parse() {
+                    rtpmap.entry(pt).or_insert_with(|| name.to_string());
+                }
+            }
+        } else if let Some(r) = line.strip_prefix("a=fmtp:") {
+            if let Some((pt, p)) = r.split_once(' ') {
+                if let Ok(pt) = pt.parse() {
+                    fmtp.entry(pt).or_insert_with(|| p.to_string());
+                }
+            }
+        }
+    }
+    for pt in order {
+        let Some(name) = rtpmap.get(&pt) else { continue };
+        let lname = name.to_ascii_lowercase();
+        let f = fmtp.get(&pt).cloned().unwrap_or_default();
+        let codec = if lname.starts_with("vp8/") {
+            Codec::Vp8
+        } else if lname.starts_with("h264/") {
+            // 只支持 packetization-mode=1（单 NAL、STAP-A、FU-A）
+            let pm1 = f.split(';').any(|kv| kv.trim() == "packetization-mode=1");
+            if !pm1 {
+                continue;
+            }
+            Codec::H264
+        } else {
+            continue;
+        };
+        if decode::supported(codec) {
+            return Some((codec, pt, name.clone(), f));
+        }
+    }
+    None
+}
+
+enum Ev {
+    State(RTCPeerConnectionState),
+    Ice(RTCIceConnectionState),
+    Candidate(Value),
+    Dc(Arc<dyn DataChannel>),
+    Track(Arc<dyn TrackRemote>),
+    DcEvent(String, DataChannelEvent),
+    Pipe(PipeEvent),
+    Signal(Value),
+    Close,
+}
+
+struct Handler(mpsc::UnboundedSender<Ev>);
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Handler {
+    async fn on_ice_candidate(&self, ev: RTCPeerConnectionIceEvent) {
+        if let Some(c) = ppdesk_rtc::candidate_json(&ev) {
+            let _ = self.0.send(Ev::Candidate(c));
+        }
+    }
+    async fn on_ice_connection_state_change(&self, s: RTCIceConnectionState) {
+        let _ = self.0.send(Ev::Ice(s));
+    }
+    async fn on_connection_state_change(&self, s: RTCPeerConnectionState) {
+        let _ = self.0.send(Ev::State(s));
+    }
+    async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
+        let _ = self.0.send(Ev::Dc(dc));
+    }
+    async fn on_track(&self, t: Arc<dyn TrackRemote>) {
+        let _ = self.0.send(Ev::Track(t));
+    }
+}
+
+#[derive(Default)]
+struct PageQueue {
+    attached: bool,
+    queue: Vec<Value>,
+}
+
+struct Shared {
+    pc: Arc<dyn PeerConnection>,
+    dcs: tokio::sync::Mutex<HashMap<String, Arc<dyn DataChannel>>>,
+    pipeline: Mutex<Option<Pipeline>>,
+    page: Mutex<PageQueue>,
+    env: Arc<dyn ViewerEnv>,
+    codec: Codec,
+    fatal_sent: AtomicBool,
+    closed: AtomicBool,
+    rtt_ms: AtomicU32,
+    /// 对方视频流的 SSRC（NACK / PLI 的 media_ssrc）
+    ssrc: AtomicU32,
+    conn_id: String,
+}
+
+impl Shared {
+    /// 发给页面；页面还没接上时排队（保证顺序）
+    fn page(&self, event: &str, payload: Value) {
+        let Ok(mut q) = self.page.lock() else { return };
+        if q.attached {
+            drop(q);
+            self.env.emit(event, payload);
+        } else if q.queue.len() < MAX_PAGE_QUEUE {
+            q.queue.push(json!({"e": event, "d": payload}));
+        }
+    }
+
+    fn fatal(&self, detail: &str) {
+        if self.closed.load(Ordering::Relaxed) || self.fatal_sent.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        log::error!("[viewer] 原生控制端出错，结束会话 {}：{detail}", self.conn_id);
+        self.env.fatal(detail);
+    }
+}
+
+pub struct ViewerSession {
+    tx: mpsc::UnboundedSender<Ev>,
+    shared: Arc<Shared>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl ViewerSession {
+    /// 建连接并发出 answer。返回 Err 时还没有发 answer，外层可以把 offer 交给页面走 WebView 播放（SPEC-RS §18.13）
+    pub async fn start(cfg: ViewerConfig, env: Arc<dyn ViewerEnv>, presenter: Box<dyn Presenter>) -> Result<ViewerSession, String> {
+        let (codec, pt, name, fmtp) = choose_codec(&cfg.offer_sdp).ok_or("offer 里没有本机能解码的视频编码")?;
+        // 探测解码器能否建立（测试开关 decoder 在这里生效）
+        drop(decode::create(codec)?);
+        let desc = RTCSessionDescription::offer(cfg.offer_sdp.clone()).map_err(|e| format!("offer 无效：{e}"))?;
+        ppdesk_rtc::check_fingerprints(&desc)?;
+
+        let mut me = MediaEngine::default();
+        let mime = format!("video/{}", name.split('/').next().unwrap_or("VP8"));
+        me.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec { mime_type: mime, clock_rate: 90000, channels: 0, sdp_fmtp_line: fmtp, rtcp_feedback: vec![] },
+                payload_type: pt,
+            },
+            RtpCodecKind::Video,
+        )
+        .map_err(|e| format!("注册编码失败：{e}"))?;
+        for (typ, parameter) in [("nack", ""), ("nack", "pli"), ("ccm", "fir")] {
+            me.register_feedback(RTCPFeedback { typ: typ.into(), parameter: parameter.into() }, RtpCodecKind::Video);
+        }
+        let reg = rtc::interceptor::Registry::new();
+        let reg = configure_twcc_receiver_only(reg, &mut me).map_err(|e| format!("注册 TWCC 失败：{e}"))?;
+        let reg = configure_rtcp_reports(reg);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+        let rcfg = RTCConfigurationBuilder::new().with_ice_servers(ppdesk_rtc::ice_servers(&cfg.ice_servers)).build();
+        let se = SettingEngineBuilder::new().with_sctp_max_message_size(SctpMaxMessageSize::Bounded(ppdesk_rtc::MAX_MESSAGE_SIZE)).build();
+        let pc = PeerConnectionBuilder::new()
+            .with_configuration(rcfg)
+            .with_setting_engine(se)
+            .with_media_engine(me)
+            .with_interceptor_registry(reg)
+            .with_handler(Arc::new(Handler(tx.clone())))
+            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+            .build()
+            .await
+            .map_err(|e| format!("创建 PeerConnection 失败：{e}"))?;
+        let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+        let negotiate = async {
+            pc.set_remote_description(desc).await.map_err(|e| format!("setRemoteDescription 失败：{e}"))?;
+            let answer = pc.create_answer(None).await.map_err(|e| format!("createAnswer 失败：{e}"))?;
+            pc.set_local_description(answer).await.map_err(|e| format!("setLocalDescription 失败：{e}"))?;
+            pc.local_description().await.map(|d| d.sdp).ok_or_else(|| "没有本地描述".to_string())
+        };
+        let sdp = match negotiate.await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tokio::time::timeout(Duration::from_secs(3), pc.close()).await;
+                return Err(e);
+            }
+        };
+        let tx2 = tx.clone();
+        let pipeline = Pipeline::start(
+            codec,
+            presenter,
+            Arc::new(move |e| {
+                let _ = tx2.send(Ev::Pipe(e));
+            }),
+        );
+        let shared = Arc::new(Shared {
+            pc,
+            dcs: tokio::sync::Mutex::new(HashMap::new()),
+            pipeline: Mutex::new(Some(pipeline)),
+            page: Mutex::new(PageQueue::default()),
+            env: env.clone(),
+            codec,
+            fatal_sent: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            rtt_ms: AtomicU32::new(0),
+            ssrc: AtomicU32::new(0),
+            conn_id: cfg.conn_id.clone(),
+        });
+        env.send_signal(json!({"kind": "answer", "sdp": sdp}));
+        log::info!("[viewer] 原生控制端已发送 answer {}（{} PT {pt}）", cfg.conn_id, codec.name());
+        let sh = shared.clone();
+        let tx_out = tx.clone();
+        let task = tokio::spawn(async move {
+            let mut actor = Actor { sh, tx: tx.clone(), track: None, tasks: vec![] };
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Some(Ev::Close) | None => break,
+                        Some(ev) => actor.on_event(ev).await,
+                    },
+                    _ = tick.tick() => actor.on_tick().await,
+                }
+            }
+            actor.shutdown().await;
+        });
+        Ok(ViewerSession { tx: tx_out, shared, task: Some(task) })
+    }
+
+    pub fn codec(&self) -> Codec {
+        self.shared.codec
+    }
+
+    /// 对方发来的信令（ice）
+    pub fn signal(&self, data: Value) {
+        let _ = self.tx.send(Ev::Signal(data));
+    }
+
+    /// 页面接上：交出排队的事件，之后的事件直接发给页面
+    pub fn attach(&self) -> Vec<Value> {
+        let Ok(mut q) = self.shared.page.lock() else { return vec![] };
+        q.attached = true;
+        std::mem::take(&mut q.queue)
+    }
+
+    async fn dc(&self, label: &str) -> Result<Arc<dyn DataChannel>, String> {
+        self.shared.dcs.lock().await.get(label).cloned().ok_or_else(|| format!("通道 {label} 不存在"))
+    }
+
+    /// 发文本消息；返回发送后的缓冲字节数
+    pub async fn send_text(&self, label: &str, text: &str) -> Result<usize, String> {
+        let dc = self.dc(label).await?;
+        dc.send_text(text).await.map_err(|e| format!("发送失败：{e}"))?;
+        Ok(dc.outstanding_bytes().await.unwrap_or(0))
+    }
+
+    /// 发二进制（页面合并发来的若干片，按 [`BIN_CHUNK`] 切成消息）；返回发送后的缓冲字节数
+    pub async fn send_binary(&self, label: &str, data: &[u8]) -> Result<usize, String> {
+        let dc = self.dc(label).await?;
+        for piece in data.chunks(BIN_CHUNK) {
+            dc.send(bytes::BytesMut::from(piece)).await.map_err(|e| format!("发送失败：{e}"))?;
+        }
+        Ok(dc.outstanding_bytes().await.unwrap_or(0))
+    }
+
+    pub async fn buffered(&self, label: &str) -> usize {
+        match self.dc(label).await {
+            Ok(dc) => dc.outstanding_bytes().await.unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn set_layout(&self, l: Layout) {
+        if let Ok(p) = self.shared.pipeline.lock() {
+            if let Some(p) = p.as_ref() {
+                p.set_layout(l);
+            }
+        }
+    }
+
+    pub fn pipe_stats(&self) -> PipeStats {
+        self.shared.pipeline.lock().ok().and_then(|p| p.as_ref().map(Pipeline::stats)).unwrap_or_default()
+    }
+
+    pub fn measure(&self, on: bool) {
+        if let Ok(p) = self.shared.pipeline.lock() {
+            if let Some(p) = p.as_ref() {
+                p.measure(on);
+            }
+        }
+    }
+
+    pub fn lat_samples(&self) -> Vec<LatSample> {
+        self.shared.pipeline.lock().ok().and_then(|p| p.as_ref().map(Pipeline::lat_samples)).unwrap_or_default()
+    }
+
+    /// W3C 风格的统计（页面的 getStats 垫片用）：transport、candidate-pair、local/remote-candidate 来自 webrtc-rs，
+    /// inbound-rtp 用 webrtc-rs 的收包统计加上本地组帧、解码、呈现的数字
+    pub async fn stats(&self) -> Value {
+        stats_json(&self.shared).await
+    }
+
+    /// 结束会话（关 PC、停管线）；可重复调用
+    pub async fn close(mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(Ev::Close);
+        if let Some(t) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+        }
+    }
+}
+
+impl Drop for ViewerSession {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(Ev::Close);
+    }
+}
+
+struct Actor {
+    sh: Arc<Shared>,
+    tx: mpsc::UnboundedSender<Ev>,
+    track: Option<Arc<dyn TrackRemote>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Actor {
+    async fn on_event(&mut self, ev: Ev) {
+        match ev {
+            Ev::State(s) => {
+                log::info!("[viewer] 原生连接状态 {s} {}", self.sh.conn_id);
+                self.sh.page("native:state", json!({"connectionState": s.to_string()}));
+            }
+            Ev::Ice(s) => self.sh.page("native:ice", json!({"iceConnectionState": s.to_string()})),
+            Ev::Candidate(c) => self.sh.env.send_signal(json!({"kind": "ice", "candidate": c})),
+            Ev::Signal(data) => {
+                if data.get("kind").and_then(Value::as_str) == Some("ice") {
+                    if let Some(init) = data.get("candidate").and_then(ppdesk_rtc::candidate_init) {
+                        if let Err(e) = self.sh.pc.add_ice_candidate(init).await {
+                            log::debug!("[viewer] addIceCandidate 失败 {e}");
+                        }
+                    }
+                }
+            }
+            Ev::Dc(dc) => self.on_dc(dc).await,
+            Ev::DcEvent(label, e) => match e {
+                DataChannelEvent::OnMessage(m) => {
+                    if m.is_string {
+                        let text = String::from_utf8_lossy(&m.data).into_owned();
+                        self.sh.page("native:dc-msg", json!({"label": label, "text": text}));
+                    } else {
+                        // 控制端页面不收二进制（文件只从控制端发往被控端）；按 base64 交给页面以免丢失
+                        self.sh.page("native:dc-msg", json!({"label": label, "b64": b64(&m.data)}));
+                    }
+                }
+                DataChannelEvent::OnClose => {
+                    self.sh.dcs.lock().await.remove(&label);
+                    self.sh.page("native:dc-close", json!({"label": label}));
+                }
+                _ => {}
+            },
+            Ev::Track(t) => self.on_track(t),
+            Ev::Pipe(p) => self.on_pipe(p).await,
+            Ev::Close => {}
+        }
+    }
+
+    async fn on_dc(&mut self, dc: Arc<dyn DataChannel>) {
+        let label = dc.label().await.unwrap_or_default();
+        let ordered = dc.ordered().await.unwrap_or(true);
+        let max_retransmits = dc.max_retransmits().await.ok().flatten();
+        let id = dc.id();
+        self.sh.dcs.lock().await.insert(label.clone(), dc.clone());
+        log::info!("[viewer] 通道 {label} 已打开 {}", self.sh.conn_id);
+        self.sh.page("native:dc-open", json!({"label": label, "id": id, "ordered": ordered, "maxRetransmits": max_retransmits}));
+        let tx = self.tx.clone();
+        self.tasks.push(tokio::spawn(async move {
+            while let Some(ev) = dc.poll().await {
+                let closed = matches!(ev, DataChannelEvent::OnClose);
+                if tx.send(Ev::DcEvent(label.clone(), ev)).is_err() || closed {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn on_track(&mut self, t: Arc<dyn TrackRemote>) {
+        if self.track.is_some() {
+            return;
+        }
+        log::info!("[viewer] 收到视频轨道 {}", self.sh.conn_id);
+        self.track = Some(t.clone());
+        let sh = self.sh.clone();
+        self.tasks.push(tokio::spawn(async move {
+            let tx = sh.pipeline.lock().ok().and_then(|p| p.as_ref().map(Pipeline::sender)).flatten();
+            let Some(tx) = tx else { return };
+            while let Some(ev) = t.poll().await {
+                if let TrackRemoteEvent::OnRtpPacket(p) = ev {
+                    sh.ssrc.store(p.header.ssrc, Ordering::Relaxed);
+                    let pkt = RtpIn {
+                        seq: p.header.sequence_number,
+                        ts: p.header.timestamp,
+                        marker: p.header.marker,
+                        payload: p.payload,
+                        arrival: Instant::now(),
+                    };
+                    if tx.send(pkt).is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    async fn on_pipe(&mut self, e: PipeEvent) {
+        match e {
+            PipeEvent::Nack(seqs) => {
+                if let Some(t) = &self.track {
+                    let nack = TransportLayerNack {
+                        sender_ssrc: 1,
+                        media_ssrc: self.sh.ssrc.load(Ordering::Relaxed),
+                        nacks: nack_pairs_from_sequence_numbers(&seqs),
+                    };
+                    if let Err(e) = t.write_rtcp(vec![Box::new(nack)]).await {
+                        log::debug!("[viewer] 发 NACK 失败 {e}");
+                    }
+                }
+            }
+            PipeEvent::Pli => {
+                if let Some(t) = &self.track {
+                    let pli = PictureLossIndication { sender_ssrc: 1, media_ssrc: self.sh.ssrc.load(Ordering::Relaxed) };
+                    if let Err(e) = t.write_rtcp(vec![Box::new(pli)]).await {
+                        log::debug!("[viewer] 发 PLI 失败 {e}");
+                    }
+                }
+            }
+            PipeEvent::Size { width, height } => {
+                log::info!("[viewer] 画面尺寸 {width}×{height} {}", self.sh.conn_id);
+                self.sh.page("native:video", json!({"width": width, "height": height}));
+            }
+            PipeEvent::FirstPresent => {
+                log::info!("[viewer] 第一帧已上屏 {}", self.sh.conn_id);
+                self.sh.page("native:first-frame", json!({}));
+            }
+            PipeEvent::Fatal(d) => self.sh.fatal(&d),
+        }
+    }
+
+    async fn on_tick(&mut self) {
+        let report = self.sh.pc.get_stats(Instant::now(), StatsSelector::None).await;
+        let mut selected = String::new();
+        for e in report.iter() {
+            if let RTCStatsReportEntry::Transport(t) = e {
+                selected = t.selected_candidate_pair_id.clone();
+            }
+        }
+        for e in report.iter() {
+            if let RTCStatsReportEntry::IceCandidatePair(p) = e {
+                let sel = if selected.is_empty() { p.nominated } else { p.stats.id == selected };
+                if sel && p.current_round_trip_time > 0.0 {
+                    let ms = (p.current_round_trip_time * 1000.0).round() as u32;
+                    self.sh.rtt_ms.store(ms, Ordering::Relaxed);
+                    if let Ok(pl) = self.sh.pipeline.lock() {
+                        if let Some(pl) = pl.as_ref() {
+                            pl.set_rtt(Duration::from_millis(ms as u64));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.sh.pc.close()).await;
+        let p = self.sh.pipeline.lock().ok().and_then(|mut p| p.take());
+        if let Some(p) = p {
+            // 停管线要等两个线程退出（最多一帧的解码 / 呈现时间），不要卡住异步运行时
+            let _ = tokio::task::spawn_blocking(move || drop(p)).await;
+        }
+        log::info!("[viewer] 原生控制端会话已结束 {}", self.sh.conn_id);
+    }
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+async fn stats_json(sh: &Shared) -> Value {
+    let report = sh.pc.get_stats(Instant::now(), StatsSelector::None).await;
+    let ps = sh.pipeline.lock().ok().and_then(|p| p.as_ref().map(Pipeline::stats)).unwrap_or_default();
+    let mut out = vec![];
+    let mut have_inbound = false;
+    for e in report.iter() {
+        let v = match e {
+            RTCStatsReportEntry::Transport(t) => serde_json::to_value(t).ok(),
+            RTCStatsReportEntry::IceCandidatePair(t) => serde_json::to_value(t).ok(),
+            RTCStatsReportEntry::LocalCandidate(t) => serde_json::to_value(t).ok(),
+            RTCStatsReportEntry::RemoteCandidate(t) => serde_json::to_value(t).ok(),
+            RTCStatsReportEntry::Codec(t) => serde_json::to_value(t).ok(),
+            RTCStatsReportEntry::InboundRtp(t) => {
+                let v = serde_json::to_value(t).ok();
+                if v.as_ref().and_then(|v| v.get("kind")).and_then(Value::as_str).is_some_and(|k| k != "video") {
+                    None
+                } else {
+                    have_inbound = true;
+                    v.map(|v| merge_inbound(v, &ps, sh.codec))
+                }
+            }
+            _ => None,
+        };
+        if let Some(v) = v {
+            out.push(normalize_stats(v));
+        }
+    }
+    if !have_inbound {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        out.push(merge_inbound(json!({"id": "IT-native", "type": "inbound-rtp", "timestamp": now}), &ps, sh.codec));
+    }
+    Value::Array(out)
+}
+
+/// webrtc-rs 的统计与浏览器的差异，按 W3C 改过来（页面的 rtc-common.js 按浏览器的格式读）：
+/// timestamp 是秒 → 毫秒；候选的 id 带前缀、与候选对里的 localCandidateId / remoteCandidateId 对不上 → 去掉前缀；
+/// jitter 是 RTP 时间戳单位 → 秒；relayProtocol / tcpType 的 "Unspecified" → 去掉
+fn normalize_stats(mut v: Value) -> Value {
+    let Some(o) = v.as_object_mut() else { return v };
+    if let Some(t) = o.get("timestamp").and_then(Value::as_f64) {
+        o.insert("timestamp".into(), json!((t * 1000.0).round()));
+    }
+    let typ = o.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    if typ == "local-candidate" || typ == "remote-candidate" {
+        if let Some(id) = o.get("id").and_then(Value::as_str) {
+            let id = id.trim_start_matches("RTCLocalIceCandidate_").trim_start_matches("RTCRemoteIceCandidate_").to_string();
+            o.insert("id".into(), json!(id));
+        }
+        for k in ["relayProtocol", "tcpType"] {
+            if o.get(k).and_then(Value::as_str).is_some_and(|x| x.eq_ignore_ascii_case("unspecified")) {
+                o.remove(k);
+            }
+        }
+    }
+    if typ == "inbound-rtp" {
+        if let Some(j) = o.get("jitter").and_then(Value::as_f64) {
+            o.insert("jitter".into(), json!(j / 90_000.0));
+        }
+    }
+    v
+}
+
+fn merge_inbound(mut v: Value, ps: &PipeStats, codec: Codec) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        let a = &ps.asm;
+        o.insert("kind".into(), json!("video"));
+        o.insert("mediaType".into(), json!("video"));
+        o.insert("framesDecoded".into(), json!(ps.frames_decoded));
+        o.insert("keyFramesDecoded".into(), json!(ps.key_frames_decoded));
+        o.insert("framesReceived".into(), json!(a.frames));
+        o.insert("framesDropped".into(), json!(ps.frames_dropped + a.skipped_frames));
+        o.insert("framesRendered".into(), json!(ps.frames_presented));
+        o.insert("frameWidth".into(), json!(ps.width));
+        o.insert("frameHeight".into(), json!(ps.height));
+        o.insert("freezeCount".into(), json!(ps.freeze_count));
+        o.insert("totalFreezesDuration".into(), json!(ps.total_freezes_ms / 1000.0));
+        o.insert("totalDecodeTime".into(), json!(ps.total_decode_ms / 1000.0));
+        o.insert("decoderImplementation".into(), json!(ps.decoder));
+        o.insert("nackCount".into(), json!(a.nack_count));
+        o.insert("pliCount".into(), json!(a.pli_count));
+        if o.get("bytesReceived").and_then(Value::as_u64).unwrap_or(0) == 0 {
+            o.insert("bytesReceived".into(), json!(a.bytes));
+            o.insert("packetsReceived".into(), json!(a.packets));
+        }
+        // 原生管线自己的数字（统计栏 / 测试用）
+        o.insert(
+            "ppdeskNative".into(),
+            json!({
+                "codec": codec.name(),
+                "decodeErrors": ps.decode_errors,
+                "avgDecodeMs": if ps.frames_decoded > 0 { ps.total_decode_ms / ps.frames_decoded as f64 } else { 0.0 },
+                "avgPresentMs": if ps.frames_presented > 0 { ps.total_present_ms / ps.frames_presented as f64 } else { 0.0 },
+                "missing": a.missing,
+                "nackPackets": a.nack_packets,
+                "recovered": a.recovered,
+                "avgRecoverMs": if a.recovered > 0 { a.recover_ms_total as f64 / a.recovered as f64 } else { 0.0 },
+                "giveups": a.giveups,
+                "late": a.late,
+                "duplicates": a.duplicates,
+                "depackErrors": a.depack_errors,
+                "rttMs": ps.rtt_ms,
+                "drawable": ps.drawable,
+                "viewport": ps.viewport,
+            }),
+        );
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHROME_OFFER: &str = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 97 102 103 45\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n\
+a=rtpmap:102 H264/90000\r\na=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n\
+a=rtpmap:103 H264/90000\r\na=fmtp:103 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f\r\na=rtpmap:45 AV1/90000\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+
+    const RUST_OFFER: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n\
+a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n";
+
+    #[test]
+    fn picks_first_decodable_in_offer_order() {
+        let c = choose_codec(CHROME_OFFER);
+        if crate::vpx::available() {
+            let (codec, pt, name, _) = c.unwrap();
+            assert_eq!((codec, pt, name.as_str()), (Codec::Vp8, 96, "VP8/90000"));
+        } else if cfg!(target_os = "macos") {
+            let (codec, pt, _, f) = c.unwrap();
+            assert_eq!((codec, pt), (Codec::H264, 102));
+            assert!(f.contains("packetization-mode=1"));
+        } else {
+            assert!(c.is_none());
+        }
+        let r = choose_codec(RUST_OFFER);
+        if cfg!(target_os = "macos") {
+            let (codec, pt, _, f) = r.unwrap();
+            assert_eq!((codec, pt), (Codec::H264, 102));
+            assert!(f.contains("42e01f"));
+        }
+    }
+
+    #[test]
+    fn rejects_mode0_only_and_unknown() {
+        let only_mode0 = "m=video 9 X 103\r\na=rtpmap:103 H264/90000\r\na=fmtp:103 packetization-mode=0\r\n";
+        assert!(choose_codec(only_mode0).is_none());
+        assert!(choose_codec("m=video 9 X 45\r\na=rtpmap:45 AV1/90000\r\n").is_none());
+        assert!(choose_codec("").is_none());
+    }
+
+    #[test]
+    fn base64() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn stats_normalized_like_browser() {
+        let c = normalize_stats(
+            json!({"type": "local-candidate", "id": "RTCLocalIceCandidate_candidate:abc", "timestamp": 1.5, "relayProtocol": "Unspecified"}),
+        );
+        assert_eq!(c["id"], "candidate:abc");
+        assert_eq!(c["timestamp"], 1500.0);
+        assert!(c.get("relayProtocol").is_none());
+        let r = normalize_stats(json!({"type": "inbound-rtp", "jitter": 900.0}));
+        assert!((r["jitter"].as_f64().unwrap() - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn inbound_merge_has_page_fields() {
+        let ps = PipeStats { frames_decoded: 10, width: 1280, height: 720, decoder: "x".into(), ..Default::default() };
+        let v = merge_inbound(json!({"id": "a", "type": "inbound-rtp"}), &ps, Codec::H264);
+        for k in [
+            "framesDecoded",
+            "framesReceived",
+            "framesDropped",
+            "frameWidth",
+            "frameHeight",
+            "freezeCount",
+            "totalFreezesDuration",
+            "decoderImplementation",
+            "bytesReceived",
+        ] {
+            assert!(v.get(k).is_some(), "{k}");
+        }
+        assert_eq!(v["kind"], "video");
+    }
+}

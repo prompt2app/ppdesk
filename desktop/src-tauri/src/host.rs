@@ -58,6 +58,7 @@ impl HostManager {
             fake_screens: crate::devflags::fake_screen_count(),
             fake_input: crate::devflags::fake_input(),
             fake_loss: crate::devflags::fake_loss(),
+            fake_net_loss: crate::devflags::fake_net_loss(),
             // 只在本进程的第一个会话里模拟出错，之后的连接应恢复正常（验证出错不影响后续会话）
             fake_panic: if FAKE_PANIC_USED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 ppdesk_host::FakePanic::None

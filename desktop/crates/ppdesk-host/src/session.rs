@@ -220,7 +220,7 @@ impl Session {
             quality.level
         );
 
-        let pc = rtc_conn::build(&cfg.ice_servers, pc_tx).await.map_err(|e| ("host-error", e))?;
+        let pc = rtc_conn::build(&cfg.ice_servers, cfg.fake_net_loss, pc_tx).await.map_err(|e| ("host-error", e))?;
         // 从这里起提前返回（?）也会关闭连接、停止任务
         let mut teardown = Teardown::new(pc.clone());
         let ssrc = rand_u32();

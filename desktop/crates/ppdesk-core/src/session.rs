@@ -34,6 +34,8 @@ pub const MAX_SIGNAL_BYTES: usize = 60 * 1024;
 const RESERVED_KINDS: [&str; 3] = ["challenge", "auth", "auth-result"];
 pub const VIEWER_KINDS: [&str; 3] = ["answer", "ice", "hangup"];
 pub const HOST_KINDS: [&str; 3] = ["offer", "ice", "hangup"];
+/// 原生控制端出错结束时交给页面的原因（页面没有对应的代码，按「原因：…」原样显示）
+pub const NATIVE_FAILED_REASON: &str = "本机画面解码出错，已改用兼容播放模式，请点击「重新连接」";
 
 /// 信令发送（同步：返回是否已交给已打开的 WebSocket）
 pub trait Transport: Send + Sync {
@@ -123,6 +125,34 @@ pub enum Effect {
     },
     /// 悬浮条会话列表（空表示关闭悬浮条）
     Overlay(Vec<Value>),
+    /// 原生控制端（SPEC-RS §18）：offer 已通过 fmac 校验，交给 Rust 收流；外层建好后调用
+    /// [`SessionManager::native_result`]（失败则 offer 改交页面，走 WebView 播放）
+    NativeOffer {
+        label: String,
+        conn_id: String,
+        sdp: String,
+        ice_servers: Value,
+    },
+    /// 投递给原生控制端会话的信令（对方的 ice）
+    NativeSignal {
+        label: String,
+        data: Value,
+    },
+    /// 结束原生控制端会话
+    NativeStop {
+        label: String,
+    },
+}
+
+/// 控制端的媒体走哪条路（SPEC-RS §18.3）
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeState {
+    /// WebView 播放（页面自己的 RTCPeerConnection）
+    Off,
+    /// offer 已交给原生会话、还没有结果：对方的 ice 先存着
+    Pending { offer: Value, ice: Vec<Value> },
+    /// 原生控制端在收流：ice 直接给 Rust，页面只拿到不含 SDP 的 {kind:'offer', native:true}
+    Active,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +189,9 @@ pub struct Controller {
     loads: u32,
     allow_close: bool,
     close_prompt: bool,
+    pub native: NativeState,
+    /// 本窗口的原生控制端出过错：之后（含「重新连接」）一律用 WebView 播放
+    pub no_native: bool,
 }
 
 pub struct Host {
@@ -198,6 +231,8 @@ pub struct SessionManager {
     pending_byes: Vec<Value>,
     presence: HashMap<String, bool>,
     effects: Vec<Effect>,
+    /// 是否尝试原生控制端（外层按平台能力和 PPDESK_VIEWER 设置）
+    pub native_viewer: bool,
 }
 
 pub fn fmt_id(id: &str) -> String {
@@ -272,6 +307,7 @@ impl SessionManager {
             pending_byes: vec![],
             presence: HashMap::new(),
             effects: vec![],
+            native_viewer: false,
         }
     }
 
@@ -477,6 +513,8 @@ impl SessionManager {
             loads: 0,
             allow_close: false,
             close_prompt: false,
+            native: NativeState::Off,
+            no_native: false,
         });
         self.fx(Effect::OpenViewer {
             label, conn_id: conn_id.clone(), peer_id: id.clone(), title: format!("远程控制 {}", fmt_id(&id))
@@ -509,6 +547,10 @@ impl SessionManager {
             self.send_bye(&old, "reconnect");
         }
         let mut c = self.controllers.remove(i);
+        if c.native != NativeState::Off {
+            c.native = NativeState::Off;
+            self.fx(Effect::NativeStop { label: c.label.clone() });
+        }
         c.conn_id = new_uuid();
         let conn_id = c.conn_id.clone();
         self.controllers.push(c);
@@ -540,6 +582,7 @@ impl SessionManager {
             return;
         }
         self.controllers[i].state = CState::Ended;
+        self.stop_native(i);
         if notify {
             let r = if reason.is_empty() { "closed" } else { reason };
             self.deliver_viewer(conn_id, json!({"kind": "bye", "reason": r}));
@@ -636,12 +679,37 @@ impl SessionManager {
                     return;
                 }
                 let sdp = data.get("sdp").cloned().unwrap_or(Value::Null);
+                let c = &mut self.controllers[i];
+                if self.native_viewer && !c.no_native && c.native == NativeState::Off {
+                    c.native = NativeState::Pending { offer: sdp.clone(), ice: vec![] };
+                    let label = c.label.clone();
+                    let ice_servers = self.transport.ice_servers();
+                    self.fx(Effect::NativeOffer { label, conn_id, sdp: sdp_text(Some(&sdp)).to_string(), ice_servers });
+                    return;
+                }
                 self.deliver_viewer(&conn_id, json!({"kind": "offer", "sdp": sdp}));
             }
             _ => {
                 // 其余消息（ice / hangup / toast 等）只在认证通过后转给 viewer
                 if self.controllers[i].state != CState::Active {
                     return;
+                }
+                // 原生控制端：对方的 ice 给 Rust（结果出来之前先存着）；其余照常给页面
+                if kind == "ice" {
+                    match &mut self.controllers[i].native {
+                        NativeState::Pending { ice, .. } => {
+                            if ice.len() < MAX_QUEUE {
+                                ice.push(data.clone());
+                            }
+                            return;
+                        }
+                        NativeState::Active => {
+                            let label = self.controllers[i].label.clone();
+                            self.fx(Effect::NativeSignal { label, data: data.clone() });
+                            return;
+                        }
+                        NativeState::Off => {}
+                    }
                 }
                 self.deliver_viewer(&conn_id, data.clone());
             }
@@ -699,6 +767,87 @@ impl SessionManager {
 
     pub fn viewer_send_signal(&mut self, label: &str, data: &Value) {
         let Some(i) = self.ctl_idx_label(label) else { return };
+        let kind = data.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        // 原生控制端时 answer / ice 只能由 Rust 发（页面里的 NativePeer 垫片不产生真实 SDP）
+        if self.controllers[i].native != NativeState::Off && (kind == "answer" || kind == "ice") {
+            return;
+        }
+        self.send_from_viewer(i, data);
+    }
+
+    /// 原生控制端会话发出的信令（answer / ice）：与页面发出的一样加 fmac、只在认证通过后发送
+    pub fn native_send_signal(&mut self, label: &str, conn_id: &str, data: &Value) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        if self.controllers[i].conn_id != conn_id || self.controllers[i].native == NativeState::Off {
+            return;
+        }
+        self.send_from_viewer(i, data);
+    }
+
+    /// 原生控制端建立的结果：成功则告诉页面用 NativePeer 垫片（不含 SDP 的 offer），失败则把原 offer 交给页面走 WebView 播放
+    pub fn native_result(&mut self, label: &str, conn_id: &str, ok: bool, reason: &str) {
+        let Some(i) = self.ctl_idx_label(label) else {
+            if ok {
+                self.fx(Effect::NativeStop { label: label.to_string() });
+            }
+            return;
+        };
+        let c = &mut self.controllers[i];
+        let NativeState::Pending { offer, ice } = std::mem::replace(&mut c.native, NativeState::Off) else {
+            if ok && c.native == NativeState::Off {
+                self.fx(Effect::NativeStop { label: label.to_string() });
+            }
+            return;
+        };
+        if c.conn_id != conn_id || c.state != CState::Active {
+            if ok {
+                self.fx(Effect::NativeStop { label: label.to_string() });
+            }
+            return;
+        }
+        let conn_id = c.conn_id.clone();
+        if ok {
+            c.native = NativeState::Active;
+            log::info!("[session] 原生控制端已接管画面 {conn_id}");
+            self.deliver_viewer(&conn_id, json!({"kind": "offer", "native": true}));
+            for data in ice {
+                self.fx(Effect::NativeSignal { label: label.to_string(), data });
+            }
+        } else {
+            log::warn!("[session] 原生控制端不可用（{reason}），改用 WebView 播放 {conn_id}");
+            self.deliver_viewer(&conn_id, json!({"kind": "offer", "sdp": offer}));
+            for data in ice {
+                self.deliver_viewer(&conn_id, data);
+            }
+        }
+    }
+
+    /// 原生控制端运行中出错（解码器反复失败等）：结束本次连接，本窗口之后的连接改用 WebView 播放。
+    /// 连接已建立后没法无缝切换（页面需要重新协商，而重新连接要重新输入验证码），所以如实告诉用户并请他重新连接。
+    pub fn native_failed(&mut self, label: &str, conn_id: &str, detail: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        if self.controllers[i].conn_id != conn_id {
+            return;
+        }
+        self.controllers[i].no_native = true;
+        if self.controllers[i].state == CState::Ended {
+            self.stop_native(i);
+            return;
+        }
+        log::error!("[session] 原生控制端出错，结束连接 {conn_id}：{detail}");
+        self.send_bye(conn_id, "viewer-error");
+        self.end_controller(conn_id, NATIVE_FAILED_REASON, true);
+    }
+
+    fn stop_native(&mut self, i: usize) {
+        if self.controllers[i].native != NativeState::Off {
+            self.controllers[i].native = NativeState::Off;
+            let label = self.controllers[i].label.clone();
+            self.fx(Effect::NativeStop { label });
+        }
+    }
+
+    fn send_from_viewer(&mut self, i: usize, data: &Value) {
         let c = &self.controllers[i];
         if c.state == CState::Ended || !valid_outgoing(data, &VIEWER_KINDS) {
             return;
@@ -809,6 +958,7 @@ impl SessionManager {
         if self.controllers[i].state != CState::Ended {
             self.send_bye(&conn_id, "closed");
         }
+        self.stop_native(i);
         self.controllers.remove(i);
         self.changed();
     }

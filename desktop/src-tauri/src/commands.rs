@@ -16,7 +16,7 @@ const MAX_CLIP: usize = 4 * 1024 * 1024;
 type R<T = Value> = Result<T, String>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Role {
+pub(crate) enum Role {
     App,
     Viewer,
     Overlay,
@@ -35,7 +35,7 @@ fn role(w: &WebviewWindow) -> Option<Role> {
     }
 }
 
-fn need(w: &WebviewWindow, r: Role) -> R<()> {
+pub(crate) fn need(w: &WebviewWindow, r: Role) -> R<()> {
     if role(w) == Some(r) {
         Ok(())
     } else {
@@ -416,5 +416,13 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         overlay_disconnect,
         log_page,
         crate::e2e::e2e_result,
+        crate::native::native_attach,
+        crate::native::native_dc_send,
+        crate::native::native_dc_send_bin,
+        crate::native::native_dc_buffered,
+        crate::native::native_stats,
+        crate::native::native_layout,
+        crate::native::native_close,
+        crate::native::native_lat,
     ]
 }

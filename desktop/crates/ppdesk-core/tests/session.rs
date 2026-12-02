@@ -556,3 +556,90 @@ fn reconnect_on_reload_uses_new_conn_id() {
     assert!(srv.sent_by("222222222", |m| m["type"] == "bye" && m["reason"] == "reconnect" && m["connId"] == old.as_str()).len() == 1);
     assert!(srv.sent_by("222222222", |m| m["type"] == "connect" && m["connId"] == new.as_str()).len() == 1);
 }
+
+fn native_fx(n: &Node) -> Vec<Effect> {
+    n.fx.iter()
+        .filter(|e| matches!(e, Effect::NativeOffer { .. } | Effect::NativeSignal { .. } | Effect::NativeStop { .. }))
+        .cloned()
+        .collect()
+}
+
+/// B 连 A 并认证通过，A 发 offer + ice，返回 (label, connId)
+fn native_setup(srv: &mut Server, a: &mut Node, b: &mut Node) -> (String, String) {
+    b.sm.native_viewer = true;
+    let label = open(srv, a, b);
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ");
+    srv.pump(&mut [a, b]);
+    let conn = host_started(a)[0].clone();
+    a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_HOST}));
+    a.sm.host_send_signal(
+        &conn,
+        &json!({"kind": "ice", "candidate": {"candidate": "candidate:1 1 udp 1 10.0.0.1 9 typ host", "sdpMid": "0"}}),
+    );
+    srv.pump(&mut [a, b]);
+    (label, conn)
+}
+
+#[test]
+fn native_viewer_routes_offer_and_ice_to_rust() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let (label, conn) = native_setup(&mut srv, &mut a, &mut b);
+    // offer 交给 Rust，不交给页面；对方的 ice 在结果出来前先存着
+    let fx = native_fx(&b);
+    assert!(matches!(&fx[0], Effect::NativeOffer { label: l, sdp, .. } if l == &label && sdp == SDP_HOST), "{fx:?}");
+    assert_eq!(fx.len(), 1);
+    assert!(!viewer_msgs(&b, &label).iter().any(|m| m["kind"] == "offer" || m["kind"] == "ice"));
+    // Rust 发 answer（附 fmac）；页面的 answer / ice 被忽略
+    b.sm.viewer_send_signal(&label, &json!({"kind": "answer", "sdp": "v=0\r\n"}));
+    b.sm.native_send_signal(&label, &conn, &json!({"kind": "answer", "sdp": SDP_VIEWER}));
+    srv.pump(&mut [&mut a, &mut b]);
+    let answers = srv.sent_by("222222222", |m| m["data"]["kind"] == "answer");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["data"]["sdp"], SDP_VIEWER);
+    assert_eq!(answers[0]["data"]["fmac"].as_str().unwrap().len(), 64);
+    // 成功：页面拿到不含 SDP 的 offer，存着的 ice 交给 Rust；之后的 ice 直接给 Rust
+    b.sm.native_result(&label, &conn, true, "");
+    let fx = b.sm.take_effects();
+    b.fx.extend(fx);
+    assert!(viewer_msgs(&b, &label).iter().any(|m| m == &json!({"kind": "offer", "native": true})));
+    assert_eq!(native_fx(&b).iter().filter(|e| matches!(e, Effect::NativeSignal { .. })).count(), 1);
+    a.sm.host_send_signal(
+        &conn,
+        &json!({"kind": "ice", "candidate": {"candidate": "candidate:2 1 udp 1 10.0.0.2 9 typ host", "sdpMid": "0"}}),
+    );
+    srv.pump(&mut [&mut a, &mut b]);
+    assert_eq!(native_fx(&b).iter().filter(|e| matches!(e, Effect::NativeSignal { .. })).count(), 2);
+    assert!(!viewer_msgs(&b, &label).iter().any(|m| m["kind"] == "ice"));
+    // 运行中出错：结束连接、本窗口以后不再用原生
+    b.sm.native_failed(&label, &conn, "decode");
+    srv.pump(&mut [&mut a, &mut b]);
+    assert!(native_fx(&b).iter().any(|e| matches!(e, Effect::NativeStop { .. })));
+    assert!(viewer_msgs(&b, &label).iter().any(|m| m["kind"] == "bye" && m["reason"].as_str().unwrap().contains("重新连接")));
+    assert!(b.sm.controller_by_label(&label).unwrap().no_native);
+}
+
+#[test]
+fn native_viewer_falls_back_before_answer() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let (label, conn) = native_setup(&mut srv, &mut a, &mut b);
+    b.sm.native_result(&label, &conn, false, "没有 Metal 设备");
+    let fx = b.sm.take_effects();
+    b.fx.extend(fx);
+    // 原 offer 和存着的 ice 按顺序交给页面，走 WebView 播放
+    let msgs: Vec<Value> = viewer_msgs(&b, &label).into_iter().filter(|m| m["kind"] == "offer" || m["kind"] == "ice").collect();
+    assert_eq!(msgs[0], json!({"kind": "offer", "sdp": SDP_HOST}));
+    assert_eq!(msgs[1]["kind"], "ice");
+    // 页面的 answer 照常发出
+    b.sm.viewer_send_signal(&label, &json!({"kind": "answer", "sdp": SDP_VIEWER}));
+    srv.pump(&mut [&mut a, &mut b]);
+    assert_eq!(srv.sent_by("222222222", |m| m["data"]["kind"] == "answer").len(), 1);
+    // 过期的结果被忽略
+    b.sm.native_result(&label, "stale", true, "");
+    assert!(b.sm.take_effects().iter().all(|e| !matches!(e, Effect::ViewerSignal { .. })));
+}

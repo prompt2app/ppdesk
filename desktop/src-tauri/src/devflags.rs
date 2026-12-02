@@ -45,6 +45,27 @@ pub fn fake_loss() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// PPDESK_FAKE_NET_LOSS=<百分比>：被控端在网络出口处随机丢弃这么多比例的 RTP（已进 NACK 缓冲，可重传恢复），测原生控制端的 NACK / PLI；最多 50
+pub fn fake_net_loss() -> f64 {
+    if !cfg!(feature = "dev-flags") {
+        return 0.0;
+    }
+    std::env::var("PPDESK_FAKE_NET_LOSS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 50.0) / 100.0)
+        .unwrap_or(0.0)
+}
+
+/// PPDESK_FAKE_NATIVE_FAIL=init|decoder|decode：模拟原生控制端在能力检测 / 建解码器 / 解码时失败，验证回退到 WebView 播放
+pub fn fake_native_fail() -> String {
+    if !cfg!(feature = "dev-flags") {
+        return String::new();
+    }
+    std::env::var("PPDESK_FAKE_NATIVE_FAIL").ok().filter(|v| matches!(v.as_str(), "init" | "decoder" | "decode")).unwrap_or_default()
+}
+
 /// PPDESK_FAKE_PANIC=capture|encode|input|file：在对应工作线程里故意 panic 一次，验证出错只影响本会话、程序不退出
 pub fn fake_panic() -> ppdesk_host::FakePanic {
     if !cfg!(feature = "dev-flags") {
@@ -89,6 +110,12 @@ pub fn describe() -> String {
     }
     if fake_loss() > 0.0 {
         v.push("FAKE_LOSS");
+    }
+    if fake_net_loss() > 0.0 {
+        v.push("FAKE_NET_LOSS");
+    }
+    if !fake_native_fail().is_empty() {
+        v.push("FAKE_NATIVE_FAIL");
     }
     if fake_panic() != ppdesk_host::FakePanic::None {
         v.push("FAKE_PANIC");

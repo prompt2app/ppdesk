@@ -12,11 +12,14 @@
 | `crates/ppdesk-media` | 抓屏 + 编码（设计里的 capture/codec 合成一个 crate）：mac ScreenCaptureKit + VideoToolbox；Windows DXGI（GDI 兜底）+ Media Foundation；测试画面 FakeScreen；NV12 转换；抓屏不带光标，`cursor.rs` 取光标位置与形状（mac NSCursor 比对 / Windows GetCursorInfo）；`examples/probe.rs` 探测本机抓屏/编码，`examples/cursor.rs` 打印光标 |
 | `crates/ppdesk-input` | 键鼠注入（独立线程，不在 UI 线程；单个事件出错只丢弃该事件）：mac CGEvent、Windows SendInput、测试模式写 `input-log.jsonl`（格式与 Electron 版相同）；keymap 移植自 `keymap.js` |
 | `crates/ppdesk-host` | 被控端会话：webrtc-rs 建连、H.264 视频轨（限速发送、NACK 缓冲 4096）、ctrl/file/input 通道、光标同步（cur / cur-caps）、画质档位、丢包自适应码率、剪贴板轮询、文件接收；出错只结束本会话 |
+| `crates/ppdesk-rtc` | 被控端与原生控制端共用的 webrtc-rs 配置：SCTP 消息上限、DTLS 指纹核对 |
+| `crates/ppdesk-viewer` | 原生控制端（SPEC-RS §18，mac）：webrtc-rs answerer 收流、自写组帧（H.264 FU-A/STAP-A、VP8）+ 立即 NACK / PLI、VideoToolbox 解 H.264、libvpx 解 VP8、Metal 画在透明 WebView 下面、统计与延迟测量钩子；`tests/loopback.rs` 同进程 Rust 被控端 ↔ 原生控制端（含被控端出口丢包 5% / 20%） |
 | `src-tauri` | Tauri 应用壳：窗口、托盘、菜单、对话框、`window.ppdesk` 桥接命令 |
 | `ui/` | 由 `scripts/sync-ui.mjs` 从 `src/renderer` 同步的界面（生成物，勿手改）；`ui/bridge/ppdesk-bridge.js` 是唯一手写的前端文件 |
 | `tests/interop-auth.mjs` | Electron 控制端 → Rust 被控端的认证互通测试（本地信令服务器 127.0.0.1:8877） |
 | `tests/electron-to-rs.mjs` | Electron 控制端 → Rust 被控端：画面、ping、端到端延迟、键鼠、剪贴板双向、24MB 文件、显示器切换、画质、资源占用、断开、弱网降码率（16 步） |
 | `tests/rs-to-electron.mjs` | Rust 控制端 → Electron 被控端：认证、画面、输入、剪贴板、文件、断开（经 `PPDESK_E2E_DIR` 的 cmd.jsonl 驱动 WebView） |
+| `tests/rs-native.mjs` | Rust 原生控制端 ↔ Rust 被控端全流程：原生模式出画面（VideoToolbox + Metal）、键鼠、剪贴板、3MB 文件、显示器切换、画质、改窗口大小 / 全屏、丢包 5% NACK 恢复、断开 / 重连、原生与 WebView 播放延迟对比、两种回退 |
 | `tests/robustness.mjs` | 健壮性：`PPDESK_FAKE_PANIC` 四种出错只影响本会话、主线程卡住时注入与光标照常、不同阶段反复突然断开后线程 / 内存回到基线 |
 | `scripts/check-licenses.mjs` | 依赖许可检查（全部平台的依赖都须与 AGPL-3.0-only 兼容，CI 里跑） |
 | `tests/auth-crosscheck.mjs` | `ppdesk-auth` 与 `auth.js` 的随机交叉验证（真随机握手双向互跑 + 随机输入比对，不需要网络） |
@@ -34,6 +37,8 @@ node scripts/sync-ui.mjs                                 # 改了 src/renderer �
 node tests/interop-auth.mjs                              # 互通测试（先在仓库根目录 npm ci、npm ci --prefix server）
 node tests/rs-to-electron.mjs                            # Rust 控制端连 Electron 被控端（同上）
 node tests/electron-to-rs.mjs                            # Electron 控制端连 Rust 被控端（E2E_PORT=8879 换端口，PPDESK_EXE 指定要测的可执行文件）
+node tests/rs-native.mjs                                 # 原生控制端全流程（mac；E2E_PORT 换端口，锁屏时跳过延迟测量）
+bash scripts/build-libvpx.sh                             # 编 libvpx（只含 VP8 解码器）到 target/libvpx/，原生控制端才能解 Electron 被控端的 VP8
 node tests/robustness.mjs                                # 健壮性（同上；E2E_ROUNDS 断开轮数）
 cargo run -p ppdesk-media --example probe 3              # 探测本机屏幕录制权限、显示器、真实抓屏 + 编码 3 秒
 cargo run -p ppdesk-media --example cursor 5             # 打印光标位置与形状 5 秒（mac 另打印标准光标特征）
@@ -42,10 +47,12 @@ cargo build --release -p ppdesk --features custom-protocol   # 正式配置的�
 npx tauri build --bundles dmg                            # 打安装包（M6 完善签名与体积检查）
 ```
 
-环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）正式包也认；
+环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）、`PPDESK_VIEWER=webview`（控制端不用原生播放，回到 WebView 播放）正式包也认；
 `PPDESK_AUTO_ACCEPT`、`PPDESK_FAKE_SCREEN`（`1` 一块测试画面，`2` 再加一块 1920×1080）、`PPDESK_FAKE_INPUT`、
 `PPDESK_FAKE_LOSS`（发送端随机丢视频帧的百分比，测自适应码率）、`PPDESK_FAKE_PANIC`（`capture` / `encode` / `input` / `file`：
 本进程第一个会话里在对应线程故意出错一次）、`PPDESK_FAKE_SCREEN_MODE=cursor`（测试画面里画光标，cur-caps inFrame:true）、
+`PPDESK_FAKE_NET_LOSS`（被控端在 NACK 缓冲之后随机丢 RTP 的百分比，能被重传补回，测原生控制端的 NACK）、
+`PPDESK_FAKE_NATIVE_FAIL`（`init` / `decoder`：原生控制端建立前失败 → 改用 WebView 播放；`decode`：运行中解码失败 → 结束会话并提示）、
 `PPDESK_DOWNLOAD_DIR`、`PPDESK_E2E_DIR` 只在 `--features dev-flags` 构建里生效。
 `PPDESK_E2E_DIR` 下：`state.json`（AppState）、`cmd.jsonl` → `result.jsonl`（在指定窗口执行脚本；`{"id":1,"blockMainMs":3000}` 让主线程卡住）、
 `clipboard.txt` / `clipboard-writes.jsonl`（剪贴板打桩，测试不碰系统剪贴板）。
@@ -65,3 +72,5 @@ npx tauri build --bundles dmg                            # 打安装包（M6 完
 - **不得复制 RustDesk（AGPL）、CrossDesk（GPL）的代码，也不依赖 RustDesk 的 crate（scrap、hbb_common 等）**——
   这条在改为 AGPL 后**暂时保留**，是否放宽（例如在保留版权声明的前提下引用 AGPL 代码）待用户决定；可以参考公开的设计文档与 Parsec 等公开资料；
 - openh264 只走按需下载（不开 `source` 特性）。
+- libvpx 1.17.0（BSD-3-Clause，© The WebM project authors）由 `scripts/build-libvpx.sh` 从官方源码编成只含 VP8 解码器的静态库链接进可执行文件；
+  发布包须附它的 LICENSE 与 PATENTS（M6 打包时放进「关于」与安装包）。没编 libvpx 的构建原生控制端只在 offer 里选 H.264，offer 里没有可解的编码时回到 WebView 播放。
