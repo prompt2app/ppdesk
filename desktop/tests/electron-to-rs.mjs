@@ -1,0 +1,339 @@
+// Electron 控制端 → Rust 被控端 画面互通测试（M2）：
+//   本地信令服务器（127.0.0.1:8877）+ Rust 被控端（隐藏窗口，dev-flags 构建，PPDESK_FAKE_SCREEN 测试画面）
+//   + Electron 控制端（playwright 驱动）。
+// 覆盖：认证 → Rust 被控端发 offer（fmac 由控制端校验）→ 控制端进入 streaming；统计显示 1280×720、≥20fps、直连；
+//       ctrl 双向 ping/pong；画质切换（smooth / hd）后画面不中断；测试画面顶部的时间条码 → 端到端延迟；
+//       控制端断开后被控端会话结束。
+// 运行：node desktop/tests/electron-to-rs.mjs（先 npm ci、npm ci --prefix server；脚本会自动 cargo build --features dev-flags）
+// 只停自己启动的进程（按 PID）。端口被占用时设 E2E_PORT=8878。
+import { _electron as electron } from 'playwright';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DESKTOP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ROOT = path.resolve(DESKTOP, '..');
+const PORT = Number(process.env.E2E_PORT || 8877);
+const SERVER_URL = `ws://127.0.0.1:${PORT}`;
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-e2r-'));
+const RS_DATA = path.join(TMP, 'rust-host');
+const RS_E2E = path.join(TMP, 'rust-e2e');
+const EL_DATA = path.join(TMP, 'electron-ctl');
+const EXE = path.join(DESKTOP, 'target', 'debug', process.platform === 'win32' ? 'ppdesk.exe' : 'ppdesk');
+const SHOTS = path.join(DESKTOP, 'tests', 'screenshots');
+const MIN_FPS = Number(process.env.E2E_MIN_FPS || 20);
+
+const cleanups = [];
+const errors = [];
+let step = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const t0 = Date.now();
+function log(...a) {
+  console.log(`[e2r ${((Date.now() - t0) / 1000).toFixed(1).padStart(5)}s]`, ...a);
+}
+function stepLog(name) {
+  step++;
+  log(`步骤 ${step}：${name}`);
+}
+function assert(cond, msg) {
+  if (!cond) throw new Error('断言失败：' + msg);
+}
+async function waitFor(fn, desc, timeout = 15000, interval = 150) {
+  const start = Date.now();
+  let last;
+  while (Date.now() - start < timeout) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (e) {
+      last = e;
+    }
+    await sleep(interval);
+  }
+  throw new Error(`等待超时（${timeout}ms）：${desc}${last instanceof Error ? '，最后错误：' + last.message : ''}`);
+}
+const fmt = (id) => id.replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3');
+
+// ---------------------------------------------------------------- 信令服务器
+async function startServer() {
+  const busy = await fetch(`http://127.0.0.1:${PORT}/health`).then(() => true, () => false);
+  if (busy) throw new Error(`端口 ${PORT} 已被占用（可能是别的测试在跑），请稍后再试或设 E2E_PORT=8878/8879`);
+  const proc = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_FILE: path.join(TMP, 'server', 'devices.json'), ICE_SERVERS: '[]' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stderr.on('data', (d) => errors.push('[server stderr] ' + String(d).trim()));
+  cleanups.push(() => proc.exitCode === null && proc.kill('SIGTERM'));
+  await waitFor(async () => (await fetch(`http://127.0.0.1:${PORT}/health`)).ok, '信令服务器 /health');
+  log(`信令服务器 pid=${proc.pid} ${SERVER_URL}`);
+}
+
+// ---------------------------------------------------------------- Rust 被控端
+let rustProc = null;
+async function startRust() {
+  fs.mkdirSync(RS_DATA, { recursive: true });
+  fs.writeFileSync(path.join(RS_DATA, 'config.json'), JSON.stringify({ allowRemote: true, verifyMode: 'temp' }, null, 2));
+  const proc = spawn(EXE, ['--hidden'], {
+    env: {
+      ...process.env,
+      PPDESK_SERVER: SERVER_URL,
+      PPDESK_USER_DATA: RS_DATA,
+      PPDESK_E2E_DIR: RS_E2E,
+      PPDESK_AUTO_ACCEPT: '1',
+      PPDESK_FAKE_SCREEN: '1',
+      PPDESK_FAKE_INPUT: '1',
+      PPDESK_LOG_STDERR: '1',
+      RUST_LOG: process.env.RUST_LOG || 'info',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stderr.on('data', (d) => {
+    for (const line of String(d).split('\n')) {
+      if (process.env.E2E_VERBOSE && line.trim()) console.log('  [rust] ' + line);
+      // ICE 连通性检查会试所有候选对，发往不可达地址（VPN / 虚拟网卡）的包失败是正常的
+      if (/ (ERROR|FATAL) /.test(line) && !/Failed to write packet to/.test(line)) errors.push('[rust] ' + line);
+    }
+  });
+  cleanups.push(() => proc.exitCode === null && proc.kill('SIGTERM'));
+  rustProc = proc;
+  const st = await waitFor(() => {
+    if (proc.exitCode !== null) throw new Error('Rust 进程已退出 code=' + proc.exitCode);
+    const s = rustState();
+    return s && s.online && /^\d{9}$/.test(s.deviceId || '') ? s : null;
+  }, 'Rust 被控端注册上线', 20000);
+  log(`Rust 被控端 pid=${proc.pid} ID ${fmt(st.deviceId)} 临时码 ${st.tempCode}`);
+  return st;
+}
+function rustState() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(RS_E2E, 'state.json'), 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+function rustLog() {
+  try {
+    return fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8');
+  } catch (_) {
+    return '';
+  }
+}
+/** 进程 CPU（%）与常驻内存（MB），用 ps 采样 */
+function procUsage(pid) {
+  if (process.platform === 'win32') return null;
+  const r = spawnSync('ps', ['-o', '%cpu=,rss=', '-p', String(pid)], { encoding: 'utf8' });
+  const [cpu, rss] = (r.stdout || '').trim().split(/\s+/).map(Number);
+  return Number.isFinite(cpu) ? { cpu, rssMb: Math.round(rss / 1024) } : null;
+}
+
+// ---------------------------------------------------------------- Electron 控制端
+async function launchElectron() {
+  const env = { ...process.env, PPDESK_SERVER: SERVER_URL, PPDESK_USER_DATA: EL_DATA };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const app = await electron.launch({ args: [ROOT], cwd: ROOT, env, timeout: 60000 });
+  cleanups.push(() => app.close().catch(() => {}));
+  app.on('window', (p) => {
+    p.on('pageerror', (e) => errors.push('[electron pageerror] ' + e.message));
+    p.on('console', (m) => m.type() === 'error' && errors.push('[electron console] ' + m.text()));
+  });
+  const main = await app.firstWindow();
+  await main.waitForLoadState('domcontentloaded');
+  const id = await waitFor(async () => {
+    const d = ((await main.textContent('#self-id')) || '').replace(/\s/g, '');
+    return /^\d{9}$/.test(d) ? d : null;
+  }, 'Electron 控制端显示设备 ID', 20000);
+  log(`Electron 控制端 ID ${fmt(id)}`);
+  return { app, main, id };
+}
+
+async function openViewer(el, targetId) {
+  await el.main.fill('#partner-id', '');
+  await el.main.click('#partner-id');
+  await el.main.keyboard.type(targetId, { delay: 10 });
+  const vp = el.app.waitForEvent('window', { timeout: 15000 });
+  await el.main.click('#btn-connect');
+  const viewer = await vp;
+  await viewer.waitForLoadState('domcontentloaded');
+  return viewer;
+}
+
+async function submit(viewer, code) {
+  await viewer.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+  await viewer.fill('#code-input', code);
+  await waitFor(() => viewer.isEnabled('#code-submit'), '提交按钮可用', 5000);
+  await viewer.click('#code-submit');
+}
+
+async function viewerStats(viewer) {
+  return viewer.evaluate(() => {
+    const t = (id) => (document.getElementById(id)?.textContent || '').trim();
+    const v = document.getElementById('video');
+    return {
+      phase: (document.body.className.match(/state-(\w+)/) || [])[1],
+      fps: parseInt(t('st-fps'), 10) || 0,
+      res: t('st-res'),
+      path: t('st-path'),
+      rtt: t('st-rtt'),
+      bitrate: t('st-bitrate'),
+      video: v ? `${v.videoWidth}x${v.videoHeight}` : '',
+      decoded: v?.getVideoPlaybackQuality?.().totalVideoFrames || 0,
+    };
+  });
+}
+
+/** 读控制端 <video> 当前帧顶部的时间条码（与 ppdesk-media fake.rs 的 draw_barcode 对应），返回若干次「现在 - 抓屏时刻」 */
+async function measureLatency(viewer, samples = 40) {
+  return viewer.evaluate(async (n) => {
+    const v = document.getElementById('video');
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth;
+    c.height = v.videoHeight;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    const out = [];
+    for (let k = 0; k < n; k++) {
+      await new Promise((r) => (v.requestVideoFrameCallback ? v.requestVideoFrameCallback(() => r()) : setTimeout(r, 33)));
+      const now = Date.now();
+      g.drawImage(v, 0, 0);
+      const px = g.getImageData(0, 0, Math.min(c.width, 16 + 64 * 16), 32).data;
+      const w = Math.min(c.width, 16 + 64 * 16);
+      let val = 0n;
+      for (let i = 0; i < 64; i++) {
+        const x = 16 + i * 16 + 8;
+        const y = 24;
+        const o = (y * w + x) * 4;
+        const l = 0.2126 * px[o] + 0.7152 * px[o + 1] + 0.0722 * px[o + 2];
+        val = (val << 1n) | (l > 128 ? 1n : 0n);
+      }
+      const ts = Number(val);
+      if (ts > now - 60000 && ts <= now + 1000) out.push(now - ts);
+    }
+    return out;
+  }, samples);
+}
+
+async function setQuality(viewer, level) {
+  // 工具栏「画质」菜单项（与用户点击同一路径：setQuality + 发 ctrl quality + toast）
+  await viewer.evaluate((lv) => document.querySelector(`[data-quality="${lv}"]`).click(), level);
+}
+
+function pct(arr, p) {
+  const s = [...arr].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor((s.length * p) / 100))];
+}
+
+// ---------------------------------------------------------------- 主流程
+async function main() {
+  if (!process.env.SKIP_CARGO_BUILD && !process.env.SKIP_BUILD) {
+    stepLog('cargo build -p ppdesk --features dev-flags');
+    const r = spawnSync('cargo', ['build', '-p', 'ppdesk', '--features', 'dev-flags'], { cwd: DESKTOP, stdio: 'inherit' });
+    if (r.status !== 0) throw new Error('cargo build 失败');
+  }
+  fs.mkdirSync(SHOTS, { recursive: true });
+  await startServer();
+
+  stepLog('启动 Rust 被控端（测试画面）与 Electron 控制端');
+  const st = await startRust();
+  const el = await launchElectron();
+
+  stepLog('连接并输入临时码：Rust 被控端发 offer，控制端进入 streaming');
+  const viewer = await openViewer(el, st.deviceId);
+  await submit(viewer, st.tempCode);
+  await waitFor(() => viewer.evaluate(() => document.body.className.includes('state-streaming')), '控制端进入 streaming（出画面）', 30000);
+  assert(/已发送 offer m=video .* m=application/.test(rustLog()), 'Rust 日志：offer 含视频和数据通道');
+  log('  控制端已出画面');
+
+  stepLog(`统计：分辨率 1280×720、帧率 ≥${MIN_FPS}fps、直连`);
+  const s1 = await waitFor(async () => {
+    const s = await viewerStats(viewer);
+    return s.fps >= MIN_FPS && s.res === '1280×720' && s.path.includes('直连') ? s : null;
+  }, `统计显示 1280×720 / ≥${MIN_FPS}fps / 直连`, 15000, 500);
+  log(`  ${JSON.stringify(s1)}`);
+  const host = await waitFor(() => {
+    const s = rustState();
+    return s && s.activeSessions.length === 1 ? s.activeSessions[0] : null;
+  }, 'Rust 被控端有 1 个活动会话', 5000);
+  assert(host.role === 'host' && host.peerId === el.id, '会话对端应为 Electron 控制端：' + JSON.stringify(host));
+  await viewer.screenshot({ path: path.join(SHOTS, 'e2r-01-streaming.png') }).catch(() => {});
+
+  stepLog('ctrl 通道 ping/pong（双向）');
+  await waitFor(() => /收到 pong/.test(rustLog()), 'Rust 被控端收到控制端的 pong（被控端 ping → 控制端回 pong）', 8000);
+  const rtt = await waitFor(async () => {
+    const s = await viewerStats(viewer);
+    return /^\d+ ms$/.test(s.rtt) ? s.rtt : null;
+  }, '控制端显示 RTT（控制端 ping → 被控端回 pong）', 8000);
+  log(`  被控端收到 pong；控制端 RTT ${rtt}`);
+
+  stepLog('端到端延迟（测试画面时间条码 → 控制端解码显示）');
+  const lat = await measureLatency(viewer, 60);
+  assert(lat.length >= 20, `读到的时间条码太少：${lat.length}`);
+  const latency = { n: lat.length, p50: pct(lat, 50), p90: pct(lat, 90), max: Math.max(...lat) };
+  log(`  延迟 ms：${JSON.stringify(latency)}`);
+  assert(latency.p50 < 500, '本机直连延迟中位数应 < 500ms：' + latency.p50);
+
+  stepLog('画质切换：流畅 → 高清（被控端按档位调码率/帧率，画面不中断）');
+  for (const [level, bitrate] of [['smooth', '2.0 Mbps'], ['hd', '12 Mbps']]) {
+    const before = (await viewerStats(viewer)).decoded;
+    await setQuality(viewer, level);
+    await waitFor(() => new RegExp(`画质 ${level} .*${bitrate.replace('.', '\\.')}`).test(rustLog()), `Rust 日志：画质 ${level} 码率 ${bitrate}`, 8000);
+    const s = await waitFor(async () => {
+      const x = await viewerStats(viewer);
+      return x.decoded > before + 30 && x.fps >= MIN_FPS ? x : null;
+    }, `切到 ${level} 后继续出帧且 ≥${MIN_FPS}fps`, 10000, 500);
+    log(`  ${level}：${s.fps}fps ${s.res} ${s.bitrate}`);
+  }
+
+  stepLog('被控端资源占用（测试画面，30fps 1280×720）');
+  const usage = [];
+  for (let i = 0; i < 5; i++) {
+    await sleep(1000);
+    const u = procUsage(rustProc.pid);
+    if (u) usage.push(u);
+  }
+  if (usage.length) {
+    log(`  Rust 被控端 CPU ${(usage.reduce((a, u) => a + u.cpu, 0) / usage.length).toFixed(1)}%  RSS ${Math.max(...usage.map((u) => u.rssMb))} MB`);
+  }
+
+  stepLog('控制端断开：被控端会话结束');
+  await viewer.evaluate(() => window.ppdesk.close('user')).catch(() => {});
+  await waitFor(() => viewer.isClosed(), 'viewer 窗口关闭', 5000);
+  await waitFor(() => rustState()?.activeSessions.length === 0, 'Rust 被控端会话结束', 10000);
+  const m = rustLog().match(/会话清理 .*：抓屏 (\d+) 帧，编码 (\d+) 帧（关键帧 (\d+)），发送 (\d+) 帧/);
+  assert(m, 'Rust 日志：会话清理统计');
+  log(`  被控端统计：抓屏 ${m[1]} 编码 ${m[2]} 关键帧 ${m[3]} 发送 ${m[4]}`);
+
+  const fatal = errors.filter((e) => !/Debugger|DevTools|Autofill/.test(e));
+  if (fatal.length) {
+    console.log('\n收集到的错误：\n  ' + fatal.join('\n  '));
+    throw new Error(`出现 ${fatal.length} 条错误日志`);
+  }
+  log('全部通过 ✅');
+}
+
+let code = 0;
+try {
+  await main();
+} catch (e) {
+  code = 1;
+  console.error('\n❌ 失败：', e.message);
+  const tail = rustLog().split('\n').slice(-30).join('\n');
+  if (tail.trim()) console.error('\nRust 日志末尾：\n' + tail);
+} finally {
+  for (const c of cleanups.reverse()) {
+    try {
+      await c();
+    } catch (_) { /* ignore */ }
+  }
+  // 子进程退出时可能还在写日志，稍等并重试
+  if (!code && !process.env.E2E_KEEP) {
+    await sleep(300);
+    try {
+      fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (e) {
+      log('清理临时目录失败（忽略）：' + e.message);
+    }
+  }
+  else log('临时目录保留：' + TMP);
+}
+process.exit(code);

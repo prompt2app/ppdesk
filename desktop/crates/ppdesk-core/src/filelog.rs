@@ -33,7 +33,17 @@ fn parse_level(s: &str) -> Option<log::LevelFilter> {
 /// 解析 `PPDESK_LOG`：`level` 或 `level,target=level,...`
 fn parse_spec(spec: &str) -> (log::LevelFilter, Vec<(String, log::LevelFilter)>) {
     let mut def = log::LevelFilter::Info;
-    let mut dirs = vec![("webrtc".to_string(), log::LevelFilter::Warn)];
+    // webrtc-rs 各子 crate 的 info 很吵（每个 ICE / DTLS 状态都记），默认只记 warn；
+    // DTLS 对浏览器 ClientHello 里不认识的扩展、mDNS 的回落提示每次连接都有，只记 error
+    let mut dirs: Vec<(String, log::LevelFilter)> = [
+        ("webrtc", log::LevelFilter::Warn),
+        ("rtc", log::LevelFilter::Warn),
+        ("rtc_dtls", log::LevelFilter::Error),
+        ("rtc_mdns", log::LevelFilter::Error),
+    ]
+    .into_iter()
+    .map(|(t, l)| (t.to_string(), l))
+    .collect();
     for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some((t, l)) = part.split_once('=') {
             if let Some(l) = parse_level(l) {
@@ -203,7 +213,10 @@ mod tests {
         assert_eq!(d, log::LevelFilter::Debug);
         assert!(dirs.contains(&("webrtc".into(), log::LevelFilter::Error)));
         assert_eq!(dirs[0].0, "ppdesk_signal");
-        let (d, _) = parse_spec("");
+        let (d, dirs) = parse_spec("");
         assert_eq!(d, log::LevelFilter::Info);
+        // 更具体的前缀排在前面
+        let pos = |t: &str| dirs.iter().position(|x| x.0 == t).unwrap();
+        assert!(pos("rtc_dtls") < pos("rtc"));
     }
 }

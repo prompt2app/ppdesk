@@ -5,6 +5,7 @@
 mod commands;
 mod devflags;
 mod e2e;
+mod host;
 mod platform;
 mod ui;
 
@@ -59,6 +60,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(core.clone())
         .manage(commands::PageLogLimiter::default())
+        .manage(host::HostManager::default())
         .invoke_handler(commands::handler())
         .on_page_load(ui::on_page_load)
         .on_window_event(ui::on_window_event)

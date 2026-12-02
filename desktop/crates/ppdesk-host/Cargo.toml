@@ -1,0 +1,18 @@
+[package]
+name = "ppdesk-host"
+description = "PP远程被控端会话：webrtc-rs（发 offer、H.264 视频轨、ctrl/file 通道）、视频管线、自适应码率、剪贴板、文件接收、输入分发"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ppdesk-media.workspace = true
+ppdesk-input.workspace = true
+webrtc.workspace = true
+rtc.workspace = true
+bytes.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+log.workspace = true
+uuid.workspace = true

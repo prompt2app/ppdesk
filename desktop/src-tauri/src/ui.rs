@@ -308,14 +308,15 @@ impl ppdesk_core::Ui for TauriUi {
                     .show(move |allowed| core.with(|a| a.sm.confirm_result(&conn_id, seq, allowed)));
             }
             Effect::CancelConfirm { conn_id } => log::info!("[session] 确认已取消 {conn_id}"),
-            Effect::HostStart { conn_id, .. } => {
-                // M2 起在这里启动原生媒体管线（抓屏 → 编码 → webrtc-rs）。M1 只完成认证，不发 offer。
-                log::info!("[host] 认证通过，媒体管线尚未实现（M2），等待对方断开 {conn_id}");
+            Effect::HostStart { conn_id, peer_id, peer_platform, ice_servers, quality } => {
+                // 认证通过：启动原生被控端会话（抓屏 → 编码 → webrtc-rs，发 offer）
+                self.app.state::<crate::host::HostManager>().start(core, conn_id, peer_id, peer_platform, ice_servers, quality);
             }
-            Effect::HostSignal { conn_id, data } => {
-                log::info!("[host] 收到 {} 信令（媒体管线尚未实现） {conn_id}", data["kind"].as_str().unwrap_or(""));
+            Effect::HostSignal { conn_id, data } => self.app.state::<crate::host::HostManager>().signal(&conn_id, data),
+            Effect::HostStop { conn_id } => {
+                log::info!("[host] 停止会话 {conn_id}");
+                self.app.state::<crate::host::HostManager>().stop(&conn_id);
             }
-            Effect::HostStop { conn_id } => log::info!("[host] 停止会话 {conn_id}"),
             Effect::Overlay(list) => self.overlay(list),
             Effect::Schedule(..) | Effect::Changed | Effect::Devices => {}
         }

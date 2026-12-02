@@ -1,0 +1,243 @@
+//! 测试画面（`PPDESK_FAKE_SCREEN=1`，SPEC-RS §4.1）：不抓真实屏幕，30fps 生成 1280×720 NV12 帧，
+//! 画渐变背景、网格、移动方块、时间文字、四角黄色标记（与 Electron 版 host.js 的假画面同构），
+//! 另在顶部画一行 64 位「时间条码」（被控端系统时间毫秒数，大端，每位 16×16 黑白块），供延迟测量。
+//! 测试画面也走真实编码器，所以测试模式同样覆盖编码和发送。
+
+use crate::nv12::{rgb_to_yuv, Canvas};
+use crate::{CaptureParams, CaptureStream, DisplayInfo, Frame, FrameData, FrameSink, Rect};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const FAKE_W: u32 = 1280;
+pub const FAKE_H: u32 = 720;
+/// 时间条码：起点、每位块大小、位数
+pub const BARCODE_X: usize = 16;
+pub const BARCODE_Y: usize = 16;
+pub const BARCODE_CELL: usize = 16;
+pub const BARCODE_BITS: usize = 64;
+
+pub fn fake_display() -> DisplayInfo {
+    DisplayInfo {
+        id: "fake-1".into(),
+        name: "Fake Display".into(),
+        width: FAKE_W,
+        height: FAKE_H,
+        primary: true,
+        bounds: Rect { x: 0.0, y: 0.0, width: FAKE_W as f64, height: FAKE_H as f64 },
+        scale: 1.0,
+        fake: true,
+    }
+}
+
+pub struct FakeScreen {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeScreen {
+    pub fn start(display: &DisplayInfo, params: CaptureParams, sink: FrameSink) -> FakeScreen {
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let name = display.name.clone();
+        let fps = params.fps.clamp(1, 60);
+        let thread = std::thread::Builder::new().name("ppdesk-fake-screen".into()).spawn(move || run(st, sink, fps, &name)).ok();
+        FakeScreen { stop, thread }
+    }
+}
+
+impl CaptureStream for FakeScreen {
+    fn size(&self) -> (u32, u32) {
+        (FAKE_W, FAKE_H)
+    }
+}
+
+impl Drop for FakeScreen {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, _name: &str) {
+    let (w, h) = (FAKE_W as usize, FAKE_H as usize);
+    let bg = background(w, h);
+    let start = Instant::now();
+    let interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let mut next = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        let mut buf = bg.clone();
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        draw(&mut buf, w, h, start.elapsed().as_secs_f64(), now_ms);
+        sink(Frame { width: FAKE_W, height: FAKE_H, ts: Instant::now(), data: FrameData::Nv12(Arc::new(buf)) });
+        next += interval;
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            next = now;
+        }
+    }
+}
+
+/// 渐变背景（#16233f → #2a4d8f，左上到右下）+ 80px 网格
+fn background(w: usize, h: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; w * h * 3 / 2];
+    let (c0, c1) = ((0x16, 0x23, 0x3f), (0x2a, 0x4d, 0x8f));
+    let lerp = |a: u8, b: u8, t: f64| (a as f64 + (b as f64 - a as f64) * t).round() as u8;
+    let denom = (w * w + h * h) as f64;
+    {
+        let mut c = Canvas::new(&mut buf, w, h);
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let t = ((x * w + y * h) as f64 / denom).clamp(0.0, 1.0);
+                let rgb = (lerp(c0.0, c1.0, t), lerp(c0.1, c1.1, t), lerp(c0.2, c1.2, t));
+                c.fill_rect(x as i64, y as i64, 2, 2, rgb);
+            }
+        }
+    }
+    // 网格线（只改亮度，约 8% 白）
+    for y in 0..h {
+        for x in 0..w {
+            if x % 80 == 0 || y % 80 == 0 {
+                let p = &mut buf[y * w + x];
+                *p = p.saturating_add(14);
+            }
+        }
+    }
+    buf
+}
+
+fn draw(buf: &mut [u8], w: usize, h: usize, t: f64, now_ms: u64) {
+    let mut c = Canvas::new(buf, w, h);
+    // 移动方块（与 Electron 版相同的轨迹）
+    let size = (w.min(h) / 8) as f64;
+    let bx = ((t * 0.9).sin() * 0.5 + 0.5) * (w as f64 - size);
+    let by = ((t * 1.3).cos() * 0.5 + 0.5) * (h as f64 - size);
+    c.fill_rect(bx as i64, by as i64, size as i64, size as i64, (0x1f, 0x6f, 0xff));
+    c.fill_rect((bx + size * 0.35) as i64, (by + size * 0.35) as i64, (size * 0.3) as i64, (size * 0.3) as i64, (255, 255, 255));
+    // 时间文字 HH:MM:SS.mmm（本地时区无从得知，用 UTC+8 显示，测试画面只要会动即可）
+    let secs = now_ms / 1000 + 8 * 3600;
+    let text = format!("{:02}:{:02}:{:02}.{:03}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60, now_ms % 1000);
+    draw_text(&mut c, 40, 60, 8, &text, (255, 255, 255));
+    draw_text(&mut c, 40, 140, 4, "PPDESK RUST FAKE 1280X720", (200, 210, 230));
+    // 四角标记
+    let m = 12;
+    for (x, y) in [(0, 0), (w as i64 - m, 0), (0, h as i64 - m), (w as i64 - m, h as i64 - m)] {
+        c.fill_rect(x, y, m, m, (0xff, 0xcc, 0x00));
+    }
+    draw_barcode(&mut c, now_ms);
+}
+
+/// 顶部时间条码：64 位大端，1 = 白块，0 = 黑块
+pub fn draw_barcode(c: &mut Canvas, value: u64) {
+    for i in 0..BARCODE_BITS {
+        let bit = (value >> (BARCODE_BITS - 1 - i)) & 1 == 1;
+        let rgb = if bit { (255, 255, 255) } else { (0, 0, 0) };
+        c.fill_rect((BARCODE_X + i * BARCODE_CELL) as i64, BARCODE_Y as i64, BARCODE_CELL as i64, BARCODE_CELL as i64, rgb);
+    }
+}
+
+/// 读回时间条码（测试和延迟测量脚本用同样的规则：取每块中心亮度）
+pub fn read_barcode(luma: impl Fn(usize, usize) -> u8) -> u64 {
+    let mut v = 0u64;
+    for i in 0..BARCODE_BITS {
+        let x = BARCODE_X + i * BARCODE_CELL + BARCODE_CELL / 2;
+        let y = BARCODE_Y + BARCODE_CELL / 2;
+        v = (v << 1) | u64::from(luma(x, y) > 128);
+    }
+    v
+}
+
+/// 5×7 点阵字体（只含测试画面用到的字符）
+fn glyph(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+        '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+        '3' => [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+        '5' => [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+        '6' => [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+        _ => [0; 7],
+    }
+}
+
+fn draw_text(c: &mut Canvas, x: i64, y: i64, scale: i64, text: &str, rgb: (u8, u8, u8)) {
+    let mut cx = x;
+    for ch in text.chars() {
+        let g = glyph(ch);
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..5 {
+                if bits & (0x10 >> col) != 0 {
+                    c.fill_rect(cx + col * scale, y + row as i64 * scale, scale, scale, rgb);
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+/// 测试画面背景的 Y 值（单测用）
+pub fn background_luma_range() -> (u8, u8) {
+    (rgb_to_yuv(0x16, 0x23, 0x3f).0, rgb_to_yuv(0x2a, 0x4d, 0x8f).0 + 14)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn barcode_roundtrip() {
+        let (w, h) = (1280usize, 720usize);
+        let mut buf = vec![0u8; w * h * 3 / 2];
+        let v = 1_764_000_123_456u64;
+        {
+            let mut c = Canvas::new(&mut buf, w, h);
+            draw_barcode(&mut c, v);
+        }
+        assert_eq!(read_barcode(|x, y| buf[y * w + x]), v);
+    }
+
+    #[test]
+    fn generates_frames_at_requested_rate() {
+        let got: Arc<Mutex<Vec<Frame>>> = Arc::default();
+        let g = got.clone();
+        let fs = FakeScreen::start(&fake_display(), CaptureParams { max_width: 0, fps: 30 }, Arc::new(move |f| g.lock().unwrap().push(f)));
+        std::thread::sleep(Duration::from_millis(500));
+        drop(fs);
+        let frames = got.lock().unwrap();
+        assert!(frames.len() >= 10 && frames.len() <= 20, "0.5s 内应有约 15 帧，实际 {}", frames.len());
+        let f = &frames[frames.len() - 1];
+        assert_eq!((f.width, f.height), (1280, 720));
+        let FrameData::Nv12(buf) = &f.data else { panic!("应为 NV12") };
+        assert_eq!(buf.len(), 1280 * 720 * 3 / 2);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let code = read_barcode(|x, y| buf[y * 1280 + x]);
+        assert!(now >= code && now - code < 2000, "条码应为最近的时间 {code} vs {now}");
+        // 四角黄色
+        assert!(buf[0] > 150 && buf[1279] > 150);
+        let (lo, hi) = background_luma_range();
+        let mid = buf[400 * 1280 + 1000];
+        assert!(mid >= lo.saturating_sub(2) && mid <= hi + 40, "背景亮度 {mid}");
+    }
+}

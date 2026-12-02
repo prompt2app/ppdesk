@@ -1,4 +1,4 @@
-// Rust 版 ↔ Electron 版认证互通测试（M1）：
+// Rust 版 ↔ Electron 版认证互通测试（M1；画面互通见 electron-to-rs.mjs）：
 //   本地信令服务器（127.0.0.1:8877）+ Rust 被控端（隐藏窗口，dev-flags 构建）+ Electron 控制端（playwright 驱动）。
 // 覆盖：错误验证码被拒且剩余次数正确 → 正确临时码（小写）通过、双方进入会话（auth-result ok 且控制端校验了被控端确认值）
 //       → 断开后被控端刷新临时码 → 固定密码通过 → 同一控制端失败 10 次后被锁定 → 关闭「允许远程协助」时被拒绝。
@@ -95,7 +95,8 @@ async function startRust() {
   proc.stderr.on('data', (d) => {
     for (const line of String(d).split('\n')) {
       if (process.env.E2E_VERBOSE && line.trim()) console.log('  [rust] ' + line);
-      if (/ (ERROR|FATAL) /.test(line)) errors.push('[rust] ' + line);
+      // ICE 连通性检查会试所有候选对，发往不可达地址（VPN / 虚拟网卡）的包失败是正常的
+      if (/ (ERROR|FATAL) /.test(line) && !/Failed to write packet to/.test(line)) errors.push('[rust] ' + line);
     }
   });
   const stop = () => proc.exitCode === null && proc.kill('SIGTERM');
@@ -189,8 +190,14 @@ async function expectEnded(viewer, title) {
 
 async function expectAuthOk(el, viewer, rsId) {
   await waitFor(
-    () => viewer.evaluate(() => document.body.className.includes('state-waiting') && /验证通过/.test(document.getElementById('waiting-title').textContent)),
-    '控制端显示「验证通过」（收到 auth-result ok，且被控端确认值校验通过）',
+    // M2 起被控端认证后马上发 offer，控制端可能很快从「验证通过，正在等待对方画面」进入 streaming
+    () =>
+      viewer.evaluate(
+        () =>
+          document.body.className.includes('state-streaming') ||
+          (document.body.className.includes('state-waiting') && /验证通过/.test(document.getElementById('waiting-title').textContent))
+      ),
+    '控制端显示「验证通过」或已出画面（收到 auth-result ok，且被控端确认值校验通过）',
     15000
   );
   const st = await waitFor(() => {

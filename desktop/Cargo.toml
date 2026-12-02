@@ -4,6 +4,9 @@ members = [
   "crates/ppdesk-auth",
   "crates/ppdesk-signal",
   "crates/ppdesk-core",
+  "crates/ppdesk-media",
+  "crates/ppdesk-input",
+  "crates/ppdesk-host",
   "src-tauri",
 ]
 
@@ -17,6 +20,9 @@ rust-version = "1.85"
 ppdesk-auth = { path = "crates/ppdesk-auth" }
 ppdesk-signal = { path = "crates/ppdesk-signal" }
 ppdesk-core = { path = "crates/ppdesk-core" }
+ppdesk-media = { path = "crates/ppdesk-media" }
+ppdesk-input = { path = "crates/ppdesk-input" }
+ppdesk-host = { path = "crates/ppdesk-host" }
 
 num-bigint = "0.4.6"
 num-traits = "0.2"
@@ -35,6 +41,11 @@ rustls-platform-verifier = "=0.7.1"
 log = "0.4"
 uuid = { version = "1", features = ["v4"] }
 dirs = "6"
+# 被控端 WebRTC（webrtc-rs，sans-IO 的 rtc 之上的 tokio 封装）；0.x 一律 = 锁定
+webrtc = { version = "=0.21.2", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+rtc = { version = "=0.21.2", default-features = false, features = ["crypto-ring"] }
+bytes = "1.12"
+async-trait = "0.1.89"
 
 # 大数运算在 debug/test 下也要快（SPAKE2 2048 位 modpow），否则单测很慢
 [profile.dev.package.num-bigint]

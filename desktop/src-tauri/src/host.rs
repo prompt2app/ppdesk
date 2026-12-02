@@ -1,0 +1,65 @@
+//! 被控端会话的应用壳一侧：把 SessionManager 的 HostStart / HostSignal / HostStop 副作用接到 ppdesk-host，
+//! 并把会话的回调（发信令、ctrl 就绪、主动结束）交回 SessionManager。
+
+use ppdesk_core::Core;
+use ppdesk_host::{HostConfig, HostEnv, HostSession};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+struct Env {
+    core: Core,
+}
+
+impl HostEnv for Env {
+    fn send_signal(&self, conn_id: &str, data: Value) {
+        self.core.with(|a| a.sm.host_send_signal(conn_id, &data));
+    }
+
+    fn session_ready(&self, conn_id: &str) {
+        self.core.with(|a| a.sm.host_session_ready(conn_id));
+    }
+
+    fn close(&self, conn_id: &str, reason: &str) {
+        self.core.with(|a| a.sm.host_close(conn_id, reason));
+    }
+}
+
+#[derive(Default)]
+pub struct HostManager {
+    sessions: Mutex<HashMap<String, HostSession>>,
+}
+
+impl HostManager {
+    pub fn start(&self, core: &Core, conn_id: String, peer_id: String, peer_platform: String, ice_servers: Value, quality: String) {
+        let cfg = HostConfig {
+            conn_id: conn_id.clone(),
+            peer_id,
+            peer_platform,
+            ice_servers,
+            quality,
+            host_platform: ppdesk_core::platform_name().into(),
+            fake_screen: crate::devflags::fake_screen(),
+            fake_input: crate::devflags::fake_input(),
+            user_data: core.user_data().clone(),
+        };
+        let env = Arc::new(Env { core: core.clone() });
+        let _guard = core.runtime().enter();
+        let s = HostSession::start(cfg, env);
+        if let Some(old) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(conn_id, s) {
+            old.stop();
+        }
+    }
+
+    pub fn signal(&self, conn_id: &str, data: Value) {
+        if let Some(s) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).get(conn_id) {
+            s.signal(data);
+        }
+    }
+
+    pub fn stop(&self, conn_id: &str) {
+        if let Some(s) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).remove(conn_id) {
+            s.stop();
+        }
+    }
+}
