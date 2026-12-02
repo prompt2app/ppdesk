@@ -69,6 +69,7 @@ pub struct PipeStats {
     /// 最近一次呈现的可绘制区域（像素）和画面落点（x, y, w, h 像素）
     pub drawable: [u32; 2],
     pub viewport: [f32; 4],
+    pub present_diag: serde_json::Value,
 }
 
 struct Pending {
@@ -376,7 +377,11 @@ fn present_thread(mut presenter: Box<dyn Presenter>, sh: &Arc<Shared>, ev: &Even
             }));
         });
         let placed = current.as_deref().and_then(|f| geom.place(f.width, f.height));
-        match presenter.present(current.as_deref(), &geom, done) {
+        let r = presenter.present(current.as_deref(), &geom, done);
+        if let Ok(mut st) = sh.stats.lock() {
+            st.present_diag = presenter.diag();
+        }
+        match r {
             Ok(true) => {
                 if let Ok(mut st) = sh.stats.lock() {
                     st.drawable = [geom.drawable_w, geom.drawable_h];

@@ -111,6 +111,11 @@ pub type PresentDone = Box<dyn Fn(Instant) + Send + Sync>;
 pub trait Presenter: Send {
     /// 画一帧（frame 为 None 时只清成黑色）；返回 false 表示这次没拿到可绘制对象（窗口不可见等）
     fn present(&mut self, frame: Option<&DecodedFrame>, geom: &Geometry, done: PresentDone) -> Result<bool, String>;
+
+    /// 诊断数据（进统计的 ppdeskNative.presentDiag）
+    fn diag(&self) -> Value {
+        Value::Null
+    }
 }
 
 #[cfg(test)]

@@ -656,6 +656,7 @@ fn merge_inbound(mut v: Value, ps: &PipeStats, codec: Codec) -> Value {
                 "rttMs": ps.rtt_ms,
                 "drawable": ps.drawable,
                 "viewport": ps.viewport,
+                "presentDiag": ps.present_diag,
             }),
         );
     }

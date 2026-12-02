@@ -146,6 +146,18 @@ pub struct MetalPresenter {
     i420_sets: Vec<I420Set>,
     i420_next: usize,
     drawable_size: (u32, u32),
+    diag: PresentDiag,
+}
+
+/// 呈现诊断：等 drawable 的耗时、超时次数、上屏回调里「没真正上屏」（presentedTime = 0）的次数
+#[derive(Default)]
+struct PresentDiag {
+    waits: u64,
+    wait_ms: f64,
+    max_wait_ms: f64,
+    timeouts: u64,
+    not_shown: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    handlers: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 // SAFETY: 只在呈现线程里使用；Metal 对象线程安全
@@ -201,6 +213,7 @@ impl MetalPresenter {
             i420_sets: vec![],
             i420_next: 0,
             drawable_size: (0, 0),
+            diag: PresentDiag::default(),
         })
     }
 
@@ -270,7 +283,14 @@ impl Presenter for MetalPresenter {
             self.surface.layer.setDrawableSize(CGSize { width: dw as f64, height: dh as f64 });
             self.drawable_size = (dw, dh);
         }
-        let Some(drawable) = self.surface.layer.nextDrawable() else {
+        let tw = Instant::now();
+        let next = self.surface.layer.nextDrawable();
+        let wait = tw.elapsed().as_secs_f64() * 1000.0;
+        self.diag.waits += 1;
+        self.diag.wait_ms += wait;
+        self.diag.max_wait_ms = self.diag.max_wait_ms.max(wait);
+        let Some(drawable) = next else {
+            self.diag.timeouts += 1;
             return Ok(false); // 窗口不可见 / 超时：这一帧不画
         };
         let rp = MTLRenderPassDescriptor::new();
@@ -342,11 +362,18 @@ impl Presenter for MetalPresenter {
             }
         }
         enc.endEncoding();
+        let (not_shown, handlers) = (self.diag.not_shown.clone(), self.diag.handlers.clone());
         let handler = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             // SAFETY: 回调期间 drawable 有效；presentedTime 是 CACurrentMediaTime 时基
             let t = unsafe { d.as_ref() }.presentedTime();
+            handlers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if t <= 0.0 {
+                // 没真正上屏（被合成器丢掉）：不算上屏
+                not_shown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             let now = Instant::now();
-            let ago = if t > 0.0 { (CACurrentMediaTime() - t).clamp(0.0, 1.0) } else { 0.0 };
+            let ago = (CACurrentMediaTime() - t).clamp(0.0, 1.0);
             done(now.checked_sub(std::time::Duration::from_secs_f64(ago)).unwrap_or(now));
         });
         let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
@@ -359,5 +386,17 @@ impl Presenter for MetalPresenter {
             self.in_flight.pop_front();
         }
         Ok(true)
+    }
+
+    fn diag(&self) -> serde_json::Value {
+        let d = &self.diag;
+        serde_json::json!({
+            "waits": d.waits,
+            "avgWaitMs": if d.waits > 0 { d.wait_ms / d.waits as f64 } else { 0.0 },
+            "maxWaitMs": d.max_wait_ms,
+            "timeouts": d.timeouts,
+            "handlers": d.handlers.load(std::sync::atomic::Ordering::Relaxed),
+            "notShown": d.not_shown.load(std::sync::atomic::Ordering::Relaxed),
+        })
     }
 }

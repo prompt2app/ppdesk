@@ -217,7 +217,8 @@ async function expectNativeFrames(desc, min = 20) {
   const a = (await nativeStats()).framesDecoded;
   return waitFor(async () => {
     const s = await nativeStats();
-    return s.framesDecoded >= a + min && s.framesRendered > 0 ? s : null;
+    // 锁屏时窗口不上屏（presentedTime = 0 不算上屏），只看解码
+    return s.framesDecoded >= a + min && (s.framesRendered > 0 || screenLocked()) ? s : null;
   }, `${desc}：继续解码出帧`, 15000, 300);
 }
 
@@ -337,6 +338,8 @@ async function disconnect() {
 
 // ---------------------------------------------------------------- 主流程
 const report = [];
+/** 不中断后续步骤、最后判失败的问题（便于一次 CI 拿到更多信息） */
+const softFail = [];
 async function main() {
   if (process.platform !== 'darwin') {
     log('原生控制端目前只在 macOS 上（SPEC-RS §18.15）：跳过');
@@ -365,20 +368,24 @@ async function main() {
     return x.phase === 'streaming' && x.path.includes('直连') && x.res === '1280×720' && x.fps >= MIN_FPS ? x : null;
   }, `统计栏：streaming、直连、1280×720、≥${MIN_FPS}fps`, 20000, 500);
   log(`  ${ps.text.replace(/\s+/g, ' ')}；解码器 ${s0.decoderImplementation}，画面层 ${s0.ppdeskNative.drawable.join('×')}`);
+  log(`  呈现诊断 ${JSON.stringify((await nativeStats()).ppdeskNative.presentDiag)}`);
   assert(s0.ppdeskNative.drawable[0] > 0 && s0.ppdeskNative.viewport[2] > 0, '画面层应有可绘制区域和画面落点');
 
   stepLog('延迟（原生）：测试画面时间条码，抓屏 → 上屏');
   const locked = screenLocked();
   if (locked) log('  ⚠️ 屏幕已锁定：窗口不上屏，跳过延迟测量（解锁后或在 CI 上测）');
+  // 把控制端窗口提到前台（被遮住的窗口 CAMetalLayer 拿不到 drawable）
+  await C.eval('viewer', 'return 1;', 5000, true);
+  await sleep(300);
   const nl = locked ? null : await nativeLatency();
-  if (nl) {
-  if (nl.n < 20) {
+  if (nl && nl.n < 20) {
     const x = await nativeStats();
-    log(`  统计：解码 ${x.framesDecoded}，上屏 ${x.framesRendered}，丢弃 ${x.framesDropped}，平均解码→上屏 ${x.ppdeskNative.avgPresentMs.toFixed(1)}ms`);
-  }
-  assert(nl.n >= 20, '原生延迟样本太少：' + nl.n + '（屏幕锁定时窗口不上屏，见 SPEC-RS §18.14）');
-  log(`  原生 抓屏→上屏 ${summary(nl.total)}；其中 抓屏→首包 p50 ${pct(nl.net, 50)}ms，组帧 ${pct(nl.asm, 50)}ms，解码 ${pct(nl.dec, 50)}ms，解码→上屏 ${pct(nl.pres, 50)}ms`);
-  report.push(['原生（Rust 收流 + VideoToolbox + Metal）', nl.total, `首包 ${pct(nl.net, 50)} / 组帧 ${pct(nl.asm, 50)} / 解码 ${pct(nl.dec, 50)} / 上屏 ${pct(nl.pres, 50)}`]);
+    softFail.push(`原生延迟样本太少：${nl.n}（解码 ${x.framesDecoded}，上屏 ${x.framesRendered}，平均解码→上屏 ${x.ppdeskNative.avgPresentMs.toFixed(1)}ms，呈现诊断 ${JSON.stringify(x.ppdeskNative.presentDiag)}）`);
+    log('  ❌ ' + softFail[softFail.length - 1]);
+  } else if (nl) {
+    log(`  原生 抓屏→上屏 ${summary(nl.total)}；其中 抓屏→首包 p50 ${pct(nl.net, 50)}ms，组帧 ${pct(nl.asm, 50)}ms，解码 ${pct(nl.dec, 50)}ms，解码→上屏 ${pct(nl.pres, 50)}ms`);
+    log(`  呈现诊断 ${JSON.stringify((await nativeStats()).ppdeskNative.presentDiag)}`);
+    report.push(['原生（Rust 收流 + VideoToolbox + Metal）', nl.total, `首包 ${pct(nl.net, 50)} / 组帧 ${pct(nl.asm, 50)} / 解码 ${pct(nl.dec, 50)} / 上屏 ${pct(nl.pres, 50)}`]);
   }
 
   stepLog('键鼠 → 被控端 input-log（移动走 input 通道带序号，点击 / 滚轮 / 按键走 ctrl）');
@@ -451,9 +458,10 @@ async function main() {
   assert(n1.recovered > l0.ppdeskNative.recovered, '应有经 NACK 恢复的包');
   assert(l1.framesDecoded - l0.framesDecoded >= 5 * MIN_FPS * 0.7, '丢包下应持续出帧');
   if (!screenLocked()) {
+    await C.eval('viewer', 'return 1;', 5000, true);
     const nll = await nativeLatency(3000);
     log(`  丢包 5% 时 原生 抓屏→上屏 ${summary(nll.total)}`);
-    report.push(['原生，丢包 5%', nll.total, `恢复平均 ${n1.avgRecoverMs.toFixed(1)}ms`]);
+    if (nll.n) report.push(['原生，丢包 5%', nll.total, `恢复平均 ${n1.avgRecoverMs.toFixed(1)}ms`]);
   }
 
   stepLog('重新连接（页面重载 → 新 connId，重新输入临时码）：仍是原生模式');
@@ -468,6 +476,21 @@ async function main() {
   await H.stop();
   await H.start();
 
+  if (softFail.some((x) => x.startsWith('原生延迟')) && !screenLocked()) {
+    stepLog('诊断：关掉画面层的垂直同步（PPDESK_VSYNC=0）再量一次原生延迟');
+    await C.stop();
+    await C.start({ PPDESK_VSYNC: '0' });
+    await connect();
+    await expectSize('1280x720', 'VSYNC=0 出画面', 30000);
+    await sleep(1000);
+    await C.eval('viewer', 'return 1;', 5000, true);
+    const v0 = await nativeLatency();
+    const x = await nativeStats();
+    log(`  VSYNC=0：样本 ${v0.n}，${v0.n ? summary(v0.total) : ''}；解码 ${x.framesDecoded}，上屏 ${x.framesRendered}，呈现诊断 ${JSON.stringify(x.ppdeskNative.presentDiag)}`);
+    if (v0.n) report.push(['原生，PPDESK_VSYNC=0', v0.total, '诊断']);
+    await disconnect();
+  }
+
   stepLog('回退：PPDESK_VIEWER=webview → WebView 播放；同一测试画面量延迟做对比');
   await C.stop();
   await C.start({ PPDESK_VIEWER: 'webview' });
@@ -476,10 +499,13 @@ async function main() {
   assert(!(await isNative()), 'PPDESK_VIEWER=webview 时不应是原生模式');
   await waitFor(async () => ((await pageStats()).fps >= MIN_FPS ? 1 : null), `WebView ≥${MIN_FPS}fps`, 15000, 500);
   if (!screenLocked()) {
+    await C.eval('viewer', 'return 1;', 5000, true);
     const wl = await webviewLatency();
-    assert(wl.length >= 20, 'WebView 延迟样本太少：' + wl.length);
-    log(`  WebView 抓屏→rVFC ${summary(wl)}`);
-    report.push(['WebView 播放（WKWebView WebRTC）', wl, 'rVFC 回调时刻']);
+    if (wl.length < 20) softFail.push('WebView 延迟样本太少：' + wl.length);
+    else {
+      log(`  WebView 抓屏→rVFC ${summary(wl)}`);
+      report.push(['WebView 播放（WKWebView WebRTC）', wl, 'rVFC 回调时刻']);
+    }
   }
   await disconnect();
 
@@ -518,6 +544,7 @@ process.on('unhandledRejection', (e) => errors.push(`[unhandledRejection] ${e &&
 let failed = null;
 try {
   await main();
+  if (softFail.length) throw new Error('以下检查未通过：\n  ' + softFail.join('\n  '));
 } catch (e) {
   failed = e;
   try {
