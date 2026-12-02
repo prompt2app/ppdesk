@@ -380,6 +380,23 @@ try {
   await main();
 } catch (e) {
   failed = e;
+  // 排查用：控制端统计栏、阶段，以及 Rust 日志里的连接 / ICE 记录
+  try {
+    const d = await rsEval(
+      'viewer',
+      `const p = document.getElementById('st-path'); return { phase: document.body.className, stats: document.getElementById('tb-stats')?.textContent, pathTitle: p && p.title };`,
+      3000
+    );
+    console.log('控制端界面：' + JSON.stringify(d));
+  } catch (e2) {
+    console.log('读控制端界面失败：' + e2.message);
+  }
+  try {
+    const lines = fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8').split('\n');
+    console.log('Rust 控制端日志（连接相关）：\n  ' + lines.filter((l) => /ICE|connectionState|viewer|首帧|ERROR|WARN/.test(l)).slice(-40).join('\n  '));
+  } catch (_) {
+    /* ignore */
+  }
 }
 for (const fn of cleanups.reverse()) {
   try {

@@ -123,7 +123,10 @@ jobs:
       - name: Rust 控制端 → Electron 被控端（画面、输入、剪贴板、文件）
         run: SKIP_BUILD=1 node tests/rs-to-electron.mjs
       - name: 健壮性（模拟出错只结束本会话、主线程卡住时注入照常、反复断开后资源回到基线）
-        run: SKIP_BUILD=1 node tests/robustness.mjs
+        if: ${{ !cancelled() }}
+        env:
+          SKIP_BUILD: '1'
+        run: node tests/robustness.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -159,7 +162,10 @@ jobs:
       - name: Electron 控制端 → Rust 被控端
         run: node tests/electron-to-rs.mjs
       - name: 健壮性（模拟出错、主线程卡住、反复断开）
-        run: SKIP_BUILD=1 node tests/robustness.mjs
+        if: ${{ !cancelled() }}
+        env:
+          SKIP_BUILD: '1'
+        run: node tests/robustness.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
