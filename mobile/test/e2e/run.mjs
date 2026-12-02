@@ -725,7 +725,6 @@ async function main() {
   await waitFor(async () => (await phase(f)) === 'streaming', '重新连接成功', 20000);
 
   stepLog('在后台超过 1 分钟（定时器可能被系统冻结，回到前台时补查）→ 主动断开、回到主界面并提示');
-  before = readInputLog().length;
   await f.evaluate(() => {
     window.PPMobileViewer.background(true);
     const now0 = Date.now;
@@ -735,7 +734,8 @@ async function main() {
   });
   await waitFor(async () => !(await P.page.isHidden('#home')), '后台超时 → 回到主界面', 5000);
   await waitFor(async () => /后台/.test((await P.page.textContent('#toast')) || ''), '提示在后台太久已断开', 3000);
-  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'release-all'), '断开前对方松开所有键', 3000);
+  assert(await P.page.evaluate(() => !document.querySelector('.viewer-frame')), '远程画面页已关闭');
+  // （被控端只在有按着的键时才把 release-all 记进 input-log，这次会话没有输入，不能用它判断）
 
   stepLog('多语言：切到英文 / 日文，主界面与远程画面页都翻译');
   await P.page.goto(`${ORIGIN}/index.html?lang=en`);
