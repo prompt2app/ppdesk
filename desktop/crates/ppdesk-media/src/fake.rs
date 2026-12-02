@@ -244,10 +244,11 @@ mod tests {
         let got: Arc<Mutex<Vec<Frame>>> = Arc::default();
         let g = got.clone();
         let fs = FakeScreen::start(&fake_display(), CaptureParams { max_width: 0, fps: 30 }, Arc::new(move |f| g.lock().unwrap().push(f)));
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(1000));
         drop(fs);
         let frames = got.lock().unwrap();
-        assert!(frames.len() >= 10 && frames.len() <= 20, "0.5s 内应有约 15 帧，实际 {}", frames.len());
+        // 上限是主要的（不能超过请求的帧率）；下限放宽，CI 虚拟机并行跑测试时会慢
+        assert!(frames.len() >= 10 && frames.len() <= 34, "1s 内应有约 30 帧，实际 {}", frames.len());
         let f = &frames[frames.len() - 1];
         assert_eq!((f.width, f.height), (1280, 720));
         // Windows 上 FrameData 只有 NV12 一种

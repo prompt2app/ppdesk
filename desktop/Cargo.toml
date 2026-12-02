@@ -52,6 +52,9 @@ async-trait = "0.1.89"
 opt-level = 3
 [profile.dev.package.ppdesk-auth]
 opt-level = 3
+# 测试画面绘制、BGRA 缩小 / NV12 转换是逐像素循环，debug 下太慢（CI 上测试画面只有十几 fps）
+[profile.dev.package.ppdesk-media]
+opt-level = 3
 
 [profile.release]
 opt-level = "s"
