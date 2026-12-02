@@ -4,6 +4,9 @@
 //! - **静止 / 只动鼠标时不掉到 0fps**：画面没有新帧时按 [`IDLE_FPS`] 重复编码上一帧（P 帧几乎为空，代价很小）；
 //!   mac SCK 打开了 showsCursor，光标移动本身就会产生新帧（光标画在画面里）。
 //! - 关键帧：会话开始、PLI/FIR、显示器切换、分辨率变化时出 IDR；重复请求 500ms 内合并。
+//!   PLI/FIR 引起的 IDR 另按上一个 IDR 的大小限流（[`idr_throttle_gap`]）：VideoToolbox 低延迟码控下
+//!   IDR 大小几乎不随目标码率变化（实测 720p 文字画面 300kbps 时仍有 107KB），弱网下每 500ms 一个 IDR 会让实际码率
+//!   达到目标的 6 倍，自适应降码率形同虚设。
 //! - RTP 时间戳取抓屏时刻（90kHz），自己打包（rtc 的 H.264 payloader，SPS/PPS 合成 STAP-A），
 //!   不用 TrackLocalStaticSample（它的时间戳按样本时长累加，和抓屏时刻对不上）。
 
@@ -20,6 +23,15 @@ use tokio::sync::mpsc;
 pub const IDLE_FPS: u32 = 5;
 /// IDR 最短间隔
 pub const IDR_MIN_INTERVAL: Duration = Duration::from_millis(500);
+/// PLI/FIR 引起的 IDR 限流间隔上限（再长控制端花屏 / 卡住的时间就太久了）
+pub const IDR_THROTTLE_MAX: Duration = Duration::from_secs(3);
+
+/// PLI/FIR 等「可以等一等」的关键帧请求：距上一个 IDR 至少要过「上一个 IDR 按目标码率发完所需的时间」，
+/// 即关键帧最多占满目标码率，夹在 [`IDR_MIN_INTERVAL`]..[`IDR_THROTTLE_MAX`] 之间
+pub fn idr_throttle_gap(last_key_bytes: u64, bitrate: u32) -> Duration {
+    let secs = last_key_bytes as f64 * 8.0 / bitrate.max(1) as f64;
+    Duration::from_secs_f64(secs.min(IDR_THROTTLE_MAX.as_secs_f64())).max(IDR_MIN_INTERVAL)
+}
 /// RTP 包负载上限（与 webrtc-rs 的 RTP_OUTBOUND_MTU 1200 一致，留出 RTP 头）
 pub const RTP_MTU: usize = 1200 - 12;
 
@@ -27,7 +39,12 @@ struct Shared {
     slot: Mutex<Option<Frame>>,
     cv: Condvar,
     stop: AtomicBool,
+    /// 必须尽快出的 IDR（会话开始、连上、切换抓屏、本地丢了编码帧）：只受 IDR_MIN_INTERVAL 限制
     force_idr: AtomicBool,
+    /// 控制端的 PLI/FIR：另按上一个 IDR 的大小限流
+    want_idr: AtomicBool,
+    /// 上一个 IDR 的字节数（编码回调里写）
+    last_key_bytes: AtomicU64,
     /// 目标码率（bps）与帧率；rate_dirty 置位后编码线程下一帧前应用
     bitrate: AtomicU32,
     fps: AtomicU32,
@@ -61,6 +78,8 @@ impl VideoPipeline {
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
             force_idr: AtomicBool::new(true),
+            want_idr: AtomicBool::new(false),
+            last_key_bytes: AtomicU64::new(0),
             bitrate: AtomicU32::new(bitrate),
             fps: AtomicU32::new(fps),
             rate_dirty: AtomicBool::new(false),
@@ -91,8 +110,15 @@ impl VideoPipeline {
         Ok(size)
     }
 
+    /// 必须尽快出的 IDR（连上、切换抓屏）
     pub fn request_idr(&self) {
         self.shared.force_idr.store(true, Ordering::SeqCst);
+        self.shared.cv.notify_one();
+    }
+
+    /// 控制端的 PLI/FIR：按上一个 IDR 的大小限流（见 [`idr_throttle_gap`]）
+    pub fn request_idr_throttled(&self) {
+        self.shared.want_idr.store(true, Ordering::SeqCst);
         self.shared.cv.notify_one();
     }
 
@@ -100,6 +126,14 @@ impl VideoPipeline {
         self.shared.bitrate.store(bitrate, Ordering::SeqCst);
         self.shared.fps.store(fps, Ordering::SeqCst);
         self.shared.rate_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// 测试用：不经抓屏直接塞一帧（用到它的测试只在有编码器的 mac 上跑）
+    #[cfg(all(test, target_os = "macos"))]
+    fn push_frame(&self, f: Frame) {
+        self.shared.frames_captured.fetch_add(1, Ordering::Relaxed);
+        *self.shared.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(f);
+        self.shared.cv.notify_one();
     }
 
     pub fn stats(&self) -> VideoStats {
@@ -134,6 +168,18 @@ impl Drop for VideoPipeline {
     }
 }
 
+/// 现在能不能出 IDR：没有待出的请求返回 false
+fn idr_due(sh: &Shared, last_idr: Option<Instant>) -> bool {
+    let force = sh.force_idr.load(Ordering::SeqCst);
+    let want = sh.want_idr.load(Ordering::SeqCst);
+    let Some(t) = last_idr else { return force || want };
+    let el = t.elapsed();
+    if el < IDR_MIN_INTERVAL {
+        return false;
+    }
+    force || (want && el >= idr_throttle_gap(sh.last_key_bytes.load(Ordering::Relaxed), sh.bitrate.load(Ordering::Relaxed)))
+}
+
 fn encode_loop(sh: Arc<Shared>, tx: mpsc::Sender<EncodedFrame>) {
     let idle = Duration::from_millis(1000 / IDLE_FPS as u64);
     let mut enc: Option<Box<dyn Encoder>> = None;
@@ -144,9 +190,11 @@ fn encode_loop(sh: Arc<Shared>, tx: mpsc::Sender<EncodedFrame>) {
     let sink: ppdesk_media::EncodedSink = Arc::new(move |f: EncodedFrame| {
         if f.key {
             sh_out.keyframes.fetch_add(1, Ordering::Relaxed);
+            sh_out.last_key_bytes.store(f.data.len() as u64, Ordering::Relaxed);
         }
         if tx.try_send(f).is_err() {
-            // 发送跟不上：丢掉这帧，之后的 P 帧会参考缺失的帧，所以请求一个 IDR
+            // 发送跟不上：丢掉这帧，之后的 P 帧会参考缺失的帧，所以请求一个 IDR。
+            // 不限流：RTP 序号是打包时才分配的，控制端看不出少了一帧、不会发 PLI，只能靠这里尽快补 IDR
             sh_out.force_idr.store(true, Ordering::SeqCst);
         }
     });
@@ -168,8 +216,7 @@ fn encode_loop(sh: Arc<Shared>, tx: mpsc::Sender<EncodedFrame>) {
                 if wait.is_zero() && last.is_some() {
                     break None;
                 }
-                let force = sh.force_idr.load(Ordering::SeqCst) && last.is_some();
-                if force && last_idr.is_none_or(|t| t.elapsed() >= IDR_MIN_INTERVAL) {
+                if last.is_some() && idr_due(&sh, last_idr) {
                     break None;
                 }
                 g = sh.cv.wait_timeout(g, wait.max(Duration::from_millis(1))).map(|r| r.0).unwrap_or_else(|p| p.into_inner().0);
@@ -212,12 +259,10 @@ fn encode_loop(sh: Arc<Shared>, tx: mpsc::Sender<EncodedFrame>) {
             e.set_rate(sh.bitrate.load(Ordering::SeqCst), sh.fps.load(Ordering::SeqCst));
         }
         let size_changed = e.config().width != frame.width || e.config().height != frame.height;
-        let mut force = need_new || size_changed;
-        if sh.force_idr.load(Ordering::SeqCst) && last_idr.is_none_or(|t| t.elapsed() >= IDR_MIN_INTERVAL) {
-            force = true;
-        }
+        let force = need_new || size_changed || idr_due(&sh, last_idr);
         if force {
             sh.force_idr.store(false, Ordering::SeqCst);
+            sh.want_idr.store(false, Ordering::SeqCst);
             last_idr = Some(Instant::now());
         }
         if let Err(err) = e.encode(&frame, force) {
@@ -313,6 +358,67 @@ mod tests {
         assert!(pkts.last().unwrap().header.marker && !pkts[0].header.marker);
         assert!(pkts.windows(2).all(|w| w[1].header.sequence_number == w[0].header.sequence_number.wrapping_add(1)));
         assert!(pkts.iter().all(|k| k.payload.len() <= RTP_MTU));
+    }
+
+    #[test]
+    fn idr_throttle_gap_rules() {
+        // 107KB 的 IDR、300kbps：要 2.9s 才发得完
+        assert_eq!(idr_throttle_gap(107 * 1024, 300_000).as_millis(), 2921);
+        assert_eq!(idr_throttle_gap(150_000, 2_000_000).as_millis(), 600);
+        assert_eq!(idr_throttle_gap(10_000, 5_000_000), IDR_MIN_INTERVAL, "小 IDR 仍按最短间隔");
+        assert_eq!(idr_throttle_gap(10_000_000, 300_000), IDR_THROTTLE_MAX, "封顶");
+        assert_eq!(idr_throttle_gap(1000, 0), IDR_THROTTLE_MAX, "码率异常为 0 时按上限");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pli_storm_is_throttled_by_keyframe_size() {
+        // 弱网下控制端每 50ms 一个 PLI，码率已降到 300kbps：IDR 间隔要按上一个 IDR 的大小拉开，
+        // 否则 VT 低延迟码控下每 500ms 一个上百 KB 的 IDR，实际码率是目标的好几倍
+        let (tx, mut rx) = mpsc::channel(1024);
+        let v = VideoPipeline::new(300_000, 30, tx);
+        let (w, h) = (1280u32, 720u32);
+        let mut s = 0x9e37_79b9u32;
+        let mut data = vec![128u8; (w * h * 3 / 2) as usize];
+        for y in data[..(w * h) as usize].iter_mut() {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            *y = 16 + (s % 220) as u8;
+        }
+        let data = Arc::new(data);
+        let push = |v: &VideoPipeline| {
+            v.push_frame(Frame { width: w, height: h, ts: Instant::now(), data: ppdesk_media::FrameData::Nv12(data.clone()) })
+        };
+        // 等第一个 IDR 出来（CI 上 VT 软件编码器创建较慢）
+        let t0 = Instant::now();
+        while v.stats().keyframes == 0 && t0.elapsed() < Duration::from_secs(15) {
+            push(&v);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        assert!(v.stats().keyframes >= 1, "15s 内没有出第一个 IDR");
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(4000) {
+            push(&v);
+            v.request_idr_throttled();
+            std::thread::sleep(Duration::from_millis(33));
+            v.request_idr_throttled();
+            std::thread::sleep(Duration::from_millis(17));
+        }
+        drop(v);
+        let mut keys = vec![];
+        while let Ok(f) = rx.try_recv() {
+            if f.key {
+                keys.push((f.ts, f.data.len() as u64));
+            }
+        }
+        assert!(keys.len() >= 2, "持续 PLI 时仍应出 IDR：{}", keys.len());
+        for k in keys.windows(2) {
+            let gap = k[1].0.saturating_duration_since(k[0].0);
+            let want = idr_throttle_gap(k[0].1, 300_000);
+            // 帧到达有 50ms 粒度
+            assert!(gap + Duration::from_millis(60) >= want, "IDR 间隔 {gap:?} < 应有的 {want:?}（上一个 IDR {} 字节）", k[0].1);
+        }
     }
 
     #[cfg(target_os = "macos")]

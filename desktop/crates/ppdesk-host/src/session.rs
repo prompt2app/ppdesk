@@ -630,7 +630,7 @@ impl Session {
 
     async fn on_dc_event(&mut self, ev: DcEvent) {
         match ev {
-            DcEvent::KeyframeRequest => self.video.request_idr(),
+            DcEvent::KeyframeRequest => self.video.request_idr_throttled(),
             DcEvent::Toast(m) => self.toast(&m).await,
             DcEvent::Ctrl(e) => match e {
                 DataChannelEvent::OnOpen => self.on_ctrl_open().await,

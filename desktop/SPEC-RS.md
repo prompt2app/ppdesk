@@ -192,7 +192,7 @@ trait Encoder: Send {
 
 - 输出统一为 Annex-B NAL 序列；每个 IDR 前必须带 SPS/PPS（VT 的 avcC 参数集要自己转成 Annex-B 插在 IDR 前）。
 - **GOP 无限长**，只在以下情况出 IDR：会话开始、收到 PLI/FIR、显示器切换、分辨率变化、编码器重建。IDR 最多 500ms 一次（合并重复请求）。不做周期关键帧（与 Chromium 行为一致，省带宽）。
-- **macOS：VideoToolbox**：`kCMVideoCodecType_H264`，`ProfileLevel = ConstrainedBaseline_AutoLevel`，`RealTime = true`，`AllowFrameReordering = false`，编码器规格里开 `EnableLowLatencyRateControl` 和 `RequireHardwareAcceleratedVideoEncoder`（失败再去掉硬件要求重试，VT 软件编码兜底）。`AverageBitRate` + `DataRateLimits` 控码率和关键帧尺寸（原型首帧约 330KB，用 DataRateLimits 把单秒峰值压到目标码率 1.5 倍以内）。`PrioritizeEncodingSpeedOverQuality` 在低延迟码控下返回 -12900，不设。原型实测 1080p30：编码中位 5.8ms、p95 6.3ms，进程 CPU 约 3%。
+- **macOS：VideoToolbox**：`kCMVideoCodecType_H264`，`ProfileLevel = ConstrainedBaseline_AutoLevel`，`RealTime = true`，`AllowFrameReordering = false`，编码器规格里开 `EnableLowLatencyRateControl` 和 `RequireHardwareAcceleratedVideoEncoder`（失败再去掉硬件要求重试，VT 软件编码兜底）。`AverageBitRate` + `DataRateLimits` 控码率和关键帧尺寸（原型首帧约 330KB，用 DataRateLimits 把单秒峰值压到目标码率 1.5 倍以内）。**M2 实测（`examples/encperf.rs idr`，合成文字桌面）：低延迟码控下 DataRateLimits / MinAllowedFrameQP / MaxAllowedFrameQP 都压不住 IDR，IDR 大小几乎不随目标码率变化**——720p 在 300k / 2M / 5M 时分别为 107 / 147 / 196KB，1080p 为 154 / 168 / 230KB（关掉低延迟码控时 300k 下只有 25–40KB，编码耗时相近，但没有真实屏幕验证，暂不改）；所以 PLI 引起的 IDR 另按大小限流（§4.6）。`PrioritizeEncodingSpeedOverQuality` 在低延迟码控下返回 -12900，不设。原型实测 1080p30：编码中位 5.8ms、p95 6.3ms，进程 CPU 约 3%。
 - **Windows：Media Foundation**：`MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE|SORTANDFILTER)` 找 NVENC/QSV/AMF；硬件 MFT 是异步的，先设 `MF_TRANSFORM_ASYNC_UNLOCK`，用 `IMFMediaEventGenerator` 事件循环收发；`ICodecAPI` 设 `AVLowLatencyMode=TRUE`、`AVEncCommonRateControlMode=CBR`、`AVEncMPVGOPSize=0`、`AVEncVideoForceKeyFrame`（强制 IDR）、`AVEncCommonMeanBitRate`（动态改码率）；profile 优先 Constrained Baseline，厂商不支持时用 Main/High 并在 offer 里声明（§4.5）。
 - **编码器选择顺序**：mac：VT 硬件 → VT 软件。Windows：硬件 MFT → Microsoft 软件 MFT（Windows N/Server 可能没有）→ openh264（按需下载）。选择结果和失败原因写日志，并在 `abr` 之外的 toast 里不打扰用户。
 
@@ -234,7 +234,7 @@ trait Encoder: Send {
   *实现现状*：只用了下面的丢包规则（webrtc-rs 的 GCC 未启用），读 OutboundRtp.packets_sent 和 RemoteInboundRtp.packets_lost；`PPDESK_FAKE_LOSS` 可在发送端模拟丢帧验证。
 - **丢包规则**（照搬 host.js，2s 一次，作为 GCC 之外的兜底，保证弱网表现不差于 Electron 版）：用 RTCP RR 的累计丢包和发送包数算区间丢包率，发包 <20 个不判断；丢包 >5% 降到 ×0.7，下限 `min(ceiling, max(300k, ceiling×10%))`；<1% 持续 10s 后每次回升 ceiling×10%；1%–5% 保持并重新计时。用户换档从新上限重新开始；切换显示器保留当前码率。
 - 码率变化时发 `{t:'abr', auto: bitrate<ceiling, bitrate, ceiling, loss: 三位小数|null, rtt: ms|null}`，字段与 host.js 一致；用户换档时若之前处于自动降码率也发一次。
-- **关键帧请求**：PLI/FIR → `force_idr`（500ms 内合并）；新会话第一帧、显示器切换、换档导致分辨率变化都强制 IDR。画面静止时收到 PLI，用保留的最后一帧编 IDR。
+- **关键帧请求**：PLI/FIR → `request_idr_throttled`：除 500ms 内合并外，距上一个 IDR 还要过「上一个 IDR 按当前目标码率发完的时间」（封顶 3s）。否则弱网下码率已降到 300k 时每 500ms 一个上百 KB 的 IDR，实测实际码率是目标的 6 倍（噪声画面 19 倍），降码率无效；连上、切换抓屏、本地丢了编码帧仍立即出 IDR；新会话第一帧、显示器切换、换档导致分辨率变化都强制 IDR。画面静止时收到 PLI，用保留的最后一帧编 IDR。
 - **多显示器**：ctrl 打开时发 `{t:'displays', list:[{id, name, width, height, primary}], current}`，宽高为物理像素，主显示器排第一，没有抓屏源的显示器过滤掉。收到 `{t:'switch-display', id}`：先 release-all，切换 CaptureHub 订阅，编码器 reconfigure + IDR，再发一次 displays。mac 的 id 用 CGDirectDisplayID 的十进制字符串；Windows 用输出设备名的稳定哈希；只要求会话内一致。
 - **弱网**：除码率外，丢包 >10% 持续 6s 时把 fps 降到档位的一半、宽度降一档（1920→1280）；恢复条件同码率回升。这一条是 Rust 版新增的行为，不改协议，只影响 `abr` 数值。
 
