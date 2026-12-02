@@ -2,8 +2,10 @@
 //   本地信令服务器（127.0.0.1:8877）+ Rust 被控端（隐藏窗口，dev-flags 构建，PPDESK_FAKE_SCREEN 测试画面）
 //   + Electron 控制端（playwright 驱动）。
 // 覆盖：认证 → Rust 被控端发 offer（fmac 由控制端校验）→ 控制端进入 streaming；统计显示 1280×720、≥20fps、直连；
-//       ctrl 双向 ping/pong；画质切换（smooth / hd）后画面不中断；测试画面顶部的时间条码 → 端到端延迟；
-//       控制端断开后被控端会话结束。
+//       ctrl 双向 ping/pong；测试画面顶部的时间条码 → 端到端延迟；
+//       多显示器（PPDESK_FAKE_SCREEN=2：fake-1 1280×720 + fake-2 1920×1080）列表与切换；
+//       画质档位（smooth 限宽 1280 / hd 不限）→ 分辨率、码率变化且画面不中断；
+//       控制端断开后被控端会话结束；PPDESK_FAKE_LOSS=15 模拟丢包 → 被控端自动降码率并通知控制端（「自动降码率」标记）。
 // 运行：node desktop/tests/electron-to-rs.mjs（先 npm ci、npm ci --prefix server；脚本会自动 cargo build --features dev-flags）
 // 只停自己启动的进程（按 PID）。端口被占用时设 E2E_PORT=8878。
 import { _electron as electron } from 'playwright';
@@ -72,7 +74,8 @@ async function startServer() {
 
 // ---------------------------------------------------------------- Rust 被控端
 let rustProc = null;
-async function startRust() {
+async function startRust(extraEnv = {}) {
+  fs.rmSync(path.join(RS_E2E, 'state.json'), { force: true });
   fs.mkdirSync(RS_DATA, { recursive: true });
   fs.writeFileSync(path.join(RS_DATA, 'config.json'), JSON.stringify({ allowRemote: true, verifyMode: 'temp' }, null, 2));
   const proc = spawn(EXE, ['--hidden'], {
@@ -82,10 +85,10 @@ async function startRust() {
       PPDESK_USER_DATA: RS_DATA,
       PPDESK_E2E_DIR: RS_E2E,
       PPDESK_AUTO_ACCEPT: '1',
-      PPDESK_FAKE_SCREEN: '1',
+      PPDESK_FAKE_SCREEN: '2',
       PPDESK_FAKE_INPUT: '1',
       PPDESK_LOG_STDERR: '1',
-      RUST_LOG: process.env.RUST_LOG || 'info',
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -105,6 +108,12 @@ async function startRust() {
   }, 'Rust 被控端注册上线', 20000);
   log(`Rust 被控端 pid=${proc.pid} ID ${fmt(st.deviceId)} 临时码 ${st.tempCode}`);
   return st;
+}
+async function stopRust() {
+  const p = rustProc;
+  if (!p || p.exitCode !== null) return;
+  p.kill('SIGTERM');
+  await waitFor(() => p.exitCode !== null || p.signalCode !== null, 'Rust 进程退出', 5000);
 }
 function rustState() {
   try {
@@ -153,6 +162,7 @@ async function openViewer(el, targetId) {
   await el.main.click('#partner-id');
   await el.main.keyboard.type(targetId, { delay: 10 });
   const vp = el.app.waitForEvent('window', { timeout: 15000 });
+  vp.catch(() => {}); // 避免 click 期间超时变成未处理的 rejection（那样不会走清理）
   await el.main.click('#btn-connect');
   const viewer = await vp;
   await viewer.waitForLoadState('domcontentloaded');
@@ -218,6 +228,31 @@ async function setQuality(viewer, level) {
   await viewer.evaluate((lv) => document.querySelector(`[data-quality="${lv}"]`).click(), level);
 }
 
+async function switchDisplay(viewer, id) {
+  await viewer.evaluate((x) => document.querySelector(`[data-display-id="${x}"]`).click(), id);
+}
+
+async function expectStreamingAt(viewer, res, desc, minDecoded = 30) {
+  const before = (await viewerStats(viewer)).decoded;
+  return waitFor(async () => {
+    const x = await viewerStats(viewer);
+    return x.res === res && x.video === res.replace('×', 'x') && x.decoded > before + minDecoded && x.fps >= MIN_FPS ? x : null;
+  }, `${desc}：${res}、继续出帧且 ≥${MIN_FPS}fps`, 15000, 500);
+}
+
+async function connect(el, st) {
+  const viewer = await openViewer(el, st.deviceId);
+  await submit(viewer, st.tempCode);
+  await waitFor(() => viewer.evaluate(() => document.body.className.includes('state-streaming')), '控制端进入 streaming（出画面）', 30000);
+  return viewer;
+}
+
+async function disconnect(viewer) {
+  await viewer.evaluate(() => window.ppdesk.close('user')).catch(() => {});
+  await waitFor(() => viewer.isClosed(), 'viewer 窗口关闭', 5000);
+  await waitFor(() => rustState()?.activeSessions.length === 0, 'Rust 被控端会话结束', 10000);
+}
+
 function pct(arr, p) {
   const s = [...arr].sort((a, b) => a - b);
   return s[Math.min(s.length - 1, Math.floor((s.length * p) / 100))];
@@ -238,9 +273,7 @@ async function main() {
   const el = await launchElectron();
 
   stepLog('连接并输入临时码：Rust 被控端发 offer，控制端进入 streaming');
-  const viewer = await openViewer(el, st.deviceId);
-  await submit(viewer, st.tempCode);
-  await waitFor(() => viewer.evaluate(() => document.body.className.includes('state-streaming')), '控制端进入 streaming（出画面）', 30000);
+  const viewer = await connect(el, st);
   assert(/已发送 offer m=video .* m=application/.test(rustLog()), 'Rust 日志：offer 含视频和数据通道');
   log('  控制端已出画面');
 
@@ -272,17 +305,33 @@ async function main() {
   log(`  延迟 ms：${JSON.stringify(latency)}`);
   assert(latency.p50 < 500, '本机直连延迟中位数应 < 500ms：' + latency.p50);
 
-  stepLog('画质切换：流畅 → 高清（被控端按档位调码率/帧率，画面不中断）');
-  for (const [level, bitrate] of [['smooth', '2.0 Mbps'], ['hd', '12 Mbps']]) {
-    const before = (await viewerStats(viewer)).decoded;
+  stepLog('显示器列表：控制端菜单里有 2 个显示器，当前 fake-1');
+  const menu = await waitFor(
+    () => viewer.evaluate(() => [...document.querySelectorAll('[data-display-id]')].map((e) => e.dataset.displayId)),
+    '控制端显示器菜单',
+    5000
+  ).then((m) => (m.length === 2 ? m : Promise.reject(new Error('显示器菜单：' + JSON.stringify(m)))));
+  log(`  显示器菜单：${menu.join(', ')}`);
+
+  stepLog('切换到 fake-2（1920×1080，默认「均衡」档限宽 1920）');
+  await switchDisplay(viewer, 'fake-2');
+  await waitFor(() => /已切换到显示器 fake-2 .* 1920x1080/.test(rustLog()), 'Rust 日志：已切换到 fake-2', 8000);
+  let s = await expectStreamingAt(viewer, '1920×1080', '切到 fake-2');
+  log(`  fake-2：${s.fps}fps ${s.res} ${s.bitrate}`);
+  await viewer.screenshot({ path: path.join(SHOTS, 'e2r-02-display2.png') }).catch(() => {});
+
+  stepLog('画质切换：流畅（限宽 1280，2 Mbps）→ 高清（不限宽，12 Mbps）');
+  for (const [level, res, bitrate] of [['smooth', '1280×720', '2.0 Mbps'], ['hd', '1920×1080', '12 Mbps']]) {
     await setQuality(viewer, level);
     await waitFor(() => new RegExp(`画质 ${level} .*${bitrate.replace('.', '\\.')}`).test(rustLog()), `Rust 日志：画质 ${level} 码率 ${bitrate}`, 8000);
-    const s = await waitFor(async () => {
-      const x = await viewerStats(viewer);
-      return x.decoded > before + 30 && x.fps >= MIN_FPS ? x : null;
-    }, `切到 ${level} 后继续出帧且 ≥${MIN_FPS}fps`, 10000, 500);
+    s = await expectStreamingAt(viewer, res, `画质 ${level}`);
     log(`  ${level}：${s.fps}fps ${s.res} ${s.bitrate}`);
   }
+
+  stepLog('切回 fake-1（1280×720）');
+  await switchDisplay(viewer, 'fake-1');
+  s = await expectStreamingAt(viewer, '1280×720', '切回 fake-1');
+  log(`  fake-1：${s.fps}fps ${s.res}`);
 
   stepLog('被控端资源占用（测试画面，30fps 1280×720）');
   const usage = [];
@@ -296,12 +345,28 @@ async function main() {
   }
 
   stepLog('控制端断开：被控端会话结束');
-  await viewer.evaluate(() => window.ppdesk.close('user')).catch(() => {});
-  await waitFor(() => viewer.isClosed(), 'viewer 窗口关闭', 5000);
-  await waitFor(() => rustState()?.activeSessions.length === 0, 'Rust 被控端会话结束', 10000);
+  await disconnect(viewer);
   const m = rustLog().match(/会话清理 .*：抓屏 (\d+) 帧，编码 (\d+) 帧（关键帧 (\d+)），发送 (\d+) 帧/);
   assert(m, 'Rust 日志：会话清理统计');
   log(`  被控端统计：抓屏 ${m[1]} 编码 ${m[2]} 关键帧 ${m[3]} 发送 ${m[4]}`);
+
+  stepLog('弱网自适应码率：重启被控端并模拟 15% 丢包 → 自动降码率，控制端显示「自动降码率」');
+  await stopRust();
+  const st2 = await startRust({ PPDESK_FAKE_LOSS: '15' });
+  const v2 = await connect(el, st2);
+  await waitFor(() => /自适应码率 Down 3\.5 Mbps 丢包 \d+\.\d%/.test(rustLog()), 'Rust 日志：丢包 >5% → 码率降到 3.5 Mbps（5M × 0.7）', 20000);
+  const abr = await waitFor(
+    () => v2.evaluate(() => {
+      const e = document.getElementById('st-abr');
+      return e && !e.hidden ? e.title : null;
+    }),
+    '控制端显示「自动降码率」',
+    8000
+  );
+  log(`  控制端提示：${abr.split('\n')[0]}`);
+  assert(/当前画质上限 5\.0 Mbps/.test(abr), '提示里的画质上限应为 5.0 Mbps：' + abr);
+  await v2.screenshot({ path: path.join(SHOTS, 'e2r-03-abr.png') }).catch(() => {});
+  await disconnect(v2);
 
   const fatal = errors.filter((e) => !/Debugger|DevTools|Autofill/.test(e));
   if (fatal.length) {

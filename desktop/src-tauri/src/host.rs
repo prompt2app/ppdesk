@@ -39,8 +39,9 @@ impl HostManager {
             ice_servers,
             quality,
             host_platform: ppdesk_core::platform_name().into(),
-            fake_screen: crate::devflags::fake_screen(),
+            fake_screens: crate::devflags::fake_screen_count(),
             fake_input: crate::devflags::fake_input(),
+            fake_loss: crate::devflags::fake_loss(),
             user_data: core.user_data().clone(),
         };
         let env = Arc::new(Env { core: core.clone() });

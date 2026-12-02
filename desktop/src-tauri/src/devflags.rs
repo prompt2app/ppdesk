@@ -17,11 +17,32 @@ pub fn auto_accept() -> bool {
 }
 
 pub fn fake_screen() -> bool {
-    flag("PPDESK_FAKE_SCREEN")
+    fake_screen_count() > 0
+}
+
+/// PPDESK_FAKE_SCREEN=1 与 Electron 版相同（一个 1280×720 假显示器）；Rust 版另支持 =2（再加一个 1920×1080，测显示器切换）
+pub fn fake_screen_count() -> u32 {
+    if !cfg!(feature = "dev-flags") {
+        return 0;
+    }
+    std::env::var("PPDESK_FAKE_SCREEN").ok().and_then(|v| v.parse::<u32>().ok()).map(|n| n.min(2)).unwrap_or(0)
 }
 
 pub fn fake_input() -> bool {
     flag("PPDESK_FAKE_INPUT")
+}
+
+/// PPDESK_FAKE_LOSS=<百分比>：被控端随机丢弃这么多比例的视频 RTP 包（不经 NACK 重传），测弱网自适应码率；最多 50
+pub fn fake_loss() -> f64 {
+    if !cfg!(feature = "dev-flags") {
+        return 0.0;
+    }
+    std::env::var("PPDESK_FAKE_LOSS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 50.0) / 100.0)
+        .unwrap_or(0.0)
 }
 
 /// PPDESK_E2E_DIR：AppState 变化时写 state.json，供互通测试读取设备 ID 和验证码
@@ -44,6 +65,9 @@ pub fn describe() -> String {
     }
     if fake_input() {
         v.push("FAKE_INPUT");
+    }
+    if fake_loss() > 0.0 {
+        v.push("FAKE_LOSS");
     }
     if e2e_dir().is_some() {
         v.push("E2E_DIR");

@@ -30,25 +30,46 @@ pub fn fake_display() -> DisplayInfo {
     }
 }
 
+/// 测试用的多个假显示器：fake-1 1280×720（主），fake-2 1920×1080 在其右侧
+pub fn fake_displays(n: u32) -> Vec<DisplayInfo> {
+    let mut v = vec![fake_display()];
+    if n >= 2 {
+        v.push(DisplayInfo {
+            id: "fake-2".into(),
+            name: "Fake Display 2".into(),
+            width: 1920,
+            height: 1080,
+            primary: false,
+            bounds: Rect { x: FAKE_W as f64, y: 0.0, width: 1920.0, height: 1080.0 },
+            scale: 1.0,
+            fake: true,
+        });
+    }
+    v
+}
+
 pub struct FakeScreen {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    size: (u32, u32),
 }
 
 impl FakeScreen {
     pub fn start(display: &DisplayInfo, params: CaptureParams, sink: FrameSink) -> FakeScreen {
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
-        let name = display.name.clone();
+        // 和真实抓屏一样按画质档位的宽度上限缩放
+        let size = crate::scaled_size(display.width, display.height, params.max_width);
+        let label = format!("PPDESK RUST {} {}X{}", display.id.to_uppercase().replace('-', " "), display.width, display.height);
         let fps = params.fps.clamp(1, 60);
-        let thread = std::thread::Builder::new().name("ppdesk-fake-screen".into()).spawn(move || run(st, sink, fps, &name)).ok();
-        FakeScreen { stop, thread }
+        let thread = std::thread::Builder::new().name("ppdesk-fake-screen".into()).spawn(move || run(st, sink, fps, size, &label)).ok();
+        FakeScreen { stop, thread, size }
     }
 }
 
 impl CaptureStream for FakeScreen {
     fn size(&self) -> (u32, u32) {
-        (FAKE_W, FAKE_H)
+        self.size
     }
 }
 
@@ -61,8 +82,8 @@ impl Drop for FakeScreen {
     }
 }
 
-fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, _name: &str) {
-    let (w, h) = (FAKE_W as usize, FAKE_H as usize);
+fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, size: (u32, u32), label: &str) {
+    let (w, h) = (size.0 as usize, size.1 as usize);
     let bg = background(w, h);
     let start = Instant::now();
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
@@ -70,8 +91,8 @@ fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, _name: &str) {
     while !stop.load(Ordering::SeqCst) {
         let mut buf = bg.clone();
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        draw(&mut buf, w, h, start.elapsed().as_secs_f64(), now_ms);
-        sink(Frame { width: FAKE_W, height: FAKE_H, ts: Instant::now(), data: FrameData::Nv12(Arc::new(buf)) });
+        draw(&mut buf, w, h, start.elapsed().as_secs_f64(), now_ms, label);
+        sink(Frame { width: size.0, height: size.1, ts: Instant::now(), data: FrameData::Nv12(Arc::new(buf)) });
         next += interval;
         let now = Instant::now();
         if next > now {
@@ -110,7 +131,7 @@ fn background(w: usize, h: usize) -> Vec<u8> {
     buf
 }
 
-fn draw(buf: &mut [u8], w: usize, h: usize, t: f64, now_ms: u64) {
+fn draw(buf: &mut [u8], w: usize, h: usize, t: f64, now_ms: u64, label: &str) {
     let mut c = Canvas::new(buf, w, h);
     // 移动方块（与 Electron 版相同的轨迹）
     let size = (w.min(h) / 8) as f64;
@@ -122,7 +143,7 @@ fn draw(buf: &mut [u8], w: usize, h: usize, t: f64, now_ms: u64) {
     let secs = now_ms / 1000 + 8 * 3600;
     let text = format!("{:02}:{:02}:{:02}.{:03}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60, now_ms % 1000);
     draw_text(&mut c, 40, 60, 8, &text, (255, 255, 255));
-    draw_text(&mut c, 40, 140, 4, "PPDESK RUST FAKE 1280X720", (200, 210, 230));
+    draw_text(&mut c, 40, 140, 4, label, (200, 210, 230));
     // 四角标记
     let m = 12;
     for (x, y) in [(0, 0), (w as i64 - m, 0), (0, h as i64 - m), (w as i64 - m, h as i64 - m)] {

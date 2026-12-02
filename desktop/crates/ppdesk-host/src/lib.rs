@@ -34,8 +34,11 @@ pub struct HostConfig {
     pub quality: String,
     /// 本机系统：'mac' | 'win' | 'linux'
     pub host_platform: String,
-    pub fake_screen: bool,
+    /// 测试画面的假显示器个数（0 = 抓真实屏幕）
+    pub fake_screens: u32,
     pub fake_input: bool,
+    /// 测试用：随机丢弃的视频 RTP 包比例（0~0.5）
+    pub fake_loss: f64,
     pub user_data: PathBuf,
 }
 

@@ -67,6 +67,7 @@ struct Session {
     next_abr: Option<Instant>,
     pli_task: bool,
     got_pong: bool,
+    rng: XorShift,
     sent_frames: u64,
     started: Instant,
 }
@@ -108,7 +109,7 @@ impl Session {
         dc_tx: mpsc::UnboundedSender<DcEvent>,
         enc_tx: mpsc::Sender<EncodedFrame>,
     ) -> Result<Session, (&'static str, String)> {
-        let displays = ppdesk_media::list_displays(cfg.fake_screen);
+        let displays = list_displays(&cfg);
         // 没有可抓的屏幕：mac 未授权屏幕录制，或 Windows 远程桌面会话已断开 / 最小化
         let current =
             displays.iter().find(|d| d.primary).or(displays.first()).cloned().ok_or(("capture-failed", "没有可用的显示器".into()))?;
@@ -200,6 +201,7 @@ impl Session {
             next_abr: None,
             pli_task: false,
             got_pong: false,
+            rng: XorShift(rand_u32() as u64 | 1),
             sent_frames: 0,
             started: Instant::now(),
         })
@@ -385,6 +387,9 @@ impl Session {
             return; // 连上之前的帧丢掉；连上时会请求 IDR
         }
         for p in self.packetizer.packetize(&f) {
+            if self.cfg.fake_loss > 0.0 && self.rng.next_f64() < self.cfg.fake_loss {
+                continue;
+            }
             if let Err(e) = self.track.write_rtp(p).await {
                 log::debug!("[host] 写 RTP 失败 {e}");
                 return;
@@ -503,7 +508,7 @@ impl Session {
     }
 
     async fn switch_display(&mut self, id: &str) {
-        let fresh = ppdesk_media::list_displays(self.cfg.fake_screen);
+        let fresh = list_displays(&self.cfg);
         if !fresh.is_empty() {
             self.displays = fresh;
         }
@@ -630,6 +635,28 @@ impl Session {
 /// 档位 → 抓屏参数；测试画面固定 30fps（与 Electron 版 captureStream(30) 相同）
 fn capture_params(q: &Quality, d: &DisplayInfo) -> CaptureParams {
     CaptureParams { max_width: q.max_width, fps: if d.fake { 30 } else { q.max_fps } }
+}
+
+fn list_displays(cfg: &HostConfig) -> Vec<DisplayInfo> {
+    if cfg.fake_screens > 0 {
+        ppdesk_media::fake::fake_displays(cfg.fake_screens)
+    } else {
+        ppdesk_media::list_displays(false)
+    }
+}
+
+/// 测试丢包用的小随机数发生器
+struct XorShift(u64);
+
+impl XorShift {
+    fn next_f64(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    }
 }
 
 fn rand_u32() -> u32 {

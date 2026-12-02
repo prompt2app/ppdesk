@@ -191,6 +191,18 @@ mod tests {
     }
 
     #[test]
+    fn fake_second_display_scales_with_quality() {
+        let d = fake::fake_displays(2);
+        assert_eq!(d.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["fake-1", "fake-2"]);
+        assert!(d[0].primary && !d[1].primary);
+        let sink: FrameSink = Arc::new(|_| {});
+        let c = start_capture(&d[1], CaptureParams { max_width: 1280, fps: 5 }, sink.clone()).unwrap();
+        assert_eq!(c.size(), (1280, 720));
+        let c = start_capture(&d[1], CaptureParams { max_width: 0, fps: 5 }, sink).unwrap();
+        assert_eq!(c.size(), (1920, 1080));
+    }
+
+    #[test]
     fn fake_display_matches_electron() {
         let d = list_displays(true);
         assert_eq!(d.len(), 1);

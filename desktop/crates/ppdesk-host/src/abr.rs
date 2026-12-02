@@ -102,7 +102,11 @@ impl AbrState {
     }
 }
 
+/// 与 rtc-common.js formatBitrate 相同
 pub fn format_bitrate(bps: u32) -> String {
+    if bps == 0 {
+        return "0 Kbps".into();
+    }
     if bps >= 1_000_000 {
         if bps >= 10_000_000 {
             format!("{:.0} Mbps", bps as f64 / 1e6)

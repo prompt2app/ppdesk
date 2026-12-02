@@ -103,6 +103,9 @@ jobs:
         run: |
           npm ci
           npm ci --prefix server
+      - name: 真实抓屏探测（runner 若没有屏幕录制权限只打印提示，不算失败）
+        continue-on-error: true
+        run: cargo run -q -p ppdesk-media --example probe 3
       - name: 认证互通测试（信令服务器 127.0.0.1:8877）
         run: node tests/interop-auth.mjs
       - name: Electron 控制端 → Rust 被控端（测试画面：出画面、帧率、直连、ping/pong、画质切换、延迟）
