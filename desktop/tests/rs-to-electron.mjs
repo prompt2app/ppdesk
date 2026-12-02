@@ -217,7 +217,7 @@ async function main() {
   await submit(codeA.toLowerCase());
   const size = await rsWait('viewer', `(() => { const v = document.getElementById('video'); return v && v.videoWidth > 0 ? v.videoWidth + 'x' + v.videoHeight : null; })()`, 'video.videoWidth > 0（收到画面）', 30000);
   assert(size === '1280x720', '假屏幕应为 1280x720：' + size);
-  const stats = await rsWait('viewer', `(() => { const t = (document.getElementById('tb-stats').innerText || '').trim(); return t.includes('直连') ? t : null; })()`, '统计栏显示「直连」', 15000);
+  const stats = await rsWait('viewer', `(() => { const t = (document.getElementById('tb-stats').textContent || '').trim(); return t.includes('直连') ? t : null; })()`, '统计栏显示「直连」', 15000);
   log(`  收到画面 ${size}，统计：${stats.replace(/\s+/g, ' ')}`);
   await waitFor(() => hostWindows(A).length === 1, 'Electron 被控端有 1 个 host 窗口', 5000);
   await waitFor(() => (rustState().activeSessions || []).some((s) => s.role === 'controller' && s.peerId === A.id), 'Rust 控制端 activeSessions 含对方', 5000);
