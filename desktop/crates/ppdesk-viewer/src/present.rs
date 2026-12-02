@@ -1,7 +1,7 @@
 //! 呈现布局与接口（SPEC-RS §18.8）：页面报告 `#video` 元素的位置（CSS 像素），Rust 在其中按 object-fit: contain 摆放画面，
 //! 再与可绘制区域求交、相应裁剪纹理坐标（不让视口越界）。原始大小模式下画面与像素一一对应时用最近邻采样。
 
-use crate::decode::DecodedFrame;
+use crate::decode::{ColorInfo, DecodedFrame};
 use serde_json::Value;
 use std::time::Instant;
 
@@ -105,6 +105,21 @@ impl Geometry {
     }
 }
 
+/// YUV → RGB 的三行系数（mac 与 Windows 的着色器共用）：每个分量 = dot(行, (y, cb, cr, 1))，输入是 0–1 的归一化值
+pub fn color_rows(c: ColorInfo) -> [[f32; 4]; 3] {
+    let (kr, kb) = if c.bt709 { (0.2126f32, 0.0722f32) } else { (0.299f32, 0.114f32) };
+    let kg = 1.0 - kr - kb;
+    let r_cr = 2.0 * (1.0 - kr);
+    let b_cb = 2.0 * (1.0 - kb);
+    let g_cb = -b_cb * kb / kg;
+    let g_cr = -r_cr * kr / kg;
+    let (ys, yo, cs) = if c.full_range { (1.0f32, 0.0f32, 1.0f32) } else { (255.0 / 219.0, 16.0 / 255.0, 255.0 / 224.0) };
+    let co = 128.0 / 255.0;
+    // 每个分量：ys*(y - yo) + a*cs*(cb - co) + b*cs*(cr - co)
+    let row = |a: f32, b: f32| [ys, a * cs, b * cs, -ys * yo - a * cs * co - b * cs * co];
+    [row(0.0, r_cr), row(g_cb, g_cr), row(b_cb, 0.0)]
+}
+
 /// 上屏回调：参数是画面真正上屏的时刻
 pub type PresentDone = Box<dyn Fn(Instant) + Send + Sync>;
 
@@ -155,6 +170,26 @@ mod tests {
         assert!(g.place(100, 100).is_none());
         assert!(geom(200.0, 0.0, 100.0, 100.0, 100, 100, false).place(100, 100).is_none());
         assert!(geom(0.0, 0.0, 100.0, 100.0, 100, 100, false).place(0, 100).is_none());
+    }
+
+    #[test]
+    fn color_rows_white_black_limited() {
+        let apply = |c: ColorInfo, y: f32, cb: f32, cr: f32| -> [f32; 3] {
+            let rows = color_rows(c);
+            let v = [y, cb, cr, 1.0];
+            rows.map(|r| r.iter().zip(v.iter()).map(|(a, b)| a * b).sum::<f32>())
+        };
+        for c in [ColorInfo::VP8, ColorInfo { bt709: true, full_range: false }] {
+            let w = apply(c, 235.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0);
+            let k = apply(c, 16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0);
+            for i in 0..3 {
+                assert!((w[i] - 1.0).abs() < 0.01, "白 {w:?}");
+                assert!(k[i].abs() < 0.01, "黑 {k:?}");
+            }
+        }
+        // BT.709 limited 的纯红（R=1, G=B=0）：Y=63, Cb=102, Cr=240
+        let r = apply(ColorInfo { bt709: true, full_range: false }, 63.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0);
+        assert!((r[0] - 1.0).abs() < 0.02 && r[1].abs() < 0.02 && r[2].abs() < 0.02, "红 {r:?}");
     }
 
     #[test]

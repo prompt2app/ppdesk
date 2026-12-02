@@ -1,6 +1,7 @@
 // Rust 原生控制端 ↔ Rust 被控端 全流程测试（SPEC-RS §18，M3-B）：
 //   本地信令服务器（127.0.0.1:8877）+ Rust 被控端（隐藏窗口，测试画面 ×2、假输入、自动同意）
-//   + Rust 控制端（dev-flags 构建；画面由 webrtc-rs 收流、VideoToolbox 解码、Metal 画在透明 WebView 下面）。
+//   + Rust 控制端（dev-flags 构建；画面由 webrtc-rs 收流，mac：VideoToolbox 解码、Metal 画在透明 WKWebView 下面；
+//     Windows：Media Foundation 解码、D3D11 + DirectComposition 画在透明 WebView2 下面）。
 //   两个进程用不同的 PPDESK_USER_DATA / PPDESK_E2E_DIR，经 cmd.jsonl 在各自页面里执行脚本。
 // 覆盖：连接 + 验证码 → 原生模式（html.ppdesk-native、decoderImplementation=VideoToolbox）出画面、统计「直连」；
 //       键鼠（含 input 通道带序号的移动、停下后经 ctrl 补发、滚轮前补位置）→ 被控端 input-log；剪贴板双向；文件（3MB，分片批量 + 背压）；
@@ -8,7 +9,8 @@
 //       延迟（测试画面时间条码：原生「抓屏 → 上屏」vs 同一画面的 WebView 播放「抓屏 → rVFC」）；
 //       网络丢包 5%（被控端出口丢包，可重传）→ NACK 恢复、不冻结；断开 / 重新连接；
 //       回退：PPDESK_VIEWER=webview、PPDESK_FAKE_NATIVE_FAIL=decoder（answer 前失败 → 无感改用 WebView）、
-//       =decode（运行中失败 → 结束并提示，重新连接后用 WebView）。
+//       =decode（运行中失败 → 结束并提示，重新连接后用 WebView）；
+//       Windows 另测：从屏幕像素读出画面层上的时间条码（证明画面确实透过透明 WebView2 显示）、=no-h264（模拟 Windows N → 改用 WebView 播放）。
 // 运行：node desktop/tests/rs-native.mjs（先 npm ci --prefix server；脚本会自动 cargo build --features dev-flags）
 // 只停自己启动的进程（按 PID）。端口被占用时设 E2E_PORT=8878。结果（延迟对比）写到 $GITHUB_STEP_SUMMARY（若有）。
 import { spawn, spawnSync } from 'node:child_process';
@@ -265,9 +267,18 @@ async function webviewLatency(samples = 90) {
 const SHOTS = path.join(DESKTOP, 'tests', 'screenshots');
 /** 整屏截图（原生画面在 WebView 下面，WebView 自己的截图里看不到；锁屏时不截） */
 function shot(name) {
-  if (process.platform !== 'darwin' || screenLocked()) return;
+  if (screenLocked()) return;
   fs.mkdirSync(SHOTS, { recursive: true });
-  const r = spawnSync('screencapture', ['-x', path.join(SHOTS, `native-${name}.png`)], { encoding: 'utf8' });
+  const file = path.join(SHOTS, `native-${name}.png`);
+  let r;
+  if (process.platform === 'darwin') {
+    r = spawnSync('screencapture', ['-x', file], { encoding: 'utf8' });
+  } else if (IS_WIN) {
+    const ps = `Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; ` +
+      `$bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); ` +
+      `$g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $bmp.Save('${file.replace(/'/g, "''")}'); $g.Dispose(); $bmp.Dispose()`;
+    r = spawnSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8' });
+  } else return;
   if (r.status !== 0) log(`  截图失败：${(r.stderr || '').trim()}`);
 }
 /** 本机屏幕是否锁定（锁定时窗口不上屏：Metal 的 presentedHandler 和 rVFC 都不触发，只能跳过延迟测量） */
@@ -275,6 +286,38 @@ function screenLocked() {
   if (process.platform !== 'darwin') return false;
   const r = spawnSync('ioreg', ['-n', 'Root', '-d1', '-a'], { encoding: 'utf8' });
   return /CGSSessionScreenIsLocked<\/key>\s*<true\/>/.test(r.stdout || '');
+}
+const IS_WIN = process.platform === 'win32';
+/** Windows：从屏幕读原生画面层上测试画面的时间条码（读的是合成后的屏幕：画面被 WebView2 盖住时读不出来） */
+async function screenBarcode() {
+  const s = await nativeStats();
+  const [vx, vy, vw, vh] = s.ppdeskNative.viewport;
+  const [fw, fh] = (await videoSize()).split('x').map(Number);
+  const pts = [];
+  for (let i = 0; i < 64; i++) pts.push([vx + ((16 + i * 16 + 8) * vw) / fw, vy + (24 * vh) / fh]);
+  // 再取几个画面中间的点（看颜色）
+  pts.push([vx + vw / 2, vy + vh / 2], [vx + vw / 4, vy + (vh * 3) / 4]);
+  const now = Date.now();
+  const px = await C.raw({ window: 'viewer', screenPixels: pts });
+  let val = 0n;
+  for (let i = 0; i < 64; i++) {
+    const c = px[i] || [0, 0, 0];
+    const l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    val = (val << 1n) | (l > 128 ? 1n : 0n);
+  }
+  const ts = Number(val);
+  return { ok: ts > now - 10000 && ts <= now + 1000, lagMs: now - ts, sample: px.slice(0, 6).concat(px.slice(64)) };
+}
+/** 等屏幕上读出时间条码（最多 8 秒）；读不出返回 null 并打印采样 */
+async function screenVisible() {
+  let last = null;
+  for (let k = 0; k < 16; k++) {
+    last = await screenBarcode();
+    if (last.ok) return last;
+    await sleep(500);
+  }
+  log(`  ❌ 屏幕上读不出时间条码，采样 ${JSON.stringify(last && last.sample)}`);
+  return null;
 }
 const summary = (arr) => `p50 ${pct(arr, 50)}ms / p95 ${pct(arr, 95)}ms（${arr.length} 帧）`;
 
@@ -350,8 +393,8 @@ const report = [];
 /** 不中断后续步骤、最后判失败的问题（便于一次 CI 拿到更多信息） */
 const softFail = [];
 async function main() {
-  if (process.platform !== 'darwin') {
-    log('原生控制端目前只在 macOS 上（SPEC-RS §18.15）：跳过');
+  if (process.platform !== 'darwin' && !IS_WIN) {
+    log('原生控制端只在 macOS / Windows 上：跳过');
     return;
   }
   if (!process.env.SKIP_BUILD) {
@@ -365,7 +408,7 @@ async function main() {
   await H.start();
   await C.start();
 
-  stepLog('连接并输入临时码：原生控制端接管画面（VideoToolbox 解码 + Metal），统计显示直连');
+  stepLog(`连接并输入临时码：原生控制端接管画面（${IS_WIN ? 'Media Foundation 解码 + D3D11 / DirectComposition' : 'VideoToolbox 解码 + Metal'}），统计显示直连`);
   await connect();
   await expectSize('1280x720', '首个画面', 30000);
   assert(await isNative(), '应为原生模式（html.ppdesk-native）');
@@ -374,7 +417,8 @@ async function main() {
   shot('01-streaming');
   log(`  呈现诊断 ${JSON.stringify((await nativeStats()).ppdeskNative.presentDiag)}`);
   const s0 = await expectNativeFrames('原生解码', 30);
-  assert(/^VideoToolbox/.test(s0.decoderImplementation), '解码器应为 VideoToolbox：' + s0.decoderImplementation);
+  const wantDec = IS_WIN ? /^MediaFoundation/ : /^VideoToolbox/;
+  assert(wantDec.test(s0.decoderImplementation), '解码器不对：' + s0.decoderImplementation);
   assert(s0.ppdeskNative.codec === 'H264', '编码应为 H.264：' + s0.ppdeskNative.codec);
   const ps = await waitFor(async () => {
     const x = await pageStats();
@@ -383,6 +427,12 @@ async function main() {
   log(`  ${ps.text.replace(/\s+/g, ' ')}；解码器 ${s0.decoderImplementation}，画面层 ${s0.ppdeskNative.drawable.join('×')}`);
   log(`  呈现诊断 ${JSON.stringify((await nativeStats()).ppdeskNative.presentDiag)}`);
   assert(s0.ppdeskNative.drawable[0] > 0 && s0.ppdeskNative.viewport[2] > 0, '画面层应有可绘制区域和画面落点');
+  if (IS_WIN) {
+    // H-W1：画面层在 WebView2 下面，透明 WebView2 要能透出它（读合成后的屏幕像素里的时间条码）
+    const sb = await screenVisible();
+    if (sb) log(`  屏幕上读到时间条码：比现在晚 ${sb.lagMs}ms；采样 ${JSON.stringify(sb.sample)}`);
+    else softFail.push('默认叠加方式下屏幕上读不出画面层（被 WebView2 盖住？见最后的「C1 实验」）');
+  }
 
   stepLog('延迟（原生）：测试画面时间条码，抓屏 → 上屏');
   const locked = screenLocked();
@@ -398,7 +448,7 @@ async function main() {
   } else if (nl) {
     log(`  原生 抓屏→上屏 ${summary(nl.total)}；其中 抓屏→首包 p50 ${pct(nl.net, 50)}ms，组帧 ${pct(nl.asm, 50)}ms，解码 ${pct(nl.dec, 50)}ms，解码→上屏 ${pct(nl.pres, 50)}ms`);
     log(`  呈现诊断 ${JSON.stringify((await nativeStats()).ppdeskNative.presentDiag)}`);
-    report.push(['原生（Rust 收流 + VideoToolbox + Metal）', nl.total, `首包 ${pct(nl.net, 50)} / 组帧 ${pct(nl.asm, 50)} / 解码 ${pct(nl.dec, 50)} / 上屏 ${pct(nl.pres, 50)}`]);
+    report.push([IS_WIN ? '原生（Rust 收流 + Media Foundation + D3D11）' : '原生（Rust 收流 + VideoToolbox + Metal）', nl.total, `首包 ${pct(nl.net, 50)} / 组帧 ${pct(nl.asm, 50)} / 解码 ${pct(nl.dec, 50)} / 上屏 ${pct(nl.pres, 50)}`]);
   }
 
   stepLog('键鼠 → 被控端 input-log（移动走 input 通道带序号，点击 / 滚轮 / 按键走 ctrl）');
@@ -452,6 +502,11 @@ async function main() {
   await C.eval('viewer', `window.ppdesk.setFullScreen(false);`);
   await waitFor(async () => !(await C.eval('viewer', `return await window.ppdesk.isFullScreen();`)), '退出全屏', 15000, 300);
   log(`  可绘制区域 ${d0.join('×')} → ${d1.join('×')} → 全屏 ${d2.join('×')}`);
+  if (IS_WIN) {
+    const sb = await screenVisible();
+    if (sb) log(`  改窗口大小 / 全屏后屏幕上仍读到时间条码（晚 ${sb.lagMs}ms）`);
+    else softFail.push('改窗口大小 / 全屏后屏幕上读不出画面层');
+  }
   shot('03-after-fullscreen');
   await expectNativeFrames('全屏切换后');
 
@@ -525,20 +580,31 @@ async function main() {
     if (wl.length < 20) softFail.push('WebView 延迟样本太少：' + wl.length);
     else {
       log(`  WebView 抓屏→rVFC ${summary(wl)}`);
-      report.push(['WebView 播放（WKWebView WebRTC）', wl, 'rVFC 回调时刻']);
+      report.push([IS_WIN ? 'WebView 播放（WebView2 WebRTC）' : 'WebView 播放（WKWebView WebRTC）', wl, 'rVFC 回调时刻']);
     }
   }
   await disconnect();
 
   stepLog('回退：PPDESK_FAKE_NATIVE_FAIL=decoder（answer 前失败）→ 无感改用 WebView 播放');
   await C.stop();
-  C.allowErrors = [/原生控制端出错|解码失败|VT 解码出错|PPDESK_FAKE_NATIVE_FAIL/];
+  C.allowErrors = [/原生控制端出错|解码失败|VT 解码出错|PPDESK_FAKE_NATIVE_FAIL|没有可解的编码/];
   await C.start({ PPDESK_FAKE_NATIVE_FAIL: 'decoder' });
   await connect();
   await expectSize('1280x720', '回退后出画面', 30000);
   assert(!(await isNative()), '建解码器失败时应改用 WebView 播放');
   assert(/原生控制端建立失败，改用 WebView 播放/.test(C.log()), '日志应记录回退原因');
   await disconnect();
+
+  if (IS_WIN) {
+    stepLog('Windows N 模拟：PPDESK_FAKE_NATIVE_FAIL=no-h264（没有 H.264 解码器）→ Rust 被控端只给 H.264，改用 WebView 播放');
+    await C.stop();
+    await C.start({ PPDESK_FAKE_NATIVE_FAIL: 'no-h264' });
+    await connect();
+    await expectSize('1280x720', 'no-h264 回退后出画面', 30000);
+    assert(!(await isNative()), '没有 H.264 解码器时连 Rust 被控端应改用 WebView 播放');
+    assert(/原生控制端建立失败，改用 WebView 播放/.test(C.log()), '日志应记录回退原因');
+    await disconnect();
+  }
 
   stepLog('回退：PPDESK_FAKE_NATIVE_FAIL=decode（运行中失败）→ 结束并提示；重新连接后用 WebView 播放');
   await C.stop();
@@ -552,6 +618,28 @@ async function main() {
   await expectSize('1280x720', '重新连接后（WebView）出画面', 30000);
   assert(!(await isNative()), '运行中失败过的窗口重新连接应使用 WebView 播放');
   await disconnect();
+
+  if (IS_WIN) {
+    // C1 实验（SPEC-RS §18.15）：三种叠加方式下，画面层能否透过透明 WebView2 显示（读屏幕像素里的时间条码）
+    stepLog('C1 实验：PPDESK_WIN_SURFACE = dcomp / dcomp-noblur / child，屏幕上能否读出画面');
+    const res = [];
+    for (const mode of ['dcomp', 'dcomp-noblur', 'child']) {
+      await C.stop();
+      await C.start({ PPDESK_WIN_SURFACE: mode });
+      await connect();
+      await expectSize('1280x720', `${mode} 出画面`, 30000);
+      assert(await isNative(), `${mode} 应为原生模式`);
+      await C.eval('viewer', 'return 1;', 5000, true);
+      await sleep(1000);
+      const r = await screenVisible();
+      shot(`c1-${mode}`);
+      const diag = (await nativeStats()).ppdeskNative.presentDiag;
+      res.push(`${mode}：${r ? `可见（条码晚 ${r.lagMs}ms）` : '不可见'}，呈现 ${JSON.stringify(diag)}`);
+      await disconnect();
+    }
+    for (const x of res) log('  ' + x);
+    report.c1 = res;
+  }
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
@@ -589,7 +677,10 @@ if (report.length) {
   const lines = ['| 播放方式 | 抓屏→显示 p50 | p95 | 样本 | 说明 |', '|---|---|---|---|---|'];
   for (const [name, arr, note] of report) lines.push(`| ${name} | ${pct(arr, 50)}ms | ${pct(arr, 95)}ms | ${arr.length} | ${note} |`);
   console.log('\n延迟对比（同一测试画面，1280×720）：\n' + lines.join('\n'));
-  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n### 原生控制端延迟对比（macOS runner）\n\n' + lines.join('\n') + '\n');
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### 原生控制端延迟对比（${IS_WIN ? 'Windows' : 'macOS'} runner）\n\n` + lines.join('\n') + '\n');
+}
+if (report.c1 && process.env.GITHUB_STEP_SUMMARY) {
+  fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n### C1 实验：画面层叠在透明 WebView2 下面能否显示\n\n' + report.c1.map((x) => '- ' + x).join('\n') + '\n');
 }
 if (errors.length) {
   console.log('\n收集到的错误：');

@@ -1,15 +1,23 @@
 //! 找 libvpx 静态库（SPEC-RS §18.12）：vp8 特性打开时按顺序找
-//! 1. 环境变量 PPDESK_LIBVPX_DIR（其下 lib/libvpx.a 或 lib/vpx.lib）；
+//! 1. 环境变量 PPDESK_LIBVPX_DIR（其下 lib/libvpx.a、lib/vpx.lib 或 lib/vpxmd.lib）；
 //! 2. desktop/target/libvpx/<版本>-<目标>/（scripts/build-libvpx.sh 的产物，只含 VP8 解码器）；
-//! 3. Windows：VCPKG_ROOT 下 installed/x64-windows-static。
+//! 3. Windows：VCPKG_ROOT 下 installed/x64-windows-static-md（vcpkg 的 libvpx：静态库 + 动态 CRT，与 Rust 默认的 /MD 一致）。
 //!
 //! 找到就静态链接并打开 cfg `ppdesk_vpx`；找不到只给警告，运行时退成只接受 H.264。
 use std::path::{Path, PathBuf};
 
 const VPX_VERSION: &str = "1.17.0";
 
-fn found(dir: &Path) -> bool {
-    dir.join("lib").join("libvpx.a").is_file() || dir.join("lib").join("vpx.lib").is_file()
+/// 库名（链接时用）：libvpx.a / vpx.lib → vpx；vcpkg 某些版本装成 vpxmd.lib
+fn found(dir: &Path) -> Option<&'static str> {
+    let lib = dir.join("lib");
+    if lib.join("libvpx.a").is_file() || lib.join("vpx.lib").is_file() {
+        Some("vpx")
+    } else if lib.join("vpxmd.lib").is_file() {
+        Some("vpxmd")
+    } else {
+        None
+    }
 }
 
 fn main() {
@@ -33,17 +41,17 @@ fn main() {
     cands.push(desktop.join("target").join("libvpx").join(format!("{VPX_VERSION}-{target}")));
     if target.contains("windows") {
         if let Some(r) = std::env::var_os("VCPKG_ROOT") {
-            cands.push(PathBuf::from(r).join("installed").join("x64-windows-static"));
+            cands.push(PathBuf::from(r).join("installed").join("x64-windows-static-md"));
         }
     }
     for c in &cands {
         println!("cargo:rerun-if-changed={}", c.join("lib").display());
     }
-    let Some(dir) = cands.into_iter().find(|d| found(d)) else {
+    let Some((dir, name)) = cands.into_iter().find_map(|d| found(&d).map(|n| (d, n))) else {
         println!("cargo:warning=没有找到 libvpx（先运行 desktop/scripts/build-libvpx.sh 或设 PPDESK_LIBVPX_DIR）：原生控制端只接受 H.264");
         return;
     };
     println!("cargo:rustc-link-search=native={}", dir.join("lib").display());
-    println!("cargo:rustc-link-lib=static=vpx");
+    println!("cargo:rustc-link-lib=static={name}");
     println!("cargo:rustc-cfg=ppdesk_vpx");
 }

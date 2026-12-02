@@ -79,6 +79,29 @@ jobs:
       - name: 编译 libvpx（已缓存则跳过）
         if: runner.os == 'macOS'
         run: bash scripts/build-libvpx.sh
+      - name: libvpx 路径（Windows：vcpkg，静态库 + 动态 CRT，BSD-3，SPEC-RS §18.12）
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "VCPKG_REV=$(git -C "$VCPKG_INSTALLATION_ROOT" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "PPDESK_LIBVPX_DIR=$RUNNER_TEMP\vcpkg-installed\x64-windows-static-md" >> "$GITHUB_ENV"
+      - name: libvpx 缓存（Windows）
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-installed
+          key: vcpkg-libvpx-x64-windows-static-md-${{ env.VCPKG_REV }}
+      - name: 编译 libvpx（Windows，vcpkg；已缓存则跳过）
+        if: runner.os == 'Windows'
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:PPDESK_LIBVPX_DIR\lib\vpx.lib") -and -not (Test-Path "$env:PPDESK_LIBVPX_DIR\lib\vpxmd.lib")) {
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static-md --x-install-root="$env:RUNNER_TEMP\vcpkg-installed"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem "$env:PPDESK_LIBVPX_DIR\lib" | Format-Table Name,Length
+          Get-Content "$env:PPDESK_LIBVPX_DIR\share\libvpx\vcpkg.spdx.json" -ErrorAction SilentlyContinue | Select-String '"versionInfo"' | Select-Object -First 1
       - name: cargo fmt --check
         if: runner.os == 'macOS'
         run: cargo fmt --all --check
@@ -89,6 +112,8 @@ jobs:
       - name: Windows 抓屏 / 编码实测输出（不可用时只打印原因）
         if: runner.os == 'Windows'
         run: "cargo test -p ppdesk-media win:: -- --nocapture --test-threads=1"
+      - name: 原生控制端解码器探测与回环输出（MF / libvpx）
+        run: "cargo test -p ppdesk-viewer -- --nocapture --test-threads=1"
       - name: cargo build --release（正式包配置，不含 dev-flags）
         run: cargo build --release -p ppdesk --features custom-protocol
       - name: 可执行文件体积
@@ -167,12 +192,10 @@ jobs:
           if-no-files-found: ignore
 
   interop-win:
-    name: 与 Electron 版互通（Windows，测试画面，试验性）
+    name: 与 Electron 版互通（Windows，测试画面，含原生控制端）
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     needs: rust
-    # Windows Server 上不一定有 Media Foundation 编码器；先不阻塞整体结果
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -182,6 +205,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+      - name: libvpx 路径（Windows：vcpkg，静态库 + 动态 CRT，BSD-3，SPEC-RS §18.12）
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "VCPKG_REV=$(git -C "$VCPKG_INSTALLATION_ROOT" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "PPDESK_LIBVPX_DIR=$RUNNER_TEMP\vcpkg-installed\x64-windows-static-md" >> "$GITHUB_ENV"
+      - name: libvpx 缓存（Windows）
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-installed
+          key: vcpkg-libvpx-x64-windows-static-md-${{ env.VCPKG_REV }}
+      - name: 编译 libvpx（Windows，vcpkg；已缓存则跳过）
+        if: runner.os == 'Windows'
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:PPDESK_LIBVPX_DIR\lib\vpx.lib") -and -not (Test-Path "$env:PPDESK_LIBVPX_DIR\lib\vpxmd.lib")) {
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static-md --x-install-root="$env:RUNNER_TEMP\vcpkg-installed"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem "$env:PPDESK_LIBVPX_DIR\lib" | Format-Table Name,Length
+          Get-Content "$env:PPDESK_LIBVPX_DIR\share\libvpx\vcpkg.spdx.json" -ErrorAction SilentlyContinue | Select-String '"versionInfo"' | Select-Object -First 1
       - name: 安装 Electron 版与信令服务器依赖
         working-directory: .
         run: |
@@ -193,6 +239,23 @@ jobs:
         run: cargo run -q -p ppdesk-media --example probe 3
       - name: Electron 控制端 → Rust 被控端
         run: node tests/electron-to-rs.mjs
+      - name: Rust 原生控制端（MF 解码 + D3D11 / DirectComposition，WARP）↔ Rust 被控端（全流程、屏幕像素验证画面透出 WebView2、丢包、延迟对比、回退、Windows N 模拟）
+        if: ${{ !cancelled() }}
+        env:
+          SKIP_BUILD: '1'
+        run: node tests/rs-native.mjs
+      - name: Rust 控制端（原生：libvpx 解 VP8 + D3D11）→ Electron 被控端
+        if: ${{ !cancelled() }}
+        env:
+          SKIP_BUILD: '1'
+          E2E_EXPECT_VP8: '1'
+        run: node tests/rs-to-electron.mjs
+      - name: Rust 控制端（PPDESK_VIEWER=webview 回退：WebView2 播放）→ Electron 被控端
+        if: ${{ !cancelled() }}
+        env:
+          SKIP_BUILD: '1'
+          PPDESK_VIEWER: webview
+        run: node tests/rs-to-electron.mjs
       - name: 健壮性（模拟出错、主线程卡住、反复断开）
         if: ${{ !cancelled() }}
         env:
@@ -203,4 +266,11 @@ jobs:
         with:
           name: interop-screenshots-win
           path: desktop/tests/screenshots/
+          if-no-files-found: ignore
+      # 真机测试（gwin）用：dev-flags 调试构建
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ppdesk-rs-windows-devflags
+          path: desktop/target/debug/ppdesk.exe
           if-no-files-found: ignore

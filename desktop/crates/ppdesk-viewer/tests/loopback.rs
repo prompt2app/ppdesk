@@ -1,6 +1,7 @@
-//! 进程内回环（无窗口）：ppdesk-host 被控端（测试画面 + VideoToolbox 编码）↔ 原生控制端会话（webrtc-rs answerer + 组帧 + VT 解码），
-//! 呈现用 NullPresenter。验证协商、出帧、DataChannel、ctrl 往返、丢包下的 NACK 恢复和延迟测量钩子。
-#![cfg(target_os = "macos")]
+//! 进程内回环（无窗口）：ppdesk-host 被控端（测试画面 + VideoToolbox / Media Foundation 编码）↔ 原生控制端会话
+//! （webrtc-rs answerer + 组帧 + VT / MF 解码），呈现用 NullPresenter。验证协商、出帧、DataChannel、ctrl 往返、丢包下的 NACK 恢复和延迟测量钩子。
+//! Windows 上没有 Media Foundation（Server 未装媒体基础）时编码器建不起来，测试只打印原因后跳过。
+#![cfg(any(target_os = "macos", windows))]
 
 use ppdesk_host::{FakePanic, HostConfig, HostEnv, HostSession};
 use ppdesk_viewer::pipeline::NullPresenter;
@@ -57,6 +58,18 @@ struct Pair {
     pump: tokio::task::JoinHandle<()>,
 }
 
+/// Windows：没有 H.264 编码 / 解码 MFT 时跳过（只打印原因）
+fn skip() -> bool {
+    #[cfg(windows)]
+    {
+        if !ppdesk_viewer::win::h264_available() {
+            eprintln!("[loopback] 没有 H.264 解码 MFT：跳过");
+            return true;
+        }
+    }
+    false
+}
+
 async fn connect(loss: f64) -> Pair {
     let dir = std::env::temp_dir().join(format!("ppdesk-loopback-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -66,7 +79,7 @@ async fn connect(loss: f64) -> Pair {
         peer_platform: "mac".into(),
         ice_servers: json!([]),
         quality: "balanced".into(),
-        host_platform: "mac".into(),
+        host_platform: if cfg!(windows) { "win" } else { "mac" }.into(),
         fake_screens: 1,
         fake_input: true,
         fake_loss: 0.0,
@@ -151,6 +164,9 @@ fn events(env: &VEnv, name: &str) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_viewer_loopback() {
+    if skip() {
+        return;
+    }
     let p = connect(0.0).await;
     let s = wait("解码并呈现 60 帧", 30, || {
         let s = p.viewer.pipe_stats();
@@ -158,7 +174,9 @@ async fn native_viewer_loopback() {
     })
     .await;
     assert_eq!((s.width, s.height), (1280, 720));
-    assert!(s.decoder.starts_with("VideoToolbox"), "{}", s.decoder);
+    let want = if cfg!(windows) { "MediaFoundation" } else { "VideoToolbox" };
+    assert!(s.decoder.starts_with(want), "{}", s.decoder);
+    eprintln!("[loopback] 解码器 {}", s.decoder);
     assert_eq!(s.decode_errors, 0);
     let q = p.viewer.attach();
     let labels: Vec<String> =
@@ -212,6 +230,9 @@ async fn native_viewer_loopback() {
 }
 
 async fn loss_case(loss: f64, min_frames: u64) {
+    if skip() {
+        return;
+    }
     let p = connect(loss).await;
     let before = wait("丢包 5% 下出帧", 30, || {
         let s = p.viewer.pipe_stats();

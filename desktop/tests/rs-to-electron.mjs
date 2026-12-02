@@ -219,8 +219,9 @@ async function main() {
   assert(size === '1280x720', '假屏幕应为 1280x720：' + size);
   const stats = await rsWait('viewer', `(() => { const t = (document.getElementById('tb-stats').textContent || '').trim(); return t.includes('直连') ? t : null; })()`, '统计栏显示「直连」', 15000);
   log(`  收到画面 ${size}，统计：${stats.replace(/\s+/g, ' ')}`);
-  // 播放方式（SPEC-RS §18）：mac 默认原生控制端（Rust 收流；Electron 被控端的 offer 首选 VP8 → libvpx 解码），PPDESK_VIEWER=webview 时 WebView 播放
-  const wantNative = process.platform === 'darwin' && (process.env.PPDESK_VIEWER || '').toLowerCase() !== 'webview';
+  // 播放方式（SPEC-RS §18）：mac / Windows 默认原生控制端（Rust 收流；Electron 被控端的 offer 首选 VP8 → libvpx 解码），
+  // PPDESK_VIEWER=webview 时 WebView 播放
+  const wantNative = ['darwin', 'win32'].includes(process.platform) && (process.env.PPDESK_VIEWER || '').toLowerCase() !== 'webview';
   const native = await rsEval('viewer', `return document.documentElement.classList.contains('ppdesk-native');`);
   assert(native === wantNative, `播放方式应为${wantNative ? '原生' : ' WebView'}`);
   if (native) {

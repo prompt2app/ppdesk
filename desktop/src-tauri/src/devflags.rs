@@ -58,12 +58,16 @@ pub fn fake_net_loss() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// PPDESK_FAKE_NATIVE_FAIL=init|decoder|decode：模拟原生控制端在能力检测 / 建解码器 / 解码时失败，验证回退到 WebView 播放
+/// PPDESK_FAKE_NATIVE_FAIL=init|decoder|decode：模拟原生控制端在能力检测 / 建解码器 / 解码时失败，验证回退到 WebView 播放；
+/// no-h264：模拟没有 H.264 解码器（Windows N），原生控制端只接受 VP8
 pub fn fake_native_fail() -> String {
     if !cfg!(feature = "dev-flags") {
         return String::new();
     }
-    std::env::var("PPDESK_FAKE_NATIVE_FAIL").ok().filter(|v| matches!(v.as_str(), "init" | "decoder" | "decode")).unwrap_or_default()
+    std::env::var("PPDESK_FAKE_NATIVE_FAIL")
+        .ok()
+        .filter(|v| matches!(v.as_str(), "init" | "decoder" | "decode" | "no-h264"))
+        .unwrap_or_default()
 }
 
 /// PPDESK_FAKE_PANIC=capture|encode|input|file：在对应工作线程里故意 panic 一次，验证出错只影响本会话、程序不退出

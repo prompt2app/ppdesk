@@ -52,17 +52,7 @@ fragment float4 fs_i420(VOut in [[stage_in]], texture2d<float> ty [[texture(0)]]
 
 /// YUV → RGB 矩阵（Metal float4x4 按列存放；rgb = M × (y, cb, cr, 1)）
 pub fn color_matrix(c: ColorInfo) -> [[f32; 4]; 4] {
-    let (kr, kb) = if c.bt709 { (0.2126f32, 0.0722f32) } else { (0.299f32, 0.114f32) };
-    let kg = 1.0 - kr - kb;
-    let r_cr = 2.0 * (1.0 - kr);
-    let b_cb = 2.0 * (1.0 - kb);
-    let g_cb = -b_cb * kb / kg;
-    let g_cr = -r_cr * kr / kg;
-    let (ys, yo, cs) = if c.full_range { (1.0f32, 0.0f32, 1.0f32) } else { (255.0 / 219.0, 16.0 / 255.0, 255.0 / 224.0) };
-    let co = 128.0 / 255.0;
-    // 每个分量：ys*(y - yo) + a*cs*(cb - co) + b*cs*(cr - co)
-    let row = |a: f32, b: f32| [ys, a * cs, b * cs, -ys * yo - a * cs * co - b * cs * co];
-    let (r, g, b) = (row(0.0, r_cr), row(g_cb, g_cr), row(b_cb, 0.0));
+    let [r, g, b] = crate::present::color_rows(c);
     [[r[0], g[0], b[0], 0.0], [r[1], g[1], b[1], 0.0], [r[2], g[2], b[2], 0.0], [r[3], g[3], b[3], 1.0]]
 }
 
@@ -340,6 +330,8 @@ impl Presenter for MetalPresenter {
                         }
                         None => false,
                     },
+                    // mac 的解码器不出系统内存 NV12
+                    Planes::Nv12 { .. } => false,
                 };
                 if ok {
                     let m = color_matrix(f.color);

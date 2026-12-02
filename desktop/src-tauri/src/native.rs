@@ -1,7 +1,7 @@
 //! 原生控制端的应用壳一侧（SPEC-RS §18）：把 SessionManager 的 NativeOffer / NativeSignal / NativeStop 接到 ppdesk-viewer，
 //! 并提供页面里 NativePeer 垫片用的命令（native_*）。
 //!
-//! 模式选择：mac 且未设 `PPDESK_VIEWER=webview`（正式版也认这个变量，便于用户自行回退）时尝试原生；
+//! 模式选择：mac / Windows 且未设 `PPDESK_VIEWER=webview`（正式版也认这个变量，便于用户自行回退）时尝试原生；
 //! 建立前任一步失败（能力检测、插入画面视图、建解码器、协商）都在发 answer 之前，offer 改交页面走 WebView 播放，用户无感。
 
 use crate::commands::{need, Role};
@@ -35,11 +35,17 @@ struct Entry {
     session: Arc<ViewerSession>,
 }
 
+#[cfg(target_os = "macos")]
+type Surface = ppdesk_viewer::mac::render::VideoSurface;
+#[cfg(windows)]
+type Surface = ppdesk_viewer::win::render::VideoSurface;
+
 #[derive(Default)]
 pub struct NativeManager {
     sessions: Mutex<HashMap<String, Entry>>,
-    #[cfg(target_os = "macos")]
-    surfaces: Mutex<HashMap<String, Arc<ppdesk_viewer::mac::render::VideoSurface>>>,
+    /// 每个 viewer 窗口的画面层（窗口存在期间复用，重新连接不重建）
+    #[cfg(any(target_os = "macos", windows))]
+    surfaces: Mutex<HashMap<String, Arc<Surface>>>,
     /// 页面上次报告的缩放比例（变化时更新画面层的 contentsScale）
     dpr: Mutex<HashMap<String, f32>>,
 }
@@ -116,7 +122,7 @@ impl NativeManager {
     /// 窗口销毁：停会话、丢掉画面层
     pub fn window_closed(&self, label: &str) {
         self.stop(label);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         self.surfaces.lock().unwrap_or_else(|p| p.into_inner()).remove(label);
         self.dpr.lock().unwrap_or_else(|p| p.into_inner()).remove(label);
     }
@@ -160,9 +166,44 @@ async fn presenter_for(app: &AppHandle, label: &str) -> R<Box<dyn ppdesk_viewer:
     Ok(Box::new(MetalPresenter::new(surface)?))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows：画面层（D3D11 交换链 + DirectComposition）挂在 viewer 窗口上、WebView2 下面；WebView2 背景设透明
+#[cfg(windows)]
+async fn presenter_for(app: &AppHandle, label: &str) -> R<Box<dyn ppdesk_viewer::present::Presenter>> {
+    use ppdesk_viewer::win::render::{D3dPresenter, VideoSurface};
+    let mgr = app.state::<NativeManager>();
+    // 显卡重置过（设备失效）的画面层不能再用：重建
+    let existing = mgr.surfaces.lock().unwrap_or_else(|p| p.into_inner()).get(label).cloned().filter(|s| s.alive());
+    let surface = match existing {
+        Some(s) => s,
+        None => {
+            let w = app.get_webview_window(label).ok_or("控制端窗口不存在")?;
+            let hwnd = w.hwnd().map_err(|e| format!("取窗口句柄失败：{e}"))?.0 as isize;
+            let webview: &tauri::Webview = w.as_ref();
+            webview.set_background_color(Some(tauri::window::Color(0, 0, 0, 0))).map_err(|e| format!("设置 WebView2 透明背景失败：{e}"))?;
+            let (tx, rx) = tokio::sync::oneshot::channel::<R<VideoSurface>>();
+            // DirectComposition 目标与窗口透明在主线程设置（窗口属于主线程）
+            w.run_on_main_thread(move || {
+                // SAFETY: hwnd 是本进程 viewer 窗口的句柄，窗口在主线程上，回调执行时仍存在（窗口销毁前不会处理到这里之后）
+                let r = std::panic::catch_unwind(|| unsafe { VideoSurface::attach(hwnd) }).unwrap_or_else(|_| Err("挂画面层时异常".into()));
+                let _ = tx.send(r);
+            })
+            .map_err(|e| format!("访问主线程失败：{e}"))?;
+            let s = Arc::new(
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                    .await
+                    .map_err(|_| "挂画面层超时")?
+                    .map_err(|_| "挂画面层失败")??,
+            );
+            mgr.surfaces.lock().unwrap_or_else(|p| p.into_inner()).insert(label.to_string(), s.clone());
+            s
+        }
+    };
+    Ok(Box::new(D3dPresenter::new(surface)?))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 async fn presenter_for(_app: &AppHandle, _label: &str) -> R<Box<dyn ppdesk_viewer::present::Presenter>> {
-    Err("本平台的原生控制端尚未实现".into())
+    Err("本平台没有原生控制端".into())
 }
 
 fn session(w: &WebviewWindow, mgr: &NativeManager) -> R<Arc<ViewerSession>> {

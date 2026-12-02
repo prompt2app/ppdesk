@@ -3233,6 +3233,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tokio",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -3350,6 +3351,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "webrtc",
+ "windows 0.101.0",
 ]
 
 [[package]]

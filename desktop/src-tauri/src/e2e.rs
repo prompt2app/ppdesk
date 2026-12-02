@@ -6,6 +6,8 @@
 //! - `{"id":2,"blockMainMs":3000}`：让主线程（窗口和事件循环所在的 UI 线程）卡住这么久，模拟远程拖被控端自己窗口标题栏时的模态循环，
 //!   验证注入、光标、心跳不依赖主线程（test/e2e/input-block.mjs 的 Rust 版，desktop/tests/robustness.mjs）。
 //! - `{"id":3,"window":"viewer","resize":[900,600]}`：把窗口改成这个逻辑尺寸。
+//! - `{"id":4,"window":"viewer","screenPixels":[[x,y],...]}`：读屏幕上该窗口客户区这些点（物理像素）的颜色 `[[r,g,b],...]`
+//!   （Windows；读的是合成后的屏幕，用来验证原生画面层确实透过透明 WebView2 显示出来）。
 //! - 剪贴板打桩：读 `<dir>/clipboard.txt`（不存在为空），写追加到 `<dir>/clipboard-writes.jsonl`，
 //!   测试不碰用户真实的系统剪贴板。
 //! - AppState 变化时写 `<dir>/state.json`（在 ppdesk-core 的运行时里）。
@@ -117,6 +119,17 @@ fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
             return;
         }
     }
+    if let Some(pts) = cmd["screenPixels"].as_array() {
+        let r = screen_pixels(&w, pts);
+        append_line(
+            "result.jsonl",
+            &match r {
+                Ok(v) => json!({"id": id, "ok": true, "value": v}),
+                Err(e) => json!({"id": id, "ok": false, "error": e}),
+            },
+        );
+        return;
+    }
     if cmd["focus"] == json!(true) {
         // WKWebView 窗口被遮挡时 requestAnimationFrame 会暂停（viewer 的鼠标移动、滚轮靠它合并发送），测试前先把窗口提到前台
         let _ = w.show();
@@ -129,4 +142,39 @@ fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
     if let Err(e) = w.eval(&script) {
         append_line("result.jsonl", &json!({"id": id, "ok": false, "error": format!("eval 失败：{e}")}));
     }
+}
+
+#[cfg(windows)]
+fn screen_pixels(w: &tauri::WebviewWindow, pts: &[Value]) -> Result<Value, String> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC, CLR_INVALID};
+    let hwnd = HWND(w.hwnd().map_err(|e| e.to_string())?.0);
+    let mut origin = POINT::default();
+    // SAFETY: hwnd 是本进程的窗口；屏幕 DC 用完释放；GetPixel 只读
+    unsafe {
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return Err("ClientToScreen 失败".into());
+        }
+        let dc = GetDC(None);
+        let out: Vec<Value> = pts
+            .iter()
+            .map(|p| {
+                let x = p.get(0).and_then(Value::as_f64).unwrap_or(-1.0).round() as i32 + origin.x;
+                let y = p.get(1).and_then(Value::as_f64).unwrap_or(-1.0).round() as i32 + origin.y;
+                let c = GetPixel(dc, x, y);
+                if c.0 == CLR_INVALID {
+                    Value::Null
+                } else {
+                    json!([c.0 & 0xff, (c.0 >> 8) & 0xff, (c.0 >> 16) & 0xff])
+                }
+            })
+            .collect();
+        ReleaseDC(None, dc);
+        Ok(Value::Array(out))
+    }
+}
+
+#[cfg(not(windows))]
+fn screen_pixels(_w: &tauri::WebviewWindow, _pts: &[Value]) -> Result<Value, String> {
+    Err("screenPixels 只在 Windows 上实现".into())
 }
