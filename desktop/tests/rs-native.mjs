@@ -30,7 +30,7 @@ const HOST_DL = path.join(TMP, 'host-downloads');
 // macOS CI 虚拟机上 VideoToolbox 编码只有约 10fps
 const MIN_FPS = Number(process.env.E2E_MIN_FPS || 20);
 // mDNS Query timed out：WebView 播放时 WKWebView 给出 .local 候选，被控端解析不到（不影响直连候选）
-const BENIGN_ERROR = /sendto|Network is unreachable|No route to host|Can't assign requested address|Host is down|mDNS Query \d+ timed out/i;
+const BENIGN_ERROR = /sendto|Network is unreachable|No route to host|Can't assign requested address|Host is down|mDNS Query \d+ timed out|asset not found: favicon\.ico/i;
 
 const cleanups = [];
 const errors = [];
@@ -472,6 +472,8 @@ async function main() {
   await C.wait('viewer', `/已发送到对方/.test(document.getElementById('toasts').textContent || '')`, '提示「已发送到对方」', 10000);
 
   stepLog('显示器切换到 fake-2（1920×1080），画面不中断');
+  // 显示器菜单由被控端的 displays 消息生成（偶尔比文件步骤晚到）：先等元素出现
+  await C.wait('viewer', `!!document.querySelector('[data-display-id="fake-2"]')`, '显示器菜单里有 fake-2', 10000);
   await C.eval('viewer', `document.querySelector('[data-display-id="fake-2"]').click();`);
   await expectSize('1920x1080', '切换显示器');
   shot('02-display2');

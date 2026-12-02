@@ -95,8 +95,8 @@ impl D3d {
         unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
     }
 
+    /// D3D11 / DXGI 不需要 COM 初始化（可在主线程调用，不改变它的套间）
     fn create() -> Result<D3d, String> {
-        ensure_com();
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
         let force_warp = std::env::var("PPDESK_D3D").map(|v| v.eq_ignore_ascii_case("warp")).unwrap_or(false);
         let try_create =
@@ -228,8 +228,20 @@ pub(crate) fn decoder_activates() -> Result<Vec<IMFActivate>, String> {
     }
 }
 
-/// 能力检测（SPEC-RS §18.13）：能建 D3D11 设备，且至少能解一种编码
+/// 能力检测（SPEC-RS §18.13）：能建 D3D11 设备，且至少能解一种编码。
+///
+/// 在临时线程里做：启动时在主线程调用，而 Media Foundation 要先初始化 COM（MTA）；主线程之后要由 tao 以 STA
+/// 调 OleInitialize（拖放），先被设成 MTA 会让它失败（RPC_E_CHANGED_MODE）。
 pub fn capable() -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("ppdesk-viewer-probe".into())
+        .spawn(|| std::panic::catch_unwind(capable_inner).unwrap_or_else(|_| Err("能力检测异常".into())))
+        .map_err(|e| format!("能力检测线程：{e}"))?
+        .join()
+        .unwrap_or_else(|_| Err("能力检测线程异常".into()))
+}
+
+fn capable_inner() -> Result<(), String> {
     let d = shared()?;
     if !h264_available() && !crate::vpx::available() {
         return Err("既没有 H.264 解码 MFT，也没有 libvpx".into());

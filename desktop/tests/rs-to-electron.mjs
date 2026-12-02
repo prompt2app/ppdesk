@@ -127,7 +127,8 @@ async function startRust() {
     for (const line of String(d).split('\n')) {
       if (process.env.E2E_VERBOSE && line.trim()) console.log('  [rust] ' + line);
       // 页面 console.error、Rust ERROR/FATAL 都算错误
-      if (/ (ERROR|FATAL) |PAGE \[\w+\] error /.test(line)) errors.push('[rust] ' + line);
+      // WebView2 会请求 favicon.ico（与 electron-to-rs / robustness 相同，不算错误）
+      if (/ (ERROR|FATAL) |PAGE \[\w+\] error /.test(line) && !/asset not found: favicon\.ico/.test(line)) errors.push('[rust] ' + line);
     }
   });
   rustProc = proc;
