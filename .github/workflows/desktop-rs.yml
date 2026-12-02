@@ -91,6 +91,7 @@ jobs:
   interop-mac:
     name: 与 Electron 版互通（macOS）
     runs-on: macos-latest
+    timeout-minutes: 30
     needs: rust
     steps:
       - uses: actions/checkout@v4
@@ -108,6 +109,7 @@ jobs:
           npm ci --prefix server
       - name: 真实抓屏探测（runner 若没有屏幕录制权限只打印提示，不算失败）
         continue-on-error: true
+        timeout-minutes: 10
         run: cargo run -q -p ppdesk-media --example probe 3
       - name: 认证互通测试（信令服务器 127.0.0.1:8877）
         run: node tests/interop-auth.mjs
@@ -125,6 +127,7 @@ jobs:
   interop-win:
     name: 与 Electron 版互通（Windows，测试画面，试验性）
     runs-on: windows-latest
+    timeout-minutes: 30
     needs: rust
     # Windows Server 上不一定有 Media Foundation 编码器；先不阻塞整体结果
     continue-on-error: true
@@ -144,6 +147,7 @@ jobs:
           npm ci --prefix server
       - name: 本机抓屏 / 编码探测
         continue-on-error: true
+        timeout-minutes: 10
         run: cargo run -q -p ppdesk-media --example probe 3
       - name: Electron 控制端 → Rust 被控端
         run: node tests/electron-to-rs.mjs

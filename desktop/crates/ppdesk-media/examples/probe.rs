@@ -57,13 +57,15 @@ fn main() {
     }
     drop(enc);
     drop(cap);
-    let g = out.lock().unwrap();
+    let g = *out.lock().unwrap();
+    // 先取出计数再打印：同一条语句里锁两次同一个 Mutex 会自己把自己锁死
+    let captured = *frames.lock().unwrap();
     let el = t0.elapsed().as_secs_f64();
     println!(
         "{:.1}s：抓屏 {} 帧（{:.1}fps），编码 {} 帧（关键帧 {}），{:.0} kbps",
         el,
-        frames.lock().unwrap(),
-        *frames.lock().unwrap() as f64 / el,
+        captured,
+        captured as f64 / el,
         g.0,
         g.2,
         g.1 as f64 * 8.0 / el / 1000.0
