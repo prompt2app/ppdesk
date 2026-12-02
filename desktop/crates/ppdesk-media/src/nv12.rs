@@ -97,6 +97,58 @@ pub fn bgra_to_nv12(src: &[u8], stride: usize, width: usize, height: usize, out:
     }
 }
 
+/// BGRA 区域平均缩小（Windows 抓屏按画质档位限宽用）：每个目标像素取源图对应方框的平均，最多取 4×4 个采样点。
+/// 输出 BGRA，行宽 `dw * 4`。
+pub fn downscale_bgra(src: &[u8], stride: usize, sw: usize, sh: usize, dw: usize, dh: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.resize(dw * dh * 4, 0);
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let ranges = |s: usize, d: usize| -> Vec<(usize, usize)> {
+        (0..d)
+            .map(|i| {
+                let a = i * s / d;
+                let b = ((i + 1) * s / d).max(a + 1).min(s);
+                (a, b)
+            })
+            .collect()
+    };
+    let xr = ranges(sw, dw);
+    let yr = ranges(sh, dh);
+    let samples = |a: usize, b: usize| -> [usize; 4] {
+        let n = b - a;
+        if n <= 4 {
+            [a, a + 1.min(n - 1), a + 2.min(n - 1), a + 3.min(n - 1)]
+        } else {
+            [a, a + n / 4, a + n / 2, a + 3 * n / 4]
+        }
+    };
+    for (dy, &(y0, y1)) in yr.iter().enumerate() {
+        let ys = samples(y0, y1);
+        let ny = (y1 - y0).min(4);
+        for (dx, &(x0, x1)) in xr.iter().enumerate() {
+            let xs = samples(x0, x1);
+            let nx = (x1 - x0).min(4);
+            let mut acc = [0u32; 4];
+            for &y in &ys[..ny] {
+                let row = &src[y * stride..];
+                for &x in &xs[..nx] {
+                    let p = &row[x * 4..x * 4 + 4];
+                    for c in 0..4 {
+                        acc[c] += p[c] as u32;
+                    }
+                }
+            }
+            let n = (nx * ny) as u32;
+            let o = (dy * dw + dx) * 4;
+            for c in 0..4 {
+                out[o + c] = ((acc[c] + n / 2) / n) as u8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +184,28 @@ mod tests {
             assert!((out[w * h + c * 2] as i32 - cb as i32).abs() <= 2);
             assert!((out[w * h + c * 2 + 1] as i32 - cr as i32).abs() <= 2);
         }
+    }
+
+    #[test]
+    fn downscale_averages_boxes() {
+        // 4×2 → 2×1：每个目标像素是 2×2 方框的平均
+        let mut src = vec![0u8; 4 * 2 * 4];
+        for (i, v) in [0u8, 100, 200, 50, 0, 100, 200, 50].iter().enumerate() {
+            let (x, y) = (i % 4, i / 4);
+            src[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4].copy_from_slice(&[*v, *v, *v, 255]);
+        }
+        let mut out = vec![];
+        downscale_bgra(&src, 16, 4, 2, 2, 1, &mut out);
+        assert_eq!(out, vec![50, 50, 50, 255, 125, 125, 125, 255]);
+        // 同尺寸原样复制，行填充被去掉
+        let mut padded = vec![9u8; 3 * 8];
+        padded[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        downscale_bgra(&padded, 8, 2, 1, 2, 1, &mut out);
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        // 大比例缩小（3840 → 1280）不越界
+        let big = vec![128u8; 3840 * 4 * 6];
+        downscale_bgra(&big, 3840 * 4, 3840, 6, 1280, 2, &mut out);
+        assert!(out.iter().all(|v| *v == 128));
     }
 
     #[test]

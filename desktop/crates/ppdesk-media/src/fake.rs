@@ -250,7 +250,12 @@ mod tests {
         assert!(frames.len() >= 10 && frames.len() <= 20, "0.5s 内应有约 15 帧，实际 {}", frames.len());
         let f = &frames[frames.len() - 1];
         assert_eq!((f.width, f.height), (1280, 720));
-        let FrameData::Nv12(buf) = &f.data else { panic!("应为 NV12") };
+        // Windows 上 FrameData 只有 NV12 一种
+        #[allow(irrefutable_let_patterns)]
+        let FrameData::Nv12(buf) = &f.data
+        else {
+            panic!("应为 NV12")
+        };
         assert_eq!(buf.len(), 1280 * 720 * 3 / 2);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         let code = read_barcode(|x, y| buf[y * 1280 + x]);

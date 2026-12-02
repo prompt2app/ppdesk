@@ -1,8 +1,9 @@
 //! PP远程被控端媒体（SPEC-RS §4）：显示器枚举、抓屏、H.264 编码。
 //!
-//! - 抓屏：mac ScreenCaptureKit（420v 直通 VideoToolbox，光标画进画面）；Windows DXGI Desktop Duplication；
+//! - 抓屏：mac ScreenCaptureKit（420v 直通 VideoToolbox，光标画进画面）；Windows DXGI Desktop Duplication
+//!   （拷回 CPU、合成光标、按档位缩小、转 NV12；失败回退 GDI）；
 //!   测试画面 [`fake`]（`PPDESK_FAKE_SCREEN`，与 Electron 版同一个假显示器 `fake-1` 1280×720）。
-//! - 编码：mac VideoToolbox（硬件优先，失败退 VT 软件）；Windows Media Foundation。
+//! - 编码：mac VideoToolbox（硬件优先，失败退 VT 软件）；Windows Media Foundation（同步 MFT，NV12 输入）。
 //!   输出统一为 Annex-B，IDR 前带 SPS/PPS，GOP 无限长，只在请求时出 IDR。
 //! - 帧传递「最新帧优先」由调用方（ppdesk-host 的视频管线）负责：抓屏回调只把帧交给 [`FrameSink`]。
 
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod annexb;
+pub mod cursor;
 pub mod fake;
 pub mod nv12;
 
@@ -57,9 +59,6 @@ pub enum FrameData {
     /// mac：SCK 给的 CVPixelBuffer（420v），直接交给 VideoToolbox
     #[cfg(target_os = "macos")]
     PixelBuffer(mac::PixelBuffer),
-    /// Windows：BGRA 像素（DXGI 拷回 CPU / GDI），`stride` 为每行字节数
-    #[cfg(windows)]
-    Bgra { data: Arc<Vec<u8>>, stride: usize },
 }
 
 /// 抓屏回调：在抓屏线程里调用，必须很快返回

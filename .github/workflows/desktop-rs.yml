@@ -118,3 +118,35 @@ jobs:
           name: interop-screenshots
           path: desktop/tests/screenshots/
           if-no-files-found: ignore
+
+  interop-win:
+    name: 与 Electron 版互通（Windows，测试画面，试验性）
+    runs-on: windows-latest
+    needs: rust
+    # Windows Server 上不一定有 Media Foundation 编码器；先不阻塞整体结果
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: 安装 Electron 版与信令服务器依赖
+        working-directory: .
+        run: |
+          npm ci
+          npm ci --prefix server
+      - name: 本机抓屏 / 编码探测
+        continue-on-error: true
+        run: cargo run -q -p ppdesk-media --example probe 3
+      - name: Electron 控制端 → Rust 被控端
+        run: node tests/electron-to-rs.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: interop-screenshots-win
+          path: desktop/tests/screenshots/
+          if-no-files-found: ignore

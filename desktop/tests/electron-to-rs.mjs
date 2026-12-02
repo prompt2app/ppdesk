@@ -378,8 +378,8 @@ async function main() {
     window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftLeft', key: 'Shift', bubbles: true, cancelable: true }));
     // 按住不放的键：断开时应由被控端 release-all 抬起
     window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlLeft', key: 'Control', bubbles: true, cancelable: true }));
-    // 快捷键菜单第一项
-    document.querySelector('[data-combo]')?.click();
+    // 快捷键菜单第二项（Windows 被控端的第一项是 Ctrl+Alt+Del，会被拒绝）
+    document.querySelectorAll('[data-combo]')[1]?.click();
   });
   const evts = await waitFor(() => {
     const all = inputLog().slice(before);
