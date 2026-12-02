@@ -4,6 +4,7 @@ use crate::abr::{self, AbrState, Quality};
 use crate::rtc_conn::{self, PcEvent};
 use crate::video::{RtpPacketizer, VideoPipeline};
 use crate::{Cmd, HostConfig, HostEnv};
+use ppdesk_input::{InputConfig, InputEvent, InputSession, Target};
 use ppdesk_media::{CaptureParams, DisplayInfo, EncodedFrame};
 use rtc::data_channel::RTCDataChannelInit;
 use rtc::media_stream::{MediaStreamId, MediaStreamTrack, MediaStreamTrackId};
@@ -31,6 +32,8 @@ pub(crate) enum DcEvent {
     Ctrl(DataChannelEvent),
     File(DataChannelEvent),
     KeyframeRequest,
+    /// 输入线程要提示控制端的话
+    Toast(String),
 }
 
 fn now_ms() -> u64 {
@@ -51,6 +54,7 @@ struct Session {
     track: Arc<TrackLocalStaticRTP>,
     packetizer: RtpPacketizer,
     ctrl: Arc<dyn DataChannel>,
+    input: InputSession,
     #[allow(dead_code)] // 文件接收（M2 第 4 步）
     file: Arc<dyn DataChannel>,
     tasks: Vec<JoinHandle<()>>,
@@ -154,6 +158,19 @@ impl Session {
         let ordered = || Some(RTCDataChannelInit { ordered: true, ..Default::default() });
         let ctrl = pc.create_data_channel("ctrl", ordered()).await.map_err(|e| ("host-error", format!("创建 ctrl 通道失败：{e}")))?;
         let file = pc.create_data_channel("file", ordered()).await.map_err(|e| ("host-error", format!("创建 file 通道失败：{e}")))?;
+        let input = {
+            let tx = dc_tx.clone();
+            InputSession::new(
+                InputConfig {
+                    conn_id: cfg.conn_id.clone(),
+                    host_platform: cfg.host_platform.clone(),
+                    fake_log: cfg.fake_input.then(|| cfg.user_data.join("input-log.jsonl")),
+                },
+                Arc::new(move |m| {
+                    let _ = tx.send(DcEvent::Toast(m));
+                }),
+            )
+        };
         let mut tasks = vec![];
         for (dc, is_ctrl) in [(ctrl.clone(), true), (file.clone(), false)] {
             let tx = dc_tx.clone();
@@ -186,6 +203,7 @@ impl Session {
             pc,
             track,
             ctrl,
+            input,
             file,
             tasks,
             dc_tx,
@@ -519,6 +537,8 @@ impl Session {
         if target.id == self.current.id {
             return self.send_displays().await;
         }
+        // 切屏前释放按下的键，避免在新屏幕上「粘键」
+        self.input.release_all(&self.target());
         let params = capture_params(&self.quality, &target);
         match self.video.capture(&target, params) {
             Ok(size) => {
@@ -556,6 +576,7 @@ impl Session {
     async fn on_dc_event(&mut self, ev: DcEvent) {
         match ev {
             DcEvent::KeyframeRequest => self.video.request_idr(),
+            DcEvent::Toast(m) => self.toast(&m).await,
             DcEvent::Ctrl(e) => match e {
                 DataChannelEvent::OnOpen => self.on_ctrl_open().await,
                 DataChannelEvent::OnMessage(m) => {
@@ -568,6 +589,7 @@ impl Session {
                 DataChannelEvent::OnClose => {
                     log::info!("[host] ctrl 通道关闭 {}", self.cfg.conn_id);
                     self.ctrl_open = false;
+                    self.input.release_all(&self.target());
                     if self.ready {
                         self.close("peer-closed");
                     }
@@ -627,8 +649,28 @@ impl Session {
                     self.send_abr(None, None).await;
                 }
             }
-            _ => {}
+            _ => {
+                let Some(evt) = InputEvent::parse(&msg) else { return };
+                let msg_from = ppdesk_input::from_platform_of(&msg);
+                let from = ppdesk_input::effective_from_platform(&evt, &self.cfg.peer_platform, msg_from.as_deref()).to_string();
+                if self.cfg.host_platform == "win" {
+                    if let InputEvent::Combo { keys } = &evt {
+                        if ppdesk_input::is_ctrl_alt_del(keys) {
+                            // 与 host.js 相同：被控端是 Windows 时直接拒绝，不交给注入层
+                            self.toast("Windows 系统限制，无法远程发送 Ctrl+Alt+Del").await;
+                            return;
+                        }
+                    }
+                }
+                self.input.handle(evt, &from, &self.target());
+            }
         }
+    }
+
+    /// 输入注入的目标：当前显示器
+    fn target(&self) -> Target {
+        let b = self.current.bounds;
+        Target { display_id: self.current.id.clone(), bounds: ppdesk_input::Bounds { x: b.x, y: b.y, width: b.width, height: b.height } }
     }
 }
 

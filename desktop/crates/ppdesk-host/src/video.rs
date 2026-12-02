@@ -313,12 +313,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn pipeline_repeats_last_frame_when_idle() {
-        // 测试画面开 1fps 抓屏：编码输出仍应接近 IDLE_FPS（静止时不掉到 0~1fps）
-        let (tx, mut rx) = mpsc::channel(64);
+        // 测试画面开 1fps 抓屏：编码仍应接近 IDLE_FPS（静止时不掉到 0~1fps）。
+        // CI 虚拟机没有硬件编码器，VT 软件编码器创建可能要一两秒，所以从第一帧编码完成开始计时
+        let (tx, mut rx) = mpsc::channel(256);
         let mut v = VideoPipeline::new(2_000_000, 30, tx);
         v.capture(&ppdesk_media::fake::fake_display(), CaptureParams { max_width: 0, fps: 1 }).unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
-        let st = v.stats();
+        let t0 = Instant::now();
+        while v.stats().frames_encoded == 0 && t0.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let start = v.stats();
+        assert!(start.frames_encoded >= 1, "15s 内没有编码出第一帧");
+        std::thread::sleep(Duration::from_millis(1200));
+        let end = v.stats();
         drop(v);
         let mut n = 0;
         let mut keys = 0;
@@ -326,8 +333,10 @@ mod tests {
             n += 1;
             keys += f.key as u32;
         }
-        assert!(st.frames_captured <= 3, "抓屏 1fps：{}", st.frames_captured);
-        assert!(n >= 6, "1.5s 内应至少重复编码 6 帧，实际 {n}");
-        assert!(keys >= 1, "第一帧是 IDR");
+        let captured = end.frames_captured - start.frames_captured;
+        let encoded = end.frames_encoded - start.frames_encoded;
+        assert!(captured <= 2, "抓屏 1fps：{captured}");
+        assert!(encoded >= 4, "1.2s 内应至少重复编码 4 帧，实际 {encoded}");
+        assert!(n >= 3 && keys >= 1, "编码输出 {n} 帧（关键帧 {keys}）");
     }
 }

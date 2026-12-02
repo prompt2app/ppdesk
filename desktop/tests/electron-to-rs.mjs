@@ -115,6 +115,17 @@ async function stopRust() {
   p.kill('SIGTERM');
   await waitFor(() => p.exitCode !== null || p.signalCode !== null, 'Rust 进程退出', 5000);
 }
+function inputLog() {
+  try {
+    return fs
+      .readFileSync(path.join(RS_DATA, 'input-log.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+  } catch (_) {
+    return [];
+  }
+}
 function rustState() {
   try {
     return JSON.parse(fs.readFileSync(path.join(RS_E2E, 'state.json'), 'utf8'));
@@ -305,6 +316,79 @@ async function main() {
   log(`  延迟 ms：${JSON.stringify(latency)}`);
   assert(latency.p50 < 500, '本机直连延迟中位数应 < 500ms：' + latency.p50);
 
+  stepLog('键鼠：移动、点击、右键、滚轮、双击、拖拽、按键、快捷键菜单组合键 → Rust 被控端 input-log（格式与 Electron 版相同）');
+  const before = inputLog().length;
+  await viewer.bringToFront();
+  await viewer.evaluate(async () => {
+    const v = document.getElementById('video');
+    const r = v.getBoundingClientRect();
+    const at = (fx, fy) => ({ clientX: r.left + r.width * fx, clientY: r.top + r.height * fy, bubbles: true, cancelable: true });
+    const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+    window.dispatchEvent(new MouseEvent('mousemove', at(0.3, 0.5)));
+    await wait(80);
+    window.dispatchEvent(new MouseEvent('mousemove', at(0.5, 0.5)));
+    await wait(80);
+    v.dispatchEvent(new MouseEvent('mousedown', { ...at(0.5, 0.5), button: 0, detail: 1 }));
+    await wait(40);
+    window.dispatchEvent(new MouseEvent('mouseup', { ...at(0.5, 0.5), button: 0, detail: 1 }));
+    await wait(40);
+    v.dispatchEvent(new MouseEvent('mousedown', { ...at(0.5, 0.5), button: 2, detail: 1 }));
+    window.dispatchEvent(new MouseEvent('mouseup', { ...at(0.5, 0.5), button: 2, detail: 1 }));
+    await wait(40);
+    v.dispatchEvent(new WheelEvent('wheel', { ...at(0.5, 0.5), deltaY: 120, deltaMode: 0 }));
+    await wait(80);
+    v.dispatchEvent(new MouseEvent('mousedown', { ...at(0.5, 0.5), button: 0, detail: 1 }));
+    window.dispatchEvent(new MouseEvent('mouseup', { ...at(0.5, 0.5), button: 0, detail: 1 }));
+    v.dispatchEvent(new MouseEvent('mousedown', { ...at(0.5, 0.5), button: 0, detail: 2 }));
+    window.dispatchEvent(new MouseEvent('mouseup', { ...at(0.5, 0.5), button: 0, detail: 2 }));
+    await wait(80);
+    // 拖拽：按下 → 移动 → 抬起
+    v.dispatchEvent(new MouseEvent('mousedown', { ...at(0.25, 0.25), button: 0, detail: 1 }));
+    await wait(40);
+    window.dispatchEvent(new MouseEvent('mousemove', { ...at(0.75, 0.75), buttons: 1 }));
+    await wait(80);
+    window.dispatchEvent(new MouseEvent('mouseup', { ...at(0.75, 0.75), button: 0, detail: 1 }));
+    await wait(40);
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyA', key: 'a', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyA', key: 'a', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ShiftLeft', key: 'Shift', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftLeft', key: 'Shift', bubbles: true, cancelable: true }));
+    // 按住不放的键：断开时应由被控端 release-all 抬起
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlLeft', key: 'Control', bubbles: true, cancelable: true }));
+    // 快捷键菜单第一项
+    document.querySelector('[data-combo]')?.click();
+  });
+  const evts = await waitFor(() => {
+    const all = inputLog().slice(before);
+    const has = (fn) => all.some(fn);
+    const ok =
+      has((e) => e.t === 'mm') &&
+      has((e) => e.t === 'md' && e.b === 0) &&
+      has((e) => e.t === 'mu' && e.b === 0) &&
+      has((e) => e.t === 'md' && e.b === 2) &&
+      has((e) => e.t === 'wh' && e.dy > 0) &&
+      has((e) => e.t === 'kd' && e.code === 'KeyA') &&
+      has((e) => e.t === 'ku' && e.code === 'KeyA') &&
+      has((e) => e.t === 'kd' && e.code === 'ShiftLeft') &&
+      has((e) => e.t === 'kd' && e.code === 'ControlLeft') &&
+      has((e) => e.t === 'combo') &&
+      has((e) => e.t === 'md' && e.b === 0 && e.n === 2) &&
+      has((e) => e.t === 'mm' && e.px === 960);
+    return ok ? all : null;
+  }, 'input-log 出现 mm/md/mu/wh/kd/ku/双击/拖拽/组合键', 10000);
+  const centre = evts.find((e) => e.t === 'mm' && Math.abs(e.x - 0.5) < 0.02 && Math.abs(e.y - 0.5) < 0.02);
+  assert(centre && Math.abs(centre.px - 640) <= 1 && Math.abs(centre.py - 360) <= 1 && centre.displayId === 'fake-1', `中心点应映射到 fake-1 的 640,360：${JSON.stringify(centre)}`);
+  assert(evts.every((e) => e.connId && typeof e.ts === 'number'), '每条都有 ts、connId');
+  assert(evts.find((e) => e.t === 'kd' && e.code === 'KeyA').mapped === 'A', 'KeyA 应映射为 A');
+  // 拖拽：按下与抬起之间有移动
+  // 画面按比例居中显示，纵向可能有黑边，只比较横坐标
+  const iDrag = evts.findIndex((e) => e.t === 'mm' && e.px === 960);
+  const lastDown = evts.slice(0, iDrag).map((e) => e.t === 'md' ? 'down' : e.t === 'mu' ? 'up' : null).filter(Boolean).pop();
+  assert(lastDown === 'down' && evts.slice(iDrag).some((e) => e.t === 'mu' && e.b === 0), '拖拽：按下 → 移动到 x=960 → 抬起');
+  const combo = evts.find((e) => e.t === 'combo');
+  assert(Array.isArray(combo.mapped) && combo.mapped.every((m) => typeof m === 'string'), '组合键每个键都能映射：' + JSON.stringify(combo));
+  log(`  输入事件 ${evts.length} 条；中心 → (${centre.px},${centre.py})；组合键 ${combo.keys.join('+')} → ${combo.mapped.join('+')}`);
+
   stepLog('显示器列表：控制端菜单里有 2 个显示器，当前 fake-1');
   const menu = await waitFor(
     () => viewer.evaluate(() => [...document.querySelectorAll('[data-display-id]')].map((e) => e.dataset.displayId)),
@@ -344,8 +428,11 @@ async function main() {
     log(`  Rust 被控端 CPU ${(usage.reduce((a, u) => a + u.cpu, 0) / usage.length).toFixed(1)}%  RSS ${Math.max(...usage.map((u) => u.rssMb))} MB`);
   }
 
-  stepLog('控制端断开：被控端会话结束');
+  stepLog('控制端断开：被控端会话结束并 release-all');
   await disconnect(viewer);
+  await waitFor(() => inputLog().pop()?.t === 'release-all', 'input-log 最后一条是 release-all', 5000);
+  const ra = inputLog().find((e) => e.t === 'release-all' && e.keys.includes('LeftControl'));
+  assert(ra, '按住的 Ctrl 应在 release-all 时抬起（切屏或断开）');
   const m = rustLog().match(/会话清理 .*：抓屏 (\d+) 帧，编码 (\d+) 帧（关键帧 (\d+)），发送 (\d+) 帧/);
   assert(m, 'Rust 日志：会话清理统计');
   log(`  被控端统计：抓屏 ${m[1]} 编码 ${m[2]} 关键帧 ${m[3]} 发送 ${m[4]}`);
