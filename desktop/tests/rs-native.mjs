@@ -30,7 +30,7 @@ const HOST_DL = path.join(TMP, 'host-downloads');
 // macOS CI 虚拟机上 VideoToolbox 编码只有约 10fps
 const MIN_FPS = Number(process.env.E2E_MIN_FPS || 20);
 // mDNS Query timed out：WebView 播放时 WKWebView 给出 .local 候选，被控端解析不到（不影响直连候选）
-const BENIGN_ERROR = /sendto|Network is unreachable|No route to host|Can't assign requested address|Host is down|mDNS Query \d+ timed out|asset not found: favicon\.ico/i;
+const BENIGN_ERROR = /sendto|Network is unreachable|No route to host|Can't assign requested address|Host is down|mDNS Query \d+ timed out|asset not found: favicon\.ico|Failed to write packet to/i;
 
 const cleanups = [];
 const errors = [];
@@ -288,15 +288,33 @@ function screenLocked() {
   return /CGSSessionScreenIsLocked<\/key>\s*<true\/>/.test(r.stdout || '');
 }
 const IS_WIN = process.platform === 'win32';
-/** Windows：从屏幕读原生画面层上测试画面的时间条码（读的是合成后的屏幕：画面被 WebView2 盖住时读不出来） */
+/**
+ * Windows（H-W1）：读合成后的屏幕，同时看两层 ——
+ * 下层：原生画面层上测试画面的时间条码（被 WebView2 盖住时读不出来）；
+ * 上层：页面在画面中间放的一个品红小方块（WebView2 内容要在画面上面、照常显示）。
+ */
 async function screenBarcode() {
   const s = await nativeStats();
   const [vx, vy, vw, vh] = s.ppdeskNative.viewport;
   const [fw, fh] = (await videoSize()).split('x').map(Number);
+  const probe = await C.eval('viewer', `
+    let p = document.getElementById('e2e-probe');
+    if (!p) {
+      p = document.createElement('div');
+      p.id = 'e2e-probe';
+      p.style.cssText = 'position:fixed;width:24px;height:24px;background:#ff00ff;z-index:99999;pointer-events:none';
+      document.body.appendChild(p);
+    }
+    const r = document.getElementById('video').getBoundingClientRect();
+    p.style.left = Math.round(r.left + r.width / 2 - 12) + 'px';
+    p.style.top = Math.round(r.top + r.height / 2 - 12) + 'px';
+    await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+    const d = window.devicePixelRatio || 1;
+    return [(Math.round(r.left + r.width / 2 - 12) + 12) * d, (Math.round(r.top + r.height / 2 - 12) + 12) * d];
+  `);
   const pts = [];
   for (let i = 0; i < 64; i++) pts.push([vx + ((16 + i * 16 + 8) * vw) / fw, vy + (24 * vh) / fh]);
-  // 再取几个画面中间的点（看颜色）
-  pts.push([vx + vw / 2, vy + vh / 2], [vx + vw / 4, vy + (vh * 3) / 4]);
+  pts.push(probe, [vx + vw / 4, vy + (vh * 3) / 4]);
   const now = Date.now();
   const px = await C.raw({ window: 'viewer', screenPixels: pts });
   let val = 0n;
@@ -306,17 +324,24 @@ async function screenBarcode() {
     val = (val << 1n) | (l > 128 ? 1n : 0n);
   }
   const ts = Number(val);
-  return { ok: ts > now - 10000 && ts <= now + 1000, lagMs: now - ts, sample: px.slice(0, 6).concat(px.slice(64)) };
+  const pc = px[64] || [0, 0, 0];
+  const probeOk = pc[0] > 200 && pc[1] < 60 && pc[2] > 200;
+  const barOk = ts > now - 10000 && ts <= now + 1000;
+  return { ok: barOk && probeOk, barOk, probeOk, lagMs: now - ts, sample: px.slice(0, 6).concat(px.slice(64)) };
 }
-/** 等屏幕上读出时间条码（最多 8 秒）；读不出返回 null 并打印采样 */
+let lastScreen = null;
+/** 等屏幕上同时读出时间条码与页面方块（最多 8 秒）；读不出返回 null 并打印采样 */
 async function screenVisible() {
   let last = null;
   for (let k = 0; k < 16; k++) {
     last = await screenBarcode();
-    if (last.ok) return last;
+    if (last.ok) break;
     await sleep(500);
   }
-  log(`  ❌ 屏幕上读不出时间条码，采样 ${JSON.stringify(last && last.sample)}`);
+  // 方块留在页面上（截图里能看到；不挡事件，也不影响条码与延迟测量）
+  lastScreen = last;
+  if (last && last.ok) return last;
+  log(`  ❌ 屏幕上${last && !last.barOk ? '读不出时间条码（画面层被盖住？）' : ''}${last && !last.probeOk ? '看不到页面方块（WebView2 内容被画面盖住？）' : ''}，采样 ${JSON.stringify(last && last.sample)}`);
   return null;
 }
 const summary = (arr) => `p50 ${pct(arr, 50)}ms / p95 ${pct(arr, 95)}ms（${arr.length} 帧）`;
@@ -636,7 +661,8 @@ async function main() {
       const r = await screenVisible();
       shot(`c1-${mode}`);
       const diag = (await nativeStats()).ppdeskNative.presentDiag;
-      res.push(`${mode}：${r ? `可见（条码晚 ${r.lagMs}ms）` : '不可见'}，呈现 ${JSON.stringify(diag)}`);
+      const ls = lastScreen || {};
+      res.push(`${mode}：${r ? `两层都可见（条码晚 ${r.lagMs}ms）` : `画面层${ls.barOk ? '可见' : '不可见'}、页面层${ls.probeOk ? '可见' : '不可见'}`}，呈现 ${JSON.stringify(diag)}`);
       await disconnect();
     }
     for (const x of res) log('  ' + x);

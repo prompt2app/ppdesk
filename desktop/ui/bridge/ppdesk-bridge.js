@@ -140,6 +140,10 @@
         if (this.readyState !== 'connecting') return;
         this.readyState = 'open';
         fireHandler(this, 'open', new Event('open'));
+        // 页面晚接上时，dc-open 与随后的消息一起排队交来：open 在下一轮事件循环才触发，之间的消息先攒着，这里按序补发
+        var pend = this._pending || [];
+        this._pending = null;
+        for (var i = 0; i < pend.length && this.readyState === 'open'; i++) this._message(pend[i]);
       }
       _closed() {
         if (this.readyState === 'closed') return;
@@ -150,6 +154,7 @@
         fireHandler(this, 'close', new Event('close'));
       }
       _message(d) {
+        if (this.readyState === 'connecting') { (this._pending = this._pending || []).push(d); return; }
         if (this.readyState !== 'open') return;
         var data = typeof d.text === 'string' ? d.text : b64ToBuf(d.b64 || '');
         fireHandler(this, 'message', new MessageEvent('message', { data: data }));

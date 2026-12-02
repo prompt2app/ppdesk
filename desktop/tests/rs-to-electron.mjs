@@ -127,8 +127,8 @@ async function startRust() {
     for (const line of String(d).split('\n')) {
       if (process.env.E2E_VERBOSE && line.trim()) console.log('  [rust] ' + line);
       // 页面 console.error、Rust ERROR/FATAL 都算错误
-      // WebView2 会请求 favicon.ico（与 electron-to-rs / robustness 相同，不算错误）
-      if (/ (ERROR|FATAL) |PAGE \[\w+\] error /.test(line) && !/asset not found: favicon\.ico/.test(line)) errors.push('[rust] ' + line);
+      // 与 electron-to-rs / robustness 相同的无害输出：WebView2 请求 favicon.ico、往不可达网卡地址发 ICE 探测包失败
+      if (/ (ERROR|FATAL) |PAGE \[\w+\] error /.test(line) && !/asset not found: favicon\.ico|Failed to write packet to|mDNS Query \d+ timed out/.test(line)) errors.push('[rust] ' + line);
     }
   });
   rustProc = proc;

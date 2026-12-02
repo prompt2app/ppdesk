@@ -147,31 +147,72 @@ fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
 #[cfg(windows)]
 fn screen_pixels(w: &tauri::WebviewWindow, pts: &[Value]) -> Result<Value, String> {
     use windows::Win32::Foundation::{HWND, POINT};
-    use windows::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC, CLR_INVALID};
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+    };
     let hwnd = HWND(w.hwnd().map_err(|e| e.to_string())?.0);
     let mut origin = POINT::default();
-    // SAFETY: hwnd 是本进程的窗口；屏幕 DC 用完释放；GetPixel 只读
-    unsafe {
-        if !ClientToScreen(hwnd, &mut origin).as_bool() {
-            return Err("ClientToScreen 失败".into());
-        }
-        let dc = GetDC(None);
-        let out: Vec<Value> = pts
-            .iter()
-            .map(|p| {
-                let x = p.get(0).and_then(Value::as_f64).unwrap_or(-1.0).round() as i32 + origin.x;
-                let y = p.get(1).and_then(Value::as_f64).unwrap_or(-1.0).round() as i32 + origin.y;
-                let c = GetPixel(dc, x, y);
-                if c.0 == CLR_INVALID {
-                    Value::Null
-                } else {
-                    json!([c.0 & 0xff, (c.0 >> 8) & 0xff, (c.0 >> 16) & 0xff])
-                }
-            })
-            .collect();
-        ReleaseDC(None, dc);
-        Ok(Value::Array(out))
+    // SAFETY: hwnd 是本进程的窗口
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return Err("ClientToScreen 失败".into());
     }
+    let xy: Vec<(i32, i32)> = pts
+        .iter()
+        .map(|p| {
+            let x = p.get(0).and_then(Value::as_f64).unwrap_or(-1.0).round() as i32 + origin.x;
+            let y = p.get(1).and_then(Value::as_f64).unwrap_or(-1.0).round() as i32 + origin.y;
+            (x, y)
+        })
+        .collect();
+    if xy.is_empty() {
+        return Ok(json!([]));
+    }
+    // 一次 BitBlt 抓下所有点的外接矩形（逐点 GetPixel 在 DWM 下每次都要回读，几十个点会跨好几帧）
+    let (x0, y0) = (xy.iter().map(|p| p.0).min().unwrap_or(0), xy.iter().map(|p| p.1).min().unwrap_or(0));
+    let (x1, y1) = (xy.iter().map(|p| p.0).max().unwrap_or(0), xy.iter().map(|p| p.1).max().unwrap_or(0));
+    let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+    if bw <= 0 || bh <= 0 || bw > 8192 || bh > 8192 {
+        return Err(format!("取样范围不对：{bw}×{bh}"));
+    }
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    // SAFETY: 屏幕 DC、内存 DC、位图都在本函数内创建并释放；GetDIBits 写入大小与 bw×bh×4 一致的缓冲
+    let ok = unsafe {
+        let sdc = GetDC(None);
+        let mdc = CreateCompatibleDC(Some(sdc));
+        let bmp = CreateCompatibleBitmap(sdc, bw, bh);
+        let old = SelectObject(mdc, bmp.into());
+        let blt = BitBlt(mdc, 0, 0, bw, bh, Some(sdc), x0, y0, SRCCOPY | CAPTUREBLT).is_ok();
+        SelectObject(mdc, old);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bw,
+                biHeight: -bh, // 自上而下
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = GetDIBits(mdc, bmp, 0, bh as u32, Some(buf.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mdc);
+        ReleaseDC(None, sdc);
+        blt && rows == bh
+    };
+    if !ok {
+        return Err("抓屏（BitBlt / GetDIBits）失败".into());
+    }
+    let out: Vec<Value> = xy
+        .iter()
+        .map(|&(x, y)| {
+            let i = (((y - y0) * bw + (x - x0)) * 4) as usize;
+            json!([buf[i + 2], buf[i + 1], buf[i]]) // BGRA → RGB
+        })
+        .collect();
+    Ok(Value::Array(out))
 }
 
 #[cfg(not(windows))]
