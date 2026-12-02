@@ -32,7 +32,13 @@ function mustReplace(text, from, to, what) {
   return text.replace(from, to);
 }
 
-export async function build() {
+/**
+ * @param {{devServer?: string}} [opts] devServer：本地联调构建的默认信令服务器（如 ws://10.0.2.2:8878），只能由 sync.mjs --dev 传入；
+ *   正式构建不传，默认服务器是 wss://desk.prompt2app.dev
+ */
+export async function build(opts = {}) {
+  const devServer = opts.devServer || '';
+  if (devServer && !/^wss?:\/\/[^\s/?#]+(\/[^\s]*)?$/i.test(devServer)) throw new Error('构建失败：--server 地址不合法：' + devServer);
   const i18n = checkI18n();
   if (i18n.problems.length) throw new Error('构建失败：三语文案缺失 ' + i18n.problems.length + ' 处：\n  ' + i18n.problems.join('\n  '));
   console.log(`[build] 三语文案齐全：${i18n.keys} 个 key，0 缺失`);
@@ -46,7 +52,9 @@ export async function build() {
     format: 'iife',
     globalName: 'PPCore',
     outfile: path.join(WWW, 'js', 'core.js'),
+    define: devServer ? { __PPDESK_DEV_SERVER__: JSON.stringify(devServer) } : {},
   });
+  if (devServer) console.log(`[build] 本地联调构建：默认信令服务器 ${devServer}`);
 
   // 2. 手机专有的纯逻辑模块（手势、按键、i18n）与界面脚本
   await esbuild.build({

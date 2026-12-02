@@ -26,6 +26,9 @@ const EXACT = [
   ['重新连接', 'Reconnect', '再接続'],
   ['请输入 8 位验证码', 'Enter the 8-character code', '8 桁のコードを入力してください'],
   ['验证码错误，请重新输入', 'Wrong code, please try again', 'コードが違います。もう一度入力してください'],
+  ['连接中断后对方的临时验证码可能已更新，请向对方确认新的验证码',
+    'The connection dropped and the one-time code may have changed. Ask your partner for the new code.',
+    '接続が切れた間に一時コードが更新された可能性があります。相手に新しいコードを確認してください。'],
   ['验证码已提交，正在等待对方确认…', 'Code sent. Waiting for confirmation…', 'コードを送信しました。確認を待っています…'],
   ['网络不稳定，正在尝试恢复连接…', 'Unstable network, trying to recover…', 'ネットワークが不安定です。復旧を試みています…'],
   // 断开原因

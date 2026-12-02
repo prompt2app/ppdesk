@@ -9,6 +9,7 @@ import { createTouchDriver } from '../input/touch-driver.js';
 import * as K from '../input/keys.js';
 import * as P from '../input/pointer.js';
 import * as V from '../input/view.js';
+import { clearTextCodeField } from '../input/code-field.js';
 
 const ED = window.ppdesk;
 const EV = window.EDViewer;
@@ -21,6 +22,8 @@ function init() {
   const t = (k, v) => M.t(k, v);
   const video = $('video');
   const stage = $('stage');
+  // 验证码框换成密码框 + 明文显示：拼音键盘下敲验证码不进组合输入（见 code-field.js）
+  clearTextCodeField($('code-input'));
 
   // ================================================================ 翻译共享页面上的中文
   const SKIP = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'INPUT']);
@@ -571,12 +574,18 @@ function init() {
   function autoSubmit(code) {
     const input = $('code-input');
     if (!input || EV.state().phase !== 'auth') return;
+    const reconnecting = !!(M.reconnecting && M.reconnecting());
     input.value = code;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     const watch = new MutationObserver(() => {
       if (input.classList.contains('invalid')) {
         M.codeRejected();
         watch.disconnect();
+        // 断线重连沿用的是上次的码：对方默认在会话结束后换新的临时验证码，只显示「验证码错误」会让人以为自己输错了
+        if (reconnecting) {
+          const msg = $('auth-error');
+          if (msg) msg.textContent = '连接中断后对方的临时验证码可能已更新，请向对方确认新的验证码';
+        }
       }
     });
     watch.observe(input, { attributes: true, attributeFilter: ['class'] });

@@ -7,6 +7,7 @@
 // 会话密钥、验证码只在本页的内存里；iframe 拿到的 API 与桌面端 viewer-preload 一致，拿不到密钥。
 import { createPlatform } from '../platform/index.js';
 import { createI18n, detectLang } from '../i18n/index.js';
+import { clearTextCodeField } from '../input/code-field.js';
 
 const Core = window.PPCore;
 const $ = (id) => document.getElementById(id);
@@ -207,6 +208,8 @@ function attachViewer(win) {
         viewer.codeUsed = true;
         return viewer.code;
       },
+      /** 这次加载是不是断线后的自动重连（被控端默认在会话结束后刷新临时验证码，沿用的旧码多半会被拒） */
+      reconnecting: () => viewer.reconnects > 0,
       /** 自动提交的码被拒（码已刷新 / 输错）：清掉，改由用户输入 */
       codeRejected: () => { viewer.code = null; },
       streaming: (on) => {
@@ -252,6 +255,7 @@ platform.onBack(() => {
 
 const idInput = $('partner-id');
 const codeInput = $('partner-code');
+clearTextCodeField(codeInput); // 密码框：拼音键盘下不进组合输入（见 code-field.js）
 
 function applyI18n(root) {
   document.documentElement.lang = i18n.lang === 'zh' ? 'zh-CN' : i18n.lang;

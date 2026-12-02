@@ -6,7 +6,12 @@
 
 const KEY = 'ppdesk.mobile.config';
 const MAX_DEVICES = 50;
-const DEFAULT_SERVER = 'wss://desk.prompt2app.dev';
+const PROD_SERVER = 'wss://desk.prompt2app.dev';
+// 本地联调构建（node scripts/sync.mjs --dev --server=ws://10.0.2.2:8878）在打包时把 __PPDESK_DEV_SERVER__ 换成测试服务器地址，
+// 新装的 App 一启动就连它（不会先注册到正式服务器）；正式构建不定义它，默认永远是正式服务器。
+/* global __PPDESK_DEV_SERVER__ */
+const DEV_SERVER = typeof __PPDESK_DEV_SERVER__ === 'string' ? __PPDESK_DEV_SERVER__ : '';
+const DEFAULT_SERVER = DEV_SERVER || PROD_SERVER;
 
 const DEFAULTS = {
   deviceId: null,
@@ -82,4 +87,4 @@ function createStore(storage) {
   };
 }
 
-module.exports = { createStore, validServerUrl, DEFAULT_SERVER };
+module.exports = { createStore, validServerUrl, DEFAULT_SERVER, PROD_SERVER };

@@ -26,6 +26,7 @@ npm test                 # 单元测试（含与桌面端 auth 互通、中间�
 npm run build            # 生成 www/（含三语缺失检查）
 npm run android:debug    # 正式配置的调试版 APK：android/app/build/outputs/apk/debug/
 npm run android:dev      # 本地联调 APK：允许 ws://（模拟器用 ws://10.0.2.2:端口），可 chrome://inspect
+PPDESK_DEV_SERVER=ws://10.0.2.2:8879 npm run android:dev  # 同上，并把新装 App 的默认信令服务器设成本机测试服务器（不会先注册到正式服务器）
 npm run e2e              # 端到端：本地信令 + 桌面端假屏幕被控端 + 无界面 Chromium 模拟手机（需先在仓库根目录 npm ci）
 npm run test:security    # 400+ 种 SDP 篡改构造，验证手机端打包的 auth.js 同样拒绝中间人
 node test/android/run.mjs  # 模拟器 / 真机验收（先 npm run android:dev，adb 只连一台设备）

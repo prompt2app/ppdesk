@@ -88,7 +88,8 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .status { display: flex; align-items: center; gap: 8px; flex: none; padding: 10px 18px calc(10px + var(--safe-bottom)); font-size: 12px; color: var(--text-2); border-top: 1px solid var(--border); background: rgba(255,255,255,.7); }
 .status .dot { width: 8px; height: 8px; border-radius: 4px; background: var(--warning); flex: none; }
 .status.online .dot { background: var(--success); }
-.status-id { margin-left: auto; font-variant-numeric: tabular-nums; }
+#status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-id { margin-left: auto; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* 设置 */
 .sheet-layer { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.35); display: flex; align-items: flex-end; }
