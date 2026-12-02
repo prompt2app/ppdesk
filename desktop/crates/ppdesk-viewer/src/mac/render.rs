@@ -364,25 +364,37 @@ impl Presenter for MetalPresenter {
             }
         }
         enc.endEncoding();
+        // 上屏时刻：机器报告 presentedTime 时用它（真正上屏）；不报告时（CI 虚拟机、锁屏，presentedTime 恒为 0，
+        // 而且回调可能晚很久或不再回调）用命令缓冲完成的时刻（画面已交给合成器，比真正上屏早不到一个刷新周期）。
+        // 两个回调里只有一个调 done。
+        let done: std::sync::Arc<dyn Fn(Instant) + Send + Sync> = std::sync::Arc::from(done);
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (not_shown, handlers, shown) = (self.diag.not_shown.clone(), self.diag.handlers.clone(), self.diag.shown.clone());
+        let (done_p, fired_p, shown_c) = (done.clone(), fired.clone(), shown.clone());
         let handler = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            use std::sync::atomic::Ordering::Relaxed;
             // SAFETY: 回调期间 drawable 有效；presentedTime 是 CACurrentMediaTime 时基
             let t = unsafe { d.as_ref() }.presentedTime();
-            use std::sync::atomic::Ordering::Relaxed;
             handlers.fetch_add(1, Relaxed);
-            let now = Instant::now();
-            let ago = if t > 0.0 {
-                shown.fetch_add(1, Relaxed);
-                (CACurrentMediaTime() - t).clamp(0.0, 1.0)
-            } else {
-                not_shown.fetch_add(1, Relaxed);
-                if shown.load(Relaxed) > 0 {
-                    return; // 这台机器报告上屏时刻，0 表示这帧被合成器丢掉：不算上屏
-                }
-                0.0 // 不报告上屏时刻（虚拟机 / 锁屏）：以回调时刻代替
-            };
-            done(now.checked_sub(std::time::Duration::from_secs_f64(ago)).unwrap_or(now));
+            if t <= 0.0 {
+                not_shown.fetch_add(1, Relaxed); // 被合成器丢掉，或这台机器不报告
+                return;
+            }
+            shown.fetch_add(1, Relaxed);
+            if !fired_p.swap(true, Relaxed) {
+                let now = Instant::now();
+                let ago = (CACurrentMediaTime() - t).clamp(0.0, 1.0);
+                done_p(now.checked_sub(std::time::Duration::from_secs_f64(ago)).unwrap_or(now));
+            }
         });
+        let completed = block2::RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            use std::sync::atomic::Ordering::Relaxed;
+            if shown_c.load(Relaxed) == 0 && !fired.swap(true, Relaxed) {
+                done(Instant::now());
+            }
+        });
+        // SAFETY: Metal 复制块，命令缓冲完成后调用一次
+        unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
         let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         // SAFETY: 块在呈现后由 Metal 调用一次
         unsafe { md.addPresentedHandler(&*handler as *const _ as *mut _) };

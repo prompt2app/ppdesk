@@ -402,7 +402,6 @@ async function main() {
 
   stepLog('键鼠 → 被控端 input-log（移动走 input 通道带序号，点击 / 滚轮 / 按键走 ctrl）');
   const evts = await sendInputs();
-  assert(evts.some((e) => e.t === 'mm' && typeof e.q === 'number'), '移动应带序号 q');
   log(`  输入事件 ${evts.length} 条`);
 
   stepLog('剪贴板：控制端 → 被控端；被控端 → 控制端（两边都打桩）');
@@ -458,6 +457,10 @@ async function main() {
   stepLog('断开：被控端会话结束、控制端窗口关闭');
   await disconnect();
   assert(H.inputLog().some((e) => e.t === 'release-all'), '会话结束被控端应 release-all');
+  // 原生垫片发的鼠标移动应经 input 通道（不排序、带序号 q）到达
+  const mmc = H.log().match(/鼠标移动：input 通道 (\d+) 条，ctrl (\d+) 条，迟到丢弃 (\d+) 条/);
+  assert(mmc && Number(mmc[1]) > 0, '鼠标移动应经 input 通道到达：' + (mmc && mmc[0]));
+  log(`  ${mmc[0]}`);
 
   stepLog('网络丢包 5%（被控端出口丢包，可经 NACK 重传）：原生控制端 NACK 恢复、画面不冻结');
   await H.stop();
