@@ -2,15 +2,20 @@
 //!
 //! 协议：`{t:'file-start', id, name, size}` → 若干二进制分片 → `{t:'file-end', id}`；
 //! 回复 `{t:'file-done', id, path}` 或 `{t:'file-done', id, path:'', error}`。
-//! 背压：分片攒到约 1MB 交给写盘线程；待写入超过 8MB 发 `file-pause`，降到 2MB 以下发 `file-resume`。
-//! 文件存到「下载」目录（测试时 PPDESK_DOWNLOAD_DIR），文件名清理规则与 filename.js 相同，重名加「 (n)」。
+//! 背压：分片攒到约 1MB 交给写盘线程；「已收到、还没落盘」的字节（含 webrtc-rs 数据通道事件里排队、会话还没处理的，
+//! 见 [`FileRx::queued`]）超过 8MB 发 `file-pause`，降到 2MB 以下发 `file-resume`；控制端不理会暂停、
+//! 积压超过 [`RX_HARD_MAX`] 时本文件以失败结束，内存有上限。
+//! 文件存到「下载」目录（测试时 PPDESK_DOWNLOAD_DIR），文件名清理规则与 filename.js 相同，重名加「 (n)」；
+//! 另按 UTF-8 字节截断超长文件名（macOS / Linux 单个文件名最多 255 字节，filename.js 按字符数截断，中文长名会超）。
+//! 写盘线程逐个操作捕获 panic：出错的文件以失败结束，线程继续服务。
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 
 /// 与 host.js 相同：16KB 分片攒成约 1MB 再写盘
 pub const CHUNK_SIZE: usize = 16 * 1024;
@@ -20,11 +25,19 @@ pub const RX_LOW: usize = 2 * 1024 * 1024;
 pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024 * 1024;
 /// 单个二进制消息上限（与 main.js 的分片上限相同）
 pub const MAX_CHUNK: usize = 1024 * 1024;
+/// 已收未落盘的硬上限：控制端发了 file-pause 仍继续发时，超过这么多本文件以失败结束
+pub const RX_HARD_MAX: usize = 32 * 1024 * 1024;
+/// 文件名上限（UTF-8 字节）：系统上限 255，给重名后缀「 (999)」留 6 字节
+pub const NAME_MAX_BYTES: usize = 255 - 6;
+/// 截断长文件名时扩展名最多保留的字节数
+pub const EXT_MAX_BYTES: usize = 32;
 
 pub const ERR_TOO_LONG: &str = "数据长度超出声明大小";
 pub const ERR_INCOMPLETE: &str = "文件不完整";
 pub const ERR_CREATE: &str = "被控端无法创建文件";
 pub const ERR_ABORTED: &str = "传输中断";
+pub const ERR_OVERFLOW: &str = "接收方来不及写盘，传输中止";
+pub const ERR_WRITE: &str = "被控端写入文件出错";
 
 /// 接收文件的文件名清理（与 src/main/filename.js sanitizeFileName 相同）：去掉路径、控制字符和 Windows 保留名
 pub fn sanitize_file_name(name: &str) -> String {
@@ -45,12 +58,52 @@ pub fn sanitize_file_name(name: &str) -> String {
         n = "未命名文件".into();
     }
     if n.len() > 200 {
-        let ext: String = extname(&n).chars().take(20).collect();
-        // JS slice(0, 80) 按 UTF-16 单元截；这里按字符截，结果同样不超过 200 字节以内的合理长度
-        let head: String = n.chars().take(80).collect();
+        // 与 filename.js 相同：Buffer.byteLength > 200 时取前 80 个 UTF-16 单元 + 扩展名前 20 个
+        let ext = take_utf16(extname(&n), 20);
+        let head = take_utf16(&n, 80);
         n = head + &ext;
     }
-    n
+    truncate_name_bytes(&n)
+}
+
+/// 取前 `units` 个 UTF-16 单元（不拆开代理对，与 JS slice 只在代理对处有差别）
+fn take_utf16(s: &str, units: usize) -> String {
+    let mut n = 0;
+    s.chars()
+        .take_while(|c| {
+            n += c.len_utf16();
+            n <= units
+        })
+        .collect()
+}
+
+/// 前缀截到不超过 `max` 字节（落在字符边界上）
+fn take_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// 文件名超过 [`NAME_MAX_BYTES`] 时按 UTF-8 字节截断：扩展名最多留 [`EXT_MAX_BYTES`]，主名截到放得下为止
+pub fn truncate_name_bytes(n: &str) -> String {
+    if n.len() <= NAME_MAX_BYTES {
+        return n.to_string();
+    }
+    let ext = extname(n);
+    let ext = if ext.len() <= EXT_MAX_BYTES { ext } else { "" };
+    let stem = &n[..n.len() - extname(n).len()];
+    let stem = take_bytes(stem, NAME_MAX_BYTES - ext.len());
+    let out = format!("{}{ext}", stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace()));
+    if out.is_empty() || out == ext {
+        take_bytes(n, NAME_MAX_BYTES).to_string()
+    } else {
+        out
+    }
 }
 
 /// 与 Node path.extname 相同：最后一个 '.' 起（不含开头的 '.'）
@@ -115,13 +168,21 @@ struct Open {
     failed: Option<String>,
 }
 
-/// 写盘线程：按顺序执行；会话结束（发送端被丢弃）时删除没写完的文件
-pub fn spawn_writer(conn_id: String, done: impl Fn(WriteResult) + Send + 'static) -> mpsc::Sender<WriteOp> {
+/// 写盘线程：按顺序执行；会话结束（发送端被丢弃）时删除没写完的文件。
+/// `fake_panic`（PPDESK_FAKE_PANIC=file）：写第一批数据时故意 panic，验证出错只让这个文件失败
+pub fn spawn_writer(conn_id: String, fake_panic: bool, done: impl Fn(WriteResult) + Send + 'static) -> mpsc::Sender<WriteOp> {
     let (tx, rx) = mpsc::channel::<WriteOp>();
     let _ = std::thread::Builder::new().name("ppdesk-file-rx".into()).spawn(move || {
         let mut open: HashMap<String, Open> = HashMap::new();
+        let mut panicked = false;
         while let Ok(op) = rx.recv() {
-            match op {
+            // 记下这一步涉及的文件和数据量：出错时让该文件失败，并照样回报 Written（否则背压计数永远降不下来）
+            let (op_id, op_len) = match &op {
+                WriteOp::Start { id, .. } | WriteOp::End { id } | WriteOp::Abort { id } => (id.clone(), 0),
+                WriteOp::Chunk { id, data } => (id.clone(), data.len()),
+            };
+            let is_end = matches!(op, WriteOp::End { .. });
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
                 WriteOp::Start { id, name, dir } => {
                     let safe = sanitize_file_name(&name);
                     let o = match create_unique(&dir, &safe) {
@@ -137,6 +198,10 @@ pub fn spawn_writer(conn_id: String, done: impl Fn(WriteResult) + Send + 'static
                     open.insert(id, o);
                 }
                 WriteOp::Chunk { id, data } => {
+                    if fake_panic && !panicked {
+                        panicked = true;
+                        panic!("PPDESK_FAKE_PANIC=file：模拟写盘出错");
+                    }
                     if let Some(o) = open.get_mut(&id) {
                         if o.failed.is_none() {
                             if let Some(f) = o.file.as_mut() {
@@ -180,6 +245,29 @@ pub fn spawn_writer(conn_id: String, done: impl Fn(WriteResult) + Send + 'static
                         }
                     }
                 }
+            }));
+            if let Err(p) = r {
+                log::error!("[host] 写盘出错 {op_id}：{}", crate::panic_message(p.as_ref()));
+                if is_end {
+                    // 收尾时出错：删掉文件并回报失败（不回报的话控制端一直等 file-done）
+                    if let Some(mut o) = open.remove(&op_id) {
+                        drop(o.file.take());
+                        if let Some(p) = o.path {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    done(WriteResult::Done { id: op_id, result: Err(ERR_WRITE.into()) });
+                    continue;
+                }
+                match open.get_mut(&op_id) {
+                    Some(o) => o.failed = Some(ERR_WRITE.into()),
+                    None => {
+                        open.insert(op_id, Open { file: None, path: None, failed: Some(ERR_WRITE.into()) });
+                    }
+                }
+                if op_len > 0 {
+                    done(WriteResult::Written(op_len));
+                }
             }
         }
         for (_, mut o) in open.drain() {
@@ -208,28 +296,45 @@ pub struct FileRx {
     writer: mpsc::Sender<WriteOp>,
     dir: PathBuf,
     cur: Option<Cur>,
+    /// 已交给 FileRx、还没落盘的字节（攒批中 + 写盘线程队列里）
     inflight: usize,
+    /// 数据通道事件里排队、会话还没处理的二进制字节（收包任务加、[`FileRx::on_binary`] 前由会话减）
+    queued: Arc<AtomicUsize>,
     paused: bool,
+    /// 积压的峰值（日志 / 测试用）
+    pub peak: usize,
     pub out: Vec<Value>,
 }
 
 impl FileRx {
     pub fn new(writer: mpsc::Sender<WriteOp>, dir: PathBuf) -> FileRx {
-        FileRx { writer, dir, cur: None, inflight: 0, paused: false, out: vec![] }
+        FileRx { writer, dir, cur: None, inflight: 0, queued: Arc::default(), paused: false, peak: 0, out: vec![] }
+    }
+
+    /// 收包任务用的计数器：收到 file 通道二进制消息时加上长度，会话处理时减掉
+    pub fn queued(&self) -> Arc<AtomicUsize> {
+        self.queued.clone()
     }
 
     fn send(&self, op: WriteOp) {
         let _ = self.writer.send(op);
     }
 
+    /// 已收到、还没落盘的总字节
+    pub fn backlog(&self) -> usize {
+        self.inflight + self.queued.load(Ordering::SeqCst)
+    }
+
     fn check_pressure(&mut self) {
-        if !self.paused && self.inflight > RX_HIGH {
+        let b = self.backlog();
+        self.peak = self.peak.max(b);
+        if !self.paused && b > RX_HIGH {
             self.paused = true;
-            log::info!("[host] 待写盘 {} 字节，file-pause", self.inflight);
+            log::info!("[host] 待写盘 {b} 字节，file-pause");
             self.out.push(json!({"t": "file-pause"}));
-        } else if self.paused && self.inflight < RX_LOW {
+        } else if self.paused && b < RX_LOW {
             self.paused = false;
-            log::info!("[host] 待写盘 {} 字节，file-resume", self.inflight);
+            log::info!("[host] 待写盘 {b} 字节，file-resume");
             self.out.push(json!({"t": "file-resume"}));
         }
     }
@@ -289,8 +394,12 @@ impl FileRx {
         if c.failed.is_some() {
             return;
         }
-        if data.len() > MAX_CHUNK || c.received + data.len() as u64 > c.size {
-            c.failed = Some(ERR_TOO_LONG.into());
+        let overflow = self.inflight + self.queued.load(Ordering::SeqCst) + data.len() > RX_HARD_MAX;
+        if data.len() > MAX_CHUNK || c.received + data.len() as u64 > c.size || overflow {
+            if overflow {
+                log::warn!("[host] 待写盘超过 {} 字节（控制端没有按 file-pause 暂停），{} 接收失败", RX_HARD_MAX, c.name);
+            }
+            c.failed = Some(if overflow { ERR_OVERFLOW } else { ERR_TOO_LONG }.into());
             // 攒着没交给写盘线程的数据不会再有 Written 回报：从待写计数里扣掉，否则之后的文件可能一直停在 file-pause
             self.inflight = self.inflight.saturating_sub(c.batch.len());
             c.batch.clear();
@@ -361,7 +470,8 @@ mod tests {
         assert_eq!(sanitize_file_name("中文 文件.docx"), "中文 文件.docx");
         let long = format!("{}.verylongextension", "长".repeat(100));
         let s = sanitize_file_name(&long);
-        assert_eq!(s.chars().count(), 80 + ".verylongextension".len());
+        // filename.js 截成 80 个字 + 扩展名（258 字节），再按字节截到 249 以内：77 个字 + 扩展名
+        assert_eq!(s.chars().count(), 77 + ".verylongextension".len());
         assert!(s.ends_with(".verylongextension"));
         assert_eq!(extname("a.tar.gz"), ".gz");
         assert_eq!(extname(".bashrc"), "");
@@ -412,7 +522,7 @@ mod tests {
         let d = tmpdir("rx");
         let results: Arc<Mutex<Vec<WriteResult>>> = Arc::default();
         let r2 = results.clone();
-        let w = spawn_writer("c".into(), move |r| r2.lock().unwrap().push(r));
+        let w = spawn_writer("c".into(), false, move |r| r2.lock().unwrap().push(r));
         let mut rx = FileRx::new(w, d.clone());
 
         // 正常文件：20MB，16KB 分片；写盘前积压超过 8MB 时应 pause，消化后 resume
@@ -474,6 +584,87 @@ mod tests {
             std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["测试 文件 (1).bin", "测试 文件.bin"], "失败 / 中断的文件不留在下载目录");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_names_fit_255_bytes() {
+        // 普通情况与 filename.js 相同（node -e 'console.log(require("./src/main/filename").sanitizeFileName(x))' 得到的结果）
+        let ascii = format!("{}.txt", "a".repeat(250));
+        assert_eq!(sanitize_file_name(&ascii), format!("{}.txt", "a".repeat(80)));
+        let mid = format!("{}.pdf", "报告".repeat(30)); // 183 字节：不截
+        assert_eq!(sanitize_file_name(&mid), mid);
+        // filename.js 对中文长名截成 80 个字 + 扩展名，仍有 240+ 字节；这里再按字节截到 249 以内
+        let zh = format!("{}.文档扩展名", "长".repeat(150));
+        let s = sanitize_file_name(&zh);
+        assert!(s.len() <= NAME_MAX_BYTES, "{} 字节", s.len());
+        assert!(s.ends_with(".文档扩展名") && s.starts_with("长长长"), "{s}");
+        // 扩展名本身超过 32 字节：截断时不保留扩展名
+        let long_ext = format!("{}.{}", "名".repeat(60), "扩".repeat(30));
+        let s = sanitize_file_name(&long_ext);
+        assert!(s.len() <= NAME_MAX_BYTES && s.starts_with("名名"), "{s}");
+        assert_eq!(truncate_name_bytes(&format!("{}.{}", "名".repeat(90), "扩".repeat(20))), "名".repeat(83));
+        // emoji（代理对）不被拆开
+        let emoji = format!("{}.png", "😀".repeat(90));
+        let s = sanitize_file_name(&emoji);
+        assert!(s.len() <= NAME_MAX_BYTES && s.ends_with(".png") && s.chars().all(|c| c == '😀' || ".png".contains(c)), "{s}");
+        // 真的能在磁盘上创建（含重名后缀）
+        let d = tmpdir("longname");
+        let name = sanitize_file_name(&format!("{}.文档扩展名", "很长的中文文件名".repeat(40)));
+        let (_, p0) = create_unique(&d, &name).unwrap();
+        let (_, p1) = create_unique(&d, &name).unwrap();
+        assert!(p0.exists() && p1.exists());
+        assert!(p1.file_name().unwrap().to_string_lossy().len() <= 255);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn writer_panic_fails_only_that_file() {
+        let d = tmpdir("panic");
+        let results: Arc<Mutex<Vec<WriteResult>>> = Arc::default();
+        let r2 = results.clone();
+        let w = spawn_writer("c".into(), true, move |r| r2.lock().unwrap().push(r));
+        let mut rx = FileRx::new(w, d.clone());
+        rx.on_text(&json!({"t":"file-start","id":"a","name":"a.bin","size": 10}));
+        rx.on_binary(&[1u8; 10]);
+        rx.on_text(&json!({"t":"file-end","id":"a"}));
+        let out = run(&mut rx, &results, 1);
+        assert_eq!(out.iter().find(|m| m["t"] == "file-done").unwrap()["error"], ERR_WRITE);
+        assert_eq!(rx.inflight, 0, "出错的那批数据也要从待写计数里扣掉");
+        // 写盘线程还活着，下一个文件正常
+        rx.on_text(&json!({"t":"file-start","id":"b","name":"b.bin","size": 3}));
+        rx.on_binary(b"xyz");
+        rx.on_text(&json!({"t":"file-end","id":"b"}));
+        let out = run(&mut rx, &results, 1);
+        let done = out.iter().find(|m| m["t"] == "file-done").unwrap();
+        assert_eq!(std::fs::read(done["path"].as_str().unwrap()).unwrap(), b"xyz");
+        assert!(!d.join("a.bin").exists(), "失败的文件被删除");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn backlog_counts_queued_events_and_is_capped() {
+        let d = tmpdir("cap");
+        // 写盘线程不回报（模拟磁盘很慢）：积压只增不减
+        let w = spawn_writer("c".into(), false, |_| {});
+        let mut rx = FileRx::new(w, d.clone());
+        let q = rx.queued();
+        rx.on_text(&json!({"t":"file-start","id":"a","name":"a.bin","size": 1u64 << 30}));
+        // 数据通道里还排着 6MB 没处理：再收 3MB 就超过 8MB，应 file-pause
+        q.store(6 * 1024 * 1024, Ordering::SeqCst);
+        for _ in 0..(3 * 64) {
+            rx.on_binary(&[0u8; CHUNK_SIZE]);
+        }
+        assert!(rx.out.iter().any(|m| m["t"] == "file-pause"), "排队中的数据也计入积压");
+        // 控制端不理会暂停：超过硬上限后本文件失败，不再攒内存
+        q.store(0, Ordering::SeqCst);
+        for _ in 0..(40 * 64) {
+            rx.on_binary(&[0u8; CHUNK_SIZE]);
+        }
+        assert!(rx.backlog() <= RX_HARD_MAX, "积压 {} 超过上限", rx.backlog());
+        rx.on_text(&json!({"t":"file-end","id":"a"}));
+        assert_eq!(rx.out.iter().find(|m| m["t"] == "file-done").unwrap()["error"], ERR_OVERFLOW);
+        drop(rx);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

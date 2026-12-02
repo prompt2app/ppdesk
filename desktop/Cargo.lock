@@ -3287,9 +3287,12 @@ name = "ppdesk-media"
 version = "0.2.0"
 dependencies = [
  "log",
+ "objc2",
+ "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-video",
+ "objc2-foundation",
  "objc2-video-toolbox",
  "screencapturekit",
  "windows 0.101.0",

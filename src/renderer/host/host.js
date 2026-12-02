@@ -1,6 +1,6 @@
 /*
  * PP远程 PPDesk — 被控端会话（隐藏窗口）
- * 职责：抓屏 → RTCPeerConnection（视频轨 + ctrl/file 通道）→ 把控制端输入交给主进程注入，
+ * 职责：抓屏 → RTCPeerConnection（视频轨 + ctrl/file 通道）→ 把控制端输入交给注入子进程（直连 MessagePort）或主进程注入，
  * 处理画质、显示器切换、剪贴板双向同步、文件接收、心跳。
  */
 (function () {
@@ -14,12 +14,19 @@
   var DISCONNECT_GRACE = 10000;     // disconnected 状态持续多久算断开
   var PING_INTERVAL = 2000;
   var CLIP_POLL = 1000;
+  // 远端光标：轮询本机光标位置，变化时经 ctrl 通道发给控制端，由控制端自己画出来。
+  // 抓屏画面里不一定有光标（Windows 上光标可能不画进帧），只动鼠标时画面不变、编码器不出新帧，
+  // 控制端就看不到光标在动；单独发位置不依赖视频帧率，延迟只有一个 RTT。
+  var CURSOR_POLL = 33;
+  var CAPTURE_FPS = 60;
 
   var state = {
     session: null,
     displays: [],
     current: null,          // 当前显示器（含 sourceId）
     quality: 'balanced',
+    clarity: 'auto',         // 传输清晰度（控制端选的，见 rtc-common CLARITY）
+    resBusy: false,          // 正在修改分辨率
     stream: null,
     track: null,
     sender: null,
@@ -27,6 +34,8 @@
     iceQueue: null,
     ctrl: null,
     file: null,
+    input: null,             // 鼠标移动专用通道（不排序、不重传）
+    mmSeq: 0,                // 已处理的最大鼠标移动序号（控制端发的 q），更早的移动迟到了就丢掉
     ready: false,
     closing: false,
     connected: false,
@@ -37,7 +46,15 @@
     abr: null,               // 弱网自适应码率状态 {ceiling, bitrate, goodSince}
     abrPrev: null,           // 上次采样 {packetsSent, packetsLost}
     abrBusy: false,
-    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null },
+    cursorSent: undefined,   // 上次发给控制端的光标位置 {x,y}（0..1）/ null（不在当前显示器）
+    cursorShapeSent: null,   // 上次发给控制端的指针形状（'arrow' / 'text' / …）
+    cursorBusy: false,
+    cursorCount: 0,          // 累计发出的光标更新数（视频日志里折算成每秒次数）
+    vlog: null,              // 上次视频统计采样 {stats, cursor}
+    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null, cursor: null, vlog: null, displays: null, resList: null },
+    t0: Date.now(),          // 会话开始时间（日志里的关键时间点都相对它）
+    iceKey: '',              // 上次记日志的选中候选对
+    firstFrameLogged: false,
     switching: Promise.resolve(),
     hostPlatform: R.detectPlatform()
   };
@@ -58,6 +75,9 @@
     }
   }
 
+  /** 距会话开始的毫秒数，日志里标关键时间点用 */
+  function since() { return '+' + (Date.now() - state.t0) + 'ms'; }
+
   // ---------------------------------------------------------------- 抓屏
 
   /** PPDESK_FAKE_SCREEN：用 canvas 画动画（时间戳 + 移动方块），captureStream(30) */
@@ -69,6 +89,7 @@
     canvas.height = h;
     var ctx = canvas.getContext('2d');
     var start = performance.now();
+    var cur = null;
     var name = (display && display.name) || 'Fake Display';
     function draw() {
       var t = (performance.now() - start) / 1000;
@@ -102,6 +123,8 @@
       ctx.fillStyle = '#ffcc00';
       var m = 12;
       ctx.fillRect(0, 0, m, m); ctx.fillRect(w - m, 0, m, m); ctx.fillRect(0, h - m, m, m); ctx.fillRect(w - m, h - m, m, m);
+      // 指针：和真实抓屏一样画进画面（位置跟着控制端发来的移动）
+      if (cur) drawArrow(ctx, cur.x, cur.y);
     }
     draw();
     // 隐藏窗口里 rAF 会被暂停，用定时器驱动
@@ -109,6 +132,87 @@
     var stream = canvas.captureStream(30);
     return {
       stream: stream,
+      onInput: function (evt) { if (evt.t === 'mm') cur = { x: evt.x * w, y: evt.y * h }; },
+      stop: function () { clearInterval(timer); }
+    };
+  }
+
+  function drawArrow(ctx, x, y) {
+    ctx.fillStyle = '#000';
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, y); ctx.lineTo(x, y + 20); ctx.lineTo(x + 5, y + 15);
+    ctx.lineTo(x + 13, y + 15); ctx.closePath();
+    ctx.fill(); ctx.stroke();
+  }
+
+  /**
+   * PPDESK_FAKE_SCREEN_MODE=desktop / desktop-cursor：模拟真实桌面——静止背景 + 一个可拖动的窗口（标题栏可拖，
+   * 打字会出现在窗口里），只有内容变化时才重画（像真实抓屏一样，画面不变就不出新帧）。
+   * desktop-cursor 把光标画进画面；desktop 不画（模拟抓屏不含光标的情况）。
+   */
+  function createFakeDesktop(display, withCursor) {
+    var canvas = document.getElementById('fake-canvas') || document.createElement('canvas');
+    var w = (display && display.width) || 1280;
+    var h = (display && display.height) || 720;
+    canvas.width = w;
+    canvas.height = h;
+    var ctx = canvas.getContext('2d');
+    var cur = { x: w / 2, y: h / 2 };
+    var win = { x: 160, y: 120, w: 520, h: 320 };
+    var drag = null;
+    var text = '';
+    var dirty = true;
+    function draw() {
+      var g = ctx.createLinearGradient(0, 0, w, h);
+      g.addColorStop(0, '#1d3557');
+      g.addColorStop(1, '#457b9d');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      for (var i = 0; i < 6; i++) { ctx.fillRect(24, 24 + i * 90, 48, 48); }
+      ctx.fillStyle = '#f1faee';
+      ctx.fillRect(win.x, win.y, win.w, win.h);
+      ctx.fillStyle = '#e63946';
+      ctx.fillRect(win.x, win.y, win.w, 32);
+      ctx.fillStyle = '#fff';
+      ctx.font = '16px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('PP远程 · 测试窗口（拖动标题栏）', win.x + 12, win.y + 16);
+      ctx.fillStyle = '#1d3557';
+      ctx.textBaseline = 'top';
+      var lines = (text || '在这里打字…').match(/.{1,40}/g) || [''];
+      lines.slice(-12).forEach(function (l, i) { ctx.fillText(l, win.x + 12, win.y + 48 + i * 22); });
+      if (withCursor) drawArrow(ctx, cur.x, cur.y);
+    }
+    var timer = setInterval(function () { if (dirty) { dirty = false; draw(); } }, 1000 / 60);
+    var stream = canvas.captureStream(30);
+    dirty = true; // 建流之后再画第一帧
+    return {
+      stream: stream,
+      // 指针形状也模拟一下（e2e 测「本机指针跟随对方形状」）：标题栏上为移动、窗口正文里为文本 I 形、其余为箭头
+      cursor: function () {
+        var inWin = cur.x >= win.x && cur.x <= win.x + win.w && cur.y >= win.y && cur.y <= win.y + win.h;
+        var shape = !inWin ? 'arrow' : cur.y <= win.y + 32 ? 'move' : 'text';
+        return { x: cur.x / w, y: cur.y / h, shape: shape };
+      },
+      refresh: function () { dirty = true; },
+      onInput: function (evt) {
+        if (evt.t === 'mm') {
+          var nx = evt.x * w, ny = evt.y * h;
+          if (drag) { win.x = nx - drag.dx; win.y = ny - drag.dy; dirty = true; }
+          if (withCursor && (nx !== cur.x || ny !== cur.y)) dirty = true;
+          cur.x = nx; cur.y = ny;
+        } else if (evt.t === 'md' && evt.b === 0) {
+          if (cur.x >= win.x && cur.x <= win.x + win.w && cur.y >= win.y && cur.y <= win.y + 32) drag = { dx: cur.x - win.x, dy: cur.y - win.y };
+        } else if (evt.t === 'mu') {
+          drag = null;
+        } else if (evt.t === 'kd' && evt.key && evt.key.length === 1) {
+          text += evt.key;
+          dirty = true;
+        }
+      },
       stop: function () { clearInterval(timer); }
     };
   }
@@ -116,7 +220,8 @@
   async function captureDisplay(display) {
     if (ED.isFakeScreen || display.sourceId === 'fake') {
       if (state.fake) { state.fake.stop(); state.fake = null; }
-      var fake = createFakeStream(display);
+      var mode = ED.fakeScreenMode || 'anim';
+      var fake = mode === 'anim' ? createFakeStream(display) : createFakeDesktop(display, mode === 'desktop-cursor');
       state.fake = fake;
       return fake.stream;
     }
@@ -131,7 +236,10 @@
           chromeMediaSourceId: display.sourceId,
           maxWidth: maxWidth,
           maxHeight: maxHeight,
-          maxFrameRate: 30
+          // 按最高档（60）抓：抓屏帧率在这里定死，之后 applyConstraints 只能往下调、调不上去（实测高清档只有 ~33fps）。
+          // 画面不变时不出新帧，静止时不多耗流量；各档的实际帧率由编码器 maxFramerate 限制。
+          // 抓得越密，画面变化到被抓到的等待越短（30fps 平均等 ~16ms，60fps ~8ms）
+          maxFrameRate: CAPTURE_FPS
         }
       }
     });
@@ -139,15 +247,20 @@
     return stream;
   }
 
-  function trackWidth(track, display) {
+  /** 采集轨道的实际尺寸（取不到时用显示器尺寸） */
+  function trackSize(track, display) {
     var s = track && track.getSettings ? track.getSettings() : {};
-    return s.width || (display && display.width) || 1920;
+    if (s.width && s.height) return { w: s.width, h: s.height };
+    return { w: (display && display.width) || 1920, h: (display && display.height) || 1080 };
   }
 
   // ---------------------------------------------------------------- 画质
 
-  /** level 为用户选的画质档位；自适应码率在档位上限以下调整（切换显示器时保留当前自适应码率） */
-  async function applyQuality(level) {
+  /**
+   * level 为画质档位；自适应码率在档位上限以下调整（切换显示器时保留当前自适应码率）。
+   * why：日志里标明是谁改的（被控端默认设置 / 控制端选择 / 切换显示器），排查「画质怎么变了」用
+   */
+  async function applyQuality(level, why) {
     if (!R.isQuality(level)) return;
     state.quality = level;
     var q = R.QUALITY[level];
@@ -167,11 +280,13 @@
     if (!sender) return;
     var params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    var w = trackWidth(track, state.current);
+    var size = trackSize(track, state.current);
+    var w = size.w;
     var enc = params.encodings[0];
     enc.maxBitrate = state.abr.bitrate;
     enc.maxFramerate = q.maxFramerate;
-    enc.scaleResolutionDownBy = q.maxWidth && w > q.maxWidth ? w / q.maxWidth : 1;
+    // 编码尺寸：清晰度「自动」跟随画质档的宽度上限，选了原画 / 1080p / 720p 就按它（rtc-common encodeScale）
+    enc.scaleResolutionDownBy = R.encodeScale(size.w, size.h, level, state.clarity);
     params.degradationPreference = level === 'smooth' ? 'maintain-framerate' : 'balanced';
     try {
       await sender.setParameters(params);
@@ -189,7 +304,8 @@
         return;
       }
     }
-    log('画质', level, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2));
+    log('画质', level, '清晰度', state.clarity, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2),
+      '编码 ' + Math.round(w / enc.scaleResolutionDownBy) + '×' + Math.round(size.h / enc.scaleResolutionDownBy), why ? '（' + why + '）' : '');
   }
 
   // ---------------------------------------------------------------- 弱网自适应码率
@@ -292,6 +408,14 @@
     }
     // 切屏前释放按下的键，避免在新屏幕上“粘键”
     if (state.current) ED.input({ t: 'release-all', displayId: state.current.id });
+    await recapture(target, '切换显示器');
+    sendDisplays();
+    sendResList();
+    log('已切换到显示器', target.id, target.name);
+  }
+
+  /** 重新抓取 target 显示器，replaceTrack 换到发送端（不重新协商、不断开会话） */
+  async function recapture(target, why) {
     var stream = await captureDisplay(target);
     var track = stream.getVideoTracks()[0];
     if (!track) throw new Error('没有视频轨');
@@ -303,9 +427,119 @@
     watchTrack(track);
     setPreview(stream);
     if (oldStream && oldStream !== stream) oldStream.getTracks().forEach(function (t) { t.stop(); });
-    await applyQuality(state.quality);
+    await applyQuality(state.quality, why);
+    var ts = track.getSettings ? track.getSettings() : {};
+    log('采集已更新（' + why + '）', target.width + '×' + target.height, '采集轨道', (ts.width || '?') + '×' + (ts.height || '?'));
+  }
+
+  // ---------------------------------------------------------------- 显示器尺寸变化（改分辨率 / 缩放 / 插拔）
+
+  /** 主进程通知显示器变化：去抖后重新枚举，当前显示器尺寸变了才重新抓屏；当前显示器没了就切到主显示器 */
+  function onDisplaysChanged(why) {
+    clearTimeout(state.timers.displays);
+    state.timers.displays = setTimeout(function () {
+      state.timers.displays = null;
+      state.switching = state.switching.then(function () { return refreshDisplays(why); }).catch(function (e) {
+        log('显示器变化后重新抓屏失败', e);
+      });
+    }, 500);
+  }
+
+  async function refreshDisplays(why) {
+    if (state.closing || !state.current) return;
+    var fresh = await ED.getDisplays();
+    if (!Array.isArray(fresh) || !fresh.length) return;
+    state.displays = fresh;
+    var old = state.current;
+    var cur = fresh.find(function (d) { return String(d.id) === String(old.id); });
+    if (!cur) {
+      var target = fresh.find(function (d) { return d.primary; }) || fresh[0];
+      ED.input({ t: 'release-all', displayId: old.id });
+      await recapture(target, '显示器已移除，改看主显示器');
+      toast('对方的显示器已断开，已切换到主显示器');
+    } else if (cur.width !== old.width || cur.height !== old.height || (cur.scaleFactor || 1) !== (old.scaleFactor || 1) || cur.sourceId !== old.sourceId) {
+      log('显示器尺寸变化', old.width + '×' + old.height, '→', cur.width + '×' + cur.height, why || '');
+      await recapture(cur, '显示器尺寸变化');
+    } else {
+      state.current = cur;
+    }
     sendDisplays();
-    log('已切换到显示器', target.id, target.name);
+    sendResList();
+  }
+
+  // ---------------------------------------------------------------- 分辨率（改对方系统分辨率）
+
+  /** 把当前显示器支持的分辨率发给控制端：{t:'res-list', displayId, supported, reason?, modes, current, original} */
+  function sendResList() {
+    clearTimeout(state.timers.resList);
+    state.timers.resList = setTimeout(doSendResList, 100);
+  }
+
+  async function doSendResList() {
+    state.timers.resList = null;
+    if (!state.current || !state.ctrl || state.ctrl.readyState !== 'open') return;
+    var id = state.current.id;
+    var r;
+    if (typeof ED.resolutionList !== 'function') {
+      r = { supported: false, reason: 'unsupported' };
+    } else {
+      try { r = await ED.resolutionList(id); } catch (e) { r = { supported: false, reason: 'error', msg: e && e.message }; }
+    }
+    if (!state.current || String(state.current.id) !== String(id)) return; // 期间切换了显示器，会再发
+    r = r || {};
+    var modes = Array.isArray(r.modes) ? r.modes.slice(0, 80).map(function (m) {
+      return { w: m.w, h: m.h, cur: !!m.current, rec: !!m.native };
+    }) : [];
+    R.sendJson(state.ctrl, {
+      t: 'res-list',
+      displayId: id,
+      supported: !!r.supported,
+      reason: r.reason || '',
+      msg: r.msg ? String(r.msg).slice(0, 200) : '',
+      modes: modes,
+      current: r.current || null,
+      original: r.original || null,
+      busy: state.resBusy
+    });
+  }
+
+  function setResolution(msg, reset) {
+    if (state.resBusy) {
+      R.sendJson(state.ctrl, { t: 'res-result', ok: false, reason: 'busy' });
+      return;
+    }
+    var w = Math.round(Number(msg.w));
+    var h = Math.round(Number(msg.h));
+    if (!reset && !(w > 0 && h > 0)) return;
+    if (!state.current) return;
+    var id = state.current.id;
+    var call = reset ? ED.resolutionReset : ED.resolutionSet;
+    if (typeof call !== 'function') {
+      R.sendJson(state.ctrl, { t: 'res-result', ok: false, reason: 'unsupported' });
+      return;
+    }
+    state.resBusy = true;
+    log(reset ? '控制端要求恢复原分辨率' : '控制端要求修改分辨率为 ' + w + '×' + h);
+    // 与切换显示器 / 重新抓屏排队，改完后主进程发来的 displays-changed 会在它之后处理
+    state.switching = state.switching.then(function () {
+      return reset ? call(id) : call(id, w, h);
+    }).then(function (r) {
+      r = r || {};
+      log('分辨率', reset ? '恢复' : '修改', r.ok ? '成功' : '失败', r.reason || '', r.msg || '');
+      R.sendJson(state.ctrl, { t: 'res-result', ok: !!r.ok, reset: !!reset, w: r.w || w, h: r.h || h, reason: r.reason || '', msg: r.msg ? String(r.msg).slice(0, 200) : '' });
+    }, function (e) {
+      R.sendJson(state.ctrl, { t: 'res-result', ok: false, reset: !!reset, w: w, h: h, reason: 'failed', msg: (e && e.message) || '' });
+    }).then(function () {
+      state.resBusy = false;
+      sendResList();
+    });
+  }
+
+  /** 控制端选的传输清晰度：只改编码尺寸 */
+  function setClarity(v) {
+    if (!R.isClarity(v) || v === state.clarity) return;
+    state.clarity = v;
+    applyQuality(state.quality, '控制端选择清晰度');
   }
 
   function watchTrack(track) {
@@ -340,6 +574,11 @@
     switch (msg.t) {
       case 'mm':
         if (!isFinite(msg.x) || !isFinite(msg.y)) return;
+        // 移动经两条通道到达（input 不排序、ctrl 补发最后位置），序号比已处理的小就是迟到的旧位置
+        if (typeof msg.q === 'number' && isFinite(msg.q)) {
+          if (msg.q < state.mmSeq) return;
+          state.mmSeq = msg.q;
+        }
         evt.x = Math.min(1, Math.max(0, Number(msg.x)));
         evt.y = Math.min(1, Math.max(0, Number(msg.y)));
         break;
@@ -374,6 +613,7 @@
         return;
     }
     if (typeof msg.fromPlatform === 'string') evt.fromPlatform = msg.fromPlatform;
+    if (state.fake && state.fake.onInput) state.fake.onInput(evt);
     try {
       ED.input(evt);
     } catch (e) {
@@ -404,11 +644,23 @@
       case 'switch-display':
         switchDisplay(msg.id);
         break;
+      case 'res-get':
+        sendResList();
+        break;
+      case 'res-set':
+        setResolution(msg, false);
+        break;
+      case 'res-reset':
+        setResolution(msg, true);
+        break;
+      case 'clarity':
+        setClarity(msg.v);
+        break;
       case 'quality':
         if (R.isQuality(msg.level)) {
           var wasAuto = !!(state.abr && state.abr.bitrate < state.abr.ceiling);
           state.abr = null; // 用户重新选档：从新档位上限开始自适应
-          applyQuality(msg.level).then(function () { if (wasAuto) sendAbr(null); });
+          applyQuality(msg.level, '控制端选择').then(function () { if (wasAuto) sendAbr(null); });
         }
         break;
       default:
@@ -417,8 +669,14 @@
   }
 
   function onCtrlOpen() {
-    log('ctrl 通道已打开');
+    log('ctrl 通道已打开，输入通路', ED.inputVia ? ED.inputVia() : 'main');
+    if (state.fake && state.fake.refresh) state.fake.refresh();
+    sendCursorCaps();
     sendDisplays();
+    // 先告诉控制端「支持分辨率功能、正在读取」（旧版被控端不发 res-list，控制端据此判断版本），
+    // 再读列表（Windows 要跑 PowerShell，约 1~2 秒）
+    R.sendJson(state.ctrl, { t: 'res-list', loading: true });
+    sendResList();
     if (!state.ready) {
       state.ready = true;
       try { ED.sessionReady(); } catch (e) { log('sessionReady 失败', e); }
@@ -428,18 +686,78 @@
     }, PING_INTERVAL);
     startClipboardPoll();
     state.timers.abr = setInterval(abrTick, R.ABR.INTERVAL);
+    state.timers.cursor = setInterval(pollCursor, CURSOR_POLL);
+    videoLogTick(true);
+    state.timers.vlog = setInterval(videoLogTick, R.VIDEO_LOG_INTERVAL);
+  }
+
+  // ---------------------------------------------------------------- 远端光标 / 视频统计日志
+
+  /** p: {x, y, shape?}（0..1）或 null（不在当前显示器）；位置或形状变了才发。形状只在变化时带上（s 字段） */
+  function sendCursor(p) {
+    var prev = state.cursorSent;
+    var shape = p && R.isCursorShape(p.shape) ? p.shape : null;
+    var newShape = shape && shape !== state.cursorShapeSent ? shape : null;
+    if (p) {
+      if (prev && !R.cursorMoved(p, prev) && !newShape) return;
+      p = { x: Math.round(p.x * 10000) / 10000, y: Math.round(p.y * 10000) / 10000 };
+    } else if (prev === null) {
+      return;
+    }
+    var msg = p ? { t: 'cur', x: p.x, y: p.y } : { t: 'cur', hide: true };
+    if (p && newShape) msg.s = newShape;
+    if (R.sendJson(state.ctrl, msg)) {
+      state.cursorSent = p || null;
+      if (msg.s) state.cursorShapeSent = msg.s;
+      state.cursorCount++;
+    }
+  }
+
+  /**
+   * 告诉控制端指针相关的能力：inFrame = 抓屏画面里是否带系统指针。
+   * 真实抓屏一定带（Chromium 的抓屏会把指针画进画面，关不掉，见 docs/field-notes.md），
+   * 控制端据此默认只显示画面里的指针、隐藏本机指针（避免一快一慢两个指针）。假屏幕除了 desktop 模式都带指针。
+   */
+  function sendCursorCaps() {
+    var inFrame = ED.isFakeScreen ? ED.fakeScreenMode !== 'desktop' : true;
+    R.sendJson(state.ctrl, { t: 'cur-caps', inFrame: inFrame });
+  }
+
+  function pollCursor() {
+    if (state.cursorBusy || !state.current || !state.ctrl || state.ctrl.readyState !== 'open') return;
+    if (state.fake && state.fake.cursor) { sendCursor(state.fake.cursor()); return; }
+    if (!ED.getCursor) return;
+    state.cursorBusy = true;
+    ED.getCursor(state.current.id).then(function (p) {
+      state.cursorBusy = false;
+      sendCursor(p && isFinite(p.x) && isFinite(p.y) ? p : null);
+    }, function () { state.cursorBusy = false; });
+  }
+
+  /** 每 10 秒记一行：采集/编码帧率、发送码率、目标码率、受限原因（cpu/bandwidth）、光标更新频率 */
+  async function videoLogTick(baseline) {
+    var pc = state.pc;
+    if (!pc) return;
+    var cur;
+    try { cur = R.pickVideoStats(await pc.getStats(), 'outbound'); } catch (e) { return; }
+    var prev = state.vlog;
+    state.vlog = { stats: cur, cursor: state.cursorCount };
+    if (baseline === true || !prev || !prev.stats.has) return;
+    log('[视频]', R.formatVideoLog(prev.stats, cur, 'outbound', { cursor: state.cursorCount - prev.cursor }), '画质', state.quality);
   }
 
   function startClipboardPoll() {
+    // 先记下本机原有的剪贴板内容（不发给对方）；主进程暂停剪贴板同步时读到 null，留到下次轮询再记
     ED.readClipboard().then(function (t) {
-      if (state.lastClip === null) state.lastClip = typeof t === 'string' ? t : '';
-    }).catch(function () { state.lastClip = ''; });
+      if (state.lastClip === null && typeof t === 'string') state.lastClip = t;
+    }).catch(function () { /* 下次轮询再记 */ });
     state.timers.clip = setInterval(function () {
       if (state.clipBusy || !state.ctrl || state.ctrl.readyState !== 'open') return;
       state.clipBusy = true;
       ED.readClipboard().then(function (text) {
         state.clipBusy = false;
-        if (typeof text !== 'string' || state.lastClip === null) return;
+        if (typeof text !== 'string') return;
+        if (state.lastClip === null) { state.lastClip = text; return; }
         if (text === state.lastClip || !text) return;
         if (!R.clipFits(text)) {
           if (state.clipTooBig !== text) toast('对方剪贴板内容过大（超过 ' + R.formatBytes(R.CLIP_MAX) + '），未同步');
@@ -586,6 +904,14 @@
   function setupChannels(pc) {
     var ctrl = pc.createDataChannel('ctrl', { ordered: true });
     var file = pc.createDataChannel('file', { ordered: true });
+    // 鼠标移动专用：不排序、不重传。ctrl 是可靠有序的，弱网丢一个包会把后面的移动全堵住（实测 ping p90 比 p50 多 200~400ms）；
+    // 移动丢了无所谓，下一次移动就是新位置。旧版控制端不认识这个通道，照旧全走 ctrl
+    var input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
+    input.onmessage = function (ev) {
+      var msg = R.parseJson(ev.data);
+      if (msg && msg.t === 'mm') handleInput(msg);
+    };
+    state.input = input;
     file.binaryType = 'arraybuffer';
     ctrl.binaryType = 'arraybuffer';
     ctrl.onopen = onCtrlOpen;
@@ -602,23 +928,63 @@
     state.file = file;
   }
 
+  /** 读一次 getStats，记选中的候选对（类型/协议/地址类型）；选中对变化或首帧编码出来时也记 */
+  async function logIce(tag, force) {
+    var pc = state.pc;
+    if (!pc) return null;
+    var report;
+    try { report = await pc.getStats(); } catch (e) { return null; }
+    var sum = R.summarizeIce(report);
+    var key = R.selectedKey(sum);
+    if (force || (key && key !== state.iceKey)) {
+      state.iceKey = key || state.iceKey;
+      log('[ICE]', tag, since(), R.formatIceSummary(sum));
+    }
+    if (!state.firstFrameLogged) {
+      report.forEach(function (s) {
+        if (!state.firstFrameLogged && s.type === 'outbound-rtp' && (s.kind === 'video' || s.mediaType === 'video') && s.framesEncoded > 0) {
+          state.firstFrameLogged = true;
+          log('首帧已编码', since(), (s.frameWidth || 0) + '×' + (s.frameHeight || 0), s.encoderImplementation || '');
+        }
+      });
+    }
+    return sum;
+  }
+
+  /** 连上后 1s 记一次 ICE 摘要，之后每 5s 检查选中的候选对是否变化（网络切换、ICE 重启） */
+  function startIceLog() {
+    if (state.timers.iceLog) return;
+    var n = 0;
+    function tick() {
+      n++;
+      logIce(n === 1 ? '已连接' : '候选对变化', n === 1).finally(function () {
+        if (state.closing || !state.pc) return;
+        state.timers.iceLog = setTimeout(tick, state.firstFrameLogged ? 5000 : 1000);
+      });
+    }
+    state.timers.iceLog = setTimeout(tick, 1000);
+  }
+
   function onConnectionState() {
     var pc = state.pc;
     if (!pc) return;
     var s = pc.connectionState;
     log('connectionState', s);
     if (s === 'connected') {
+      if (!state.connected) log('连接建立', since());
       state.connected = true;
       clearTimeout(state.timers.connect);
       clearTimeout(state.timers.disconnect);
       state.timers.disconnect = null;
+      startIceLog();
     } else if (s === 'disconnected') {
       clearTimeout(state.timers.disconnect);
       state.timers.disconnect = setTimeout(function () {
         if (state.pc && state.pc.connectionState !== 'connected') close('network-lost');
       }, DISCONNECT_GRACE);
     } else if (s === 'failed') {
-      close(state.connected ? 'network-lost' : 'ice-failed');
+      var why = state.connected ? 'network-lost' : 'ice-failed';
+      logIce('连接失败', true).finally(function () { close(why); });
     } else if (s === 'closed') {
       close('peer-closed');
     }
@@ -632,13 +998,16 @@
           if (!state.pc || state.pc.signalingState !== 'have-local-offer') return;
           await state.pc.setRemoteDescription(R.toDescription('answer', data.sdp));
           await state.iceQueue.flush();
-          log('已设置 answer');
+          log('已设置 answer', since());
           break;
         case 'ice':
           if (state.iceQueue && data.candidate) await state.iceQueue.add(data.candidate);
           break;
         case 'toast':
           if (data.msg) toast(data.msg);
+          break;
+        case 'displays-changed':
+          onDisplaysChanged(data.why);
           break;
         case 'hangup':
           close(data.reason || 'peer-closed');
@@ -664,6 +1033,7 @@
     log('会话', state.session.connId, '控制端', state.session.peerId, state.session.peerName || '');
 
     var displays = await ED.getDisplays();
+    log('枚举显示器', since(), Array.isArray(displays) ? displays.length + ' 个' : '失败');
     if (!Array.isArray(displays) || !displays.length) {
       // 没有可抓的屏幕：mac 未授权屏幕录制，或 Windows 远程桌面会话已断开/最小化
       log('没有可用的显示器');
@@ -685,15 +1055,32 @@
     state.track = stream.getVideoTracks()[0];
     watchTrack(state.track);
     setPreview(stream);
+    var ts = state.track && state.track.getSettings ? state.track.getSettings() : {};
+    log('抓屏已开始', since(), state.current.width + '×' + state.current.height, '缩放', state.current.scaleFactor || 1,
+      '采集轨道', (ts.width || '?') + '×' + (ts.height || '?') + '@' + (ts.frameRate || '?') + 'fps');
 
     var pc = new RTCPeerConnection({ iceServers: Array.isArray(state.session.iceServers) ? state.session.iceServers : [] });
     state.pc = pc;
     state.iceQueue = R.createIceQueue(pc);
+    var gathered = [];
     pc.onicecandidate = function (e) {
-      if (e.candidate) ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      if (e.candidate) {
+        var d = R.describeCandidate(e.candidate);
+        if (d) gathered.push(d.type + '/' + d.protocol + ':' + d.kind);
+        ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      }
+    };
+    pc.onicegatheringstatechange = function () {
+      if (pc.iceGatheringState === 'complete') log('[ICE] 本地候选收集完成', since(), gathered.join(' ') || '无');
+    };
+    var iceErrors = 0;
+    pc.onicecandidateerror = function (e) {
+      // TURN/STUN 不可达时会报，只记服务器地址和错误码（最多 6 条），便于排查「中转连不上」
+      if (++iceErrors > 6) return;
+      log('[ICE] 候选收集出错', since(), (e && e.url) || '', (e && e.errorCode) || '', (e && e.errorText) || '');
     };
     pc.onconnectionstatechange = onConnectionState;
-    pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState); };
+    pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState, since()); };
 
     state.sender = pc.addTrack(state.track, stream);
     setupChannels(pc);
@@ -701,12 +1088,13 @@
     var offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     ED.sendSignal({ kind: 'offer', sdp: pc.localDescription.sdp });
-    log('已发送 offer');
-    // 编码器参数需要在 setLocalDescription 之后设置
-    applyQuality(state.quality);
+    log('已发送 offer', since());
+    // 编码器参数需要在 setLocalDescription 之后设置；控制端连上后会再发它选的画质
+    applyQuality(state.quality, '被控端默认设置');
 
     state.timers.connect = setTimeout(function () {
-      if (!state.connected) close('ice-timeout');
+      if (state.connected) return;
+      logIce('连接超时', true).finally(function () { close('ice-timeout'); });
     }, CONNECT_TIMEOUT);
   }
 

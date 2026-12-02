@@ -100,12 +100,12 @@ impl Core {
                 }
                 w1.get()
                     .and_then(|w| w.upgrade())
-                    .map(|i| i.app.lock().unwrap().sm.store.data.server_url.clone())
+                    .map(|i| i.app.lock().unwrap_or_else(|p| p.into_inner()).sm.store.data.server_url.clone())
                     .unwrap_or_else(|| default_url.clone())
             }),
             Box::new(move || {
                 let Some(i) = w2.get().and_then(|w| w.upgrade()) else { return RegisterInfo::default() };
-                let a = i.app.lock().unwrap();
+                let a = i.app.lock().unwrap_or_else(|p| p.into_inner());
                 let d = &a.sm.store.data;
                 RegisterInfo {
                     device_id: d.device_id.clone(),

@@ -1,15 +1,19 @@
 //! 被控端视频管线（SPEC-RS §3、§4）：抓屏 → [最新帧槽] → 编码线程 → mpsc → RTP 打包发送。
 //!
 //! - 帧传递「最新帧优先」：抓屏回调只覆盖槽里的帧，编码跟不上就丢旧帧，不排队累积延迟。
-//! - **静止 / 只动鼠标时不掉到 0fps**：画面没有新帧时按 [`IDLE_FPS`] 重复编码上一帧（P 帧几乎为空，代价很小）；
-//!   mac SCK 打开了 showsCursor，光标移动本身就会产生新帧（光标画在画面里）。
+//! - **静止时不掉到 0fps**：画面没有新帧时按 [`IDLE_FPS`] 重复编码上一帧（P 帧几乎为空，代价很小）。
+//!   画面里不带光标（光标经 ctrl 的 cur 消息同步、控制端本地显示），只动鼠标不产生新帧。
 //! - 关键帧：会话开始、PLI/FIR、显示器切换、分辨率变化时出 IDR；重复请求 500ms 内合并。
 //!   PLI/FIR 引起的 IDR 另按上一个 IDR 的大小限流（[`idr_throttle_gap`]）：VideoToolbox 低延迟码控下
 //!   IDR 大小几乎不随目标码率变化（实测 720p 文字画面 300kbps 时仍有 107KB），弱网下每 500ms 一个 IDR 会让实际码率
 //!   达到目标的 6 倍，自适应降码率形同虚设。
 //! - RTP 时间戳取抓屏时刻（90kHz），自己打包（rtc 的 H.264 payloader，SPS/PPS 合成 STAP-A），
 //!   不用 TrackLocalStaticSample（它的时间戳按样本时长累加，和抓屏时刻对不上）。
+//! - 发送按包限速（[`Pacer`]：速率 max(2.5×目标码率, 2Mbps)，允许 10ms 的突发），在单独的发送任务里做，
+//!   不阻塞会话 actor（键鼠、ctrl 消息不会排在视频后面）。弱网下一个上百 KB 的 IDR 不再一次性灌进瓶颈链路造成成片丢包。
+//! - 编码线程、抓屏回调出错（panic）只让本会话以 `host-crashed` 结束（[`VideoPipeline::error`]）。
 
+use crate::FakePanic;
 use bytes::Bytes;
 use ppdesk_media::{CaptureParams, CaptureStream, DisplayInfo, EncodedFrame, Encoder, EncoderConfig, Frame};
 use rtc::rtp::codec::h264::H264Payloader;
@@ -54,6 +58,7 @@ struct Shared {
     keyframes: AtomicU64,
     encoder_name: Mutex<String>,
     error: Mutex<Option<String>>,
+    fake_panic: FakePanic,
 }
 
 /// 编码线程 + 抓屏句柄
@@ -73,6 +78,11 @@ pub struct VideoStats {
 impl VideoPipeline {
     /// 启动编码线程；输出送进 `tx`（满了丢帧并请求 IDR）
     pub fn new(bitrate: u32, fps: u32, tx: mpsc::Sender<EncodedFrame>) -> VideoPipeline {
+        Self::with_fake_panic(bitrate, fps, tx, FakePanic::None)
+    }
+
+    /// 同 [`VideoPipeline::new`]；`fake_panic` 为 Capture / Encode 时在第 30 帧故意 panic（测试出错处理）
+    pub fn with_fake_panic(bitrate: u32, fps: u32, tx: mpsc::Sender<EncodedFrame>, fake_panic: FakePanic) -> VideoPipeline {
         let shared = Arc::new(Shared {
             slot: Mutex::new(None),
             cv: Condvar::new(),
@@ -88,9 +98,18 @@ impl VideoPipeline {
             keyframes: AtomicU64::new(0),
             encoder_name: Mutex::new(String::new()),
             error: Mutex::new(None),
+            fake_panic,
         });
         let sh = shared.clone();
-        let thread = std::thread::Builder::new().name("ppdesk-encoder".into()).spawn(move || encode_loop(sh, tx)).ok();
+        let thread = std::thread::Builder::new()
+            .name("ppdesk-encoder".into())
+            .spawn(move || {
+                let sh2 = sh.clone();
+                if let Err(e) = ppdesk_media::catch_panic("编码线程", move || encode_loop(sh2, tx)) {
+                    *sh.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                }
+            })
+            .ok();
         VideoPipeline { shared, thread, capture: None }
     }
 
@@ -99,7 +118,10 @@ impl VideoPipeline {
         self.capture = None;
         let sh = self.shared.clone();
         let sink: ppdesk_media::FrameSink = Arc::new(move |f: Frame| {
-            sh.frames_captured.fetch_add(1, Ordering::Relaxed);
+            let n = sh.frames_captured.fetch_add(1, Ordering::Relaxed);
+            if sh.fake_panic == FakePanic::Capture && n == 30 {
+                panic!("PPDESK_FAKE_PANIC=capture：模拟抓屏回调出错");
+            }
             *sh.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(f);
             sh.cv.notify_one();
         });
@@ -151,9 +173,10 @@ impl VideoPipeline {
         self.capture.as_ref().and_then(|c| c.ended())
     }
 
-    /// 编码器无法创建等致命错误
+    /// 编码器无法创建、编码线程或抓屏线程 / 回调出错等致命错误
     pub fn error(&self) -> Option<String> {
-        self.shared.error.lock().ok().and_then(|e| e.clone())
+        let e = self.shared.error.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        e.or_else(|| self.capture.as_ref().and_then(|c| c.failed()))
     }
 }
 
@@ -269,8 +292,98 @@ fn encode_loop(sh: Arc<Shared>, tx: mpsc::Sender<EncodedFrame>) {
             log::warn!("[video] 编码失败 {err}");
             continue;
         }
-        sh.frames_encoded.fetch_add(1, Ordering::Relaxed);
+        if sh.frames_encoded.fetch_add(1, Ordering::Relaxed) == 30 && sh.fake_panic == FakePanic::Encode {
+            panic!("PPDESK_FAKE_PANIC=encode：模拟编码线程出错");
+        }
         last_encode = Some(Instant::now());
+    }
+}
+
+/// 发送限速（令牌桶）：速率 = max(2.5×目标码率, [`PACE_MIN_BPS`])，桶容量 = 速率 × [`PACE_BURST`]
+pub struct Pacer {
+    tokens: f64,
+    last: Instant,
+}
+
+pub const PACE_MIN_BPS: u32 = 2_000_000;
+pub const PACE_FACTOR: f64 = 2.5;
+pub const PACE_BURST: Duration = Duration::from_millis(10);
+
+impl Pacer {
+    pub fn new(now: Instant) -> Pacer {
+        Pacer { tokens: 0.0, last: now }
+    }
+
+    /// 发送速率（字节/秒）
+    pub fn rate(bitrate: u32) -> f64 {
+        (bitrate as f64 * PACE_FACTOR).max(PACE_MIN_BPS as f64) / 8.0
+    }
+
+    /// 要发 `bytes` 字节：返回发之前该等多久（0 = 立刻发）。令牌可以透支，透支部分按速率还清后才能再发
+    pub fn reserve(&mut self, bytes: usize, bitrate: u32, now: Instant) -> Duration {
+        let rate = Self::rate(bitrate);
+        let burst = (rate * PACE_BURST.as_secs_f64()).max(2.0 * 1200.0);
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + dt * rate).min(burst);
+        self.tokens -= bytes as f64;
+        if self.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(-self.tokens / rate)
+        }
+    }
+}
+
+/// 视频发送任务的共享状态（会话 actor 改，发送任务读）
+#[derive(Default)]
+pub struct SendState {
+    /// ICE 已连上（连上之前的帧丢掉，连上时 actor 会请求 IDR）
+    pub connected: AtomicBool,
+    /// 目标码率（限速用）
+    pub bitrate: AtomicU32,
+    /// 测试丢包比例（千分比）
+    pub fake_loss_permille: AtomicU32,
+    pub sent_frames: AtomicU64,
+}
+
+/// 视频发送任务：编码输出 → RTP 打包 → 限速 → 写进轨道（webrtc-rs 负责加密发送和 NACK 重传缓冲）
+pub async fn send_loop(
+    mut rx: mpsc::Receiver<EncodedFrame>,
+    track: Arc<webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP>,
+    mut packetizer: RtpPacketizer,
+    st: Arc<SendState>,
+    conn_id: String,
+) {
+    use webrtc::media_stream::track_local::TrackLocal;
+    let mut pacer = Pacer::new(Instant::now());
+    let mut rng = (uuid::Uuid::new_v4().as_u128() as u64) | 1;
+    while let Some(f) = rx.recv().await {
+        if !st.connected.load(Ordering::SeqCst) {
+            continue;
+        }
+        let loss = st.fake_loss_permille.load(Ordering::Relaxed);
+        for p in packetizer.packetize(&f) {
+            if loss > 0 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                if (rng % 1000) < loss as u64 {
+                    continue;
+                }
+            }
+            let wait = pacer.reserve(p.payload.len() + 12, st.bitrate.load(Ordering::Relaxed), Instant::now());
+            if wait >= Duration::from_millis(1) {
+                tokio::time::sleep(wait).await;
+            }
+            if let Err(e) = track.write_rtp(p).await {
+                log::debug!("[host] 写 RTP 失败 {e}");
+                break;
+            }
+        }
+        if st.sent_frames.fetch_add(1, Ordering::Relaxed) == 0 {
+            log::info!("[host] 开始发送画面 {}x{} {conn_id}", f.width, f.height);
+        }
     }
 }
 
@@ -358,6 +471,32 @@ mod tests {
         assert!(pkts.last().unwrap().header.marker && !pkts[0].header.marker);
         assert!(pkts.windows(2).all(|w| w[1].header.sequence_number == w[0].header.sequence_number.wrapping_add(1)));
         assert!(pkts.iter().all(|k| k.payload.len() <= RTP_MTU));
+    }
+
+    #[test]
+    fn pacer_spreads_large_frames() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        // 300kbps 目标 → 按 2Mbps（250KB/s）发：107KB 的 IDR 约 0.43s 发完
+        let mut t = t0;
+        let mut total = Duration::ZERO;
+        for _ in 0..90 {
+            let w = p.reserve(1200, 300_000, t);
+            t += w;
+            total += w;
+        }
+        let want = 90.0 * 1200.0 / 250_000.0;
+        assert!((total.as_secs_f64() - want).abs() < 0.02, "{total:?} vs {want}");
+        // 5Mbps 目标 → 12.5Mbps：一个 6KB 的 P 帧在突发额度（约 15.6KB）内，立刻发出
+        let mut p = Pacer::new(t0);
+        let later = t0 + Duration::from_millis(50);
+        let w: Duration = (0..5).map(|_| p.reserve(1200, 5_000_000, later)).sum();
+        assert_eq!(w, Duration::ZERO);
+        // 空闲很久不会攒出超过突发额度的令牌
+        let mut p = Pacer::new(t0);
+        let much_later = t0 + Duration::from_secs(10);
+        let n_free = (0..100).take_while(|_| p.reserve(1200, 5_000_000, much_later).is_zero()).count();
+        assert!((12..=14).contains(&n_free), "{n_free}");
     }
 
     #[test]

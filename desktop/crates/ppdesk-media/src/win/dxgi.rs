@@ -1,16 +1,17 @@
 //! Windows 抓屏：DXGI Desktop Duplication（每个显示器一个 IDXGIOutputDuplication），失败时回退 GDI BitBlt。
 //!
-//! - 画面拷到 staging 纹理再 Map 回 CPU；DXGI 不带光标，按 DXGI_OUTDUPL_POINTER_SHAPE_INFO 自己画上（[`crate::cursor`]）；
-//!   只动鼠标时 DXGI 也会返回帧（LastMouseUpdateTime），用上一张干净画面重新合成，光标移动不会掉帧。
+//! - 画面拷到 staging 纹理再 Map 回 CPU。DXGI 本身不带光标，**也不再合成光标**（GDI 路径同样不画）：
+//!   光标位置和形状由 [`crate::cursor`] 单独取、经 ctrl 的 `cur` 消息同步，控制端用本机系统光标显示（SPEC-RS §18.9）。
+//!   只动鼠标时 DXGI 返回的帧没有画面更新（LastPresentTime 为 0），不出新帧。
 //! - 按画质档位限宽缩小后转 NV12（BT.709 limited），帧率不超过档位上限。
 //! - ACCESS_LOST（UAC 安全桌面、锁屏、分辨率变化）时重建；重建失败先用 GDI 顶上，每 2 秒再试 DXGI。
 //! - 远程桌面会话里 DuplicateOutput 通常失败（E_ACCESSDENIED / UNSUPPORTED），直接走 GDI。
+//! - 抓屏线程用 [`crate::catch_panic`] 包住，出错时经 [`CaptureStream::failed`] 报告，只结束本会话。
 
 use super::{ensure_com, wide_eq};
-use crate::cursor::{self, CursorShape};
 use crate::{scaled_size, CaptureParams, CaptureStream, DisplayInfo, Frame, FrameData, FrameSink};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -21,23 +22,27 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO};
 
 pub struct WinCapture {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     size: (u32, u32),
+    failed: Arc<Mutex<Option<String>>>,
 }
 
 impl CaptureStream for WinCapture {
     fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -62,11 +67,17 @@ pub fn start(display: &DisplayInfo, params: CaptureParams, sink: FrameSink) -> R
         Gdi::grab(&d).map(|_| ())
     });
     probe?;
+    let failed = Arc::new(Mutex::new(None));
+    let fl = failed.clone();
     let thread = std::thread::Builder::new()
         .name("ppdesk-capture".into())
-        .spawn(move || run(st, d, size, fps, sink))
+        .spawn(move || {
+            if let Err(e) = crate::catch_panic("抓屏线程", || run(st, d, size, fps, sink)) {
+                *fl.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+            }
+        })
         .map_err(|e| format!("启动抓屏线程失败：{e}"))?;
-    Ok(Box::new(WinCapture { stop, thread: Some(thread), size }))
+    Ok(Box::new(WinCapture { stop, thread: Some(thread), size, failed }))
 }
 
 /// 一张原始分辨率的 BGRA 画面（紧凑行宽）
@@ -76,20 +87,12 @@ struct Desk {
     px: Vec<u8>,
 }
 
-struct Pointer {
-    visible: bool,
-    x: i32,
-    y: i32,
-    shape: Option<CursorShape>,
-}
-
 fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: FrameSink) {
     ensure_com();
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut dxgi: Option<Dxgi> = None;
     let mut last_dxgi_try: Option<Instant> = None;
     let mut desk: Option<Desk> = None;
-    let mut ptr = Pointer { visible: false, x: 0, y: 0, shape: None };
     let mut last_emit: Option<Instant> = None;
     let mut dirty = false;
     let mut scaled = vec![];
@@ -115,7 +118,7 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
         let wait = last_emit.map(|t| interval.saturating_sub(t.elapsed())).unwrap_or_default();
         if let Some(x) = dxgi.as_mut() {
             // 等下一帧，最多等到该出帧的时刻（画面没变时超时，交给视频管线重复上一帧）
-            match x.next(wait.max(Duration::from_millis(1)), &mut desk, &mut ptr) {
+            match x.next(wait.max(Duration::from_millis(1)), &mut desk) {
                 Ok(changed) => dirty |= changed,
                 Err(e) => {
                     log::info!("[capture] DXGI 需要重建：{e}");
@@ -142,16 +145,12 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
         }
         let Some(dk) = desk.as_ref() else { continue };
         let ts = Instant::now();
-        let mut img = dk.px.clone();
-        if let (true, Some(shape)) = (ptr.visible && dxgi.is_some(), ptr.shape.as_ref()) {
-            cursor::draw(&mut img, dk.w * 4, dk.w, dk.h, shape, ptr.x, ptr.y);
-        }
         let (dw, dh) = (size.0 as usize, size.1 as usize);
         let src: &[u8] = if (dk.w, dk.h) != (dw, dh) {
-            crate::nv12::downscale_bgra(&img, dk.w * 4, dk.w, dk.h, dw, dh, &mut scaled);
+            crate::nv12::downscale_bgra(&dk.px, dk.w * 4, dk.w, dk.h, dw, dh, &mut scaled);
             &scaled
         } else {
-            &img
+            &dk.px
         };
         crate::nv12::bgra_to_nv12(src, dw * 4, dw, dh, &mut nv12);
         sink(Frame { width: size.0, height: size.1, ts, data: FrameData::Nv12(Arc::new(std::mem::take(&mut nv12))) });
@@ -209,8 +208,8 @@ impl Dxgi {
         Err(format!("找不到显示器 {}", d.id))
     }
 
-    /// 取下一帧：画面有更新时写进 desk；光标位置 / 形状更新时改 ptr。返回是否需要出新帧。
-    fn next(&mut self, timeout: Duration, desk: &mut Option<Desk>, ptr: &mut Pointer) -> Result<bool, String> {
+    /// 取下一帧：画面有更新时写进 desk。返回是否需要出新帧（只有光标移动时不出）。
+    fn next(&mut self, timeout: Duration, desk: &mut Option<Desk>) -> Result<bool, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res = None;
         // SAFETY: dup 有效；成功后必须 ReleaseFrame
@@ -220,7 +219,7 @@ impl Dxgi {
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => return Err("ACCESS_LOST（桌面切换）".into()),
             Err(e) => return Err(format!("AcquireNextFrame：{e}")),
         }
-        let r = self.handle_frame(&info, res, desk, ptr);
+        let r = self.handle_frame(&info, res, desk);
         // SAFETY: 与上面的 AcquireNextFrame 配对
         unsafe {
             let _ = self.dup.ReleaseFrame();
@@ -233,7 +232,6 @@ impl Dxgi {
         info: &DXGI_OUTDUPL_FRAME_INFO,
         res: Option<windows::Win32::Graphics::Dxgi::IDXGIResource>,
         desk: &mut Option<Desk>,
-        ptr: &mut Pointer,
     ) -> Result<bool, String> {
         let mut changed = false;
         if info.LastPresentTime != 0 || desk.is_none() {
@@ -241,27 +239,6 @@ impl Dxgi {
                 let tex: ID3D11Texture2D = res.cast().map_err(|e| format!("ID3D11Texture2D：{e}"))?;
                 self.copy(&tex, desk)?;
                 changed = true;
-            }
-        }
-        if info.LastMouseUpdateTime != 0 {
-            let p = info.PointerPosition;
-            let visible = p.Visible.as_bool();
-            if visible != ptr.visible || p.Position.x != ptr.x || p.Position.y != ptr.y {
-                changed = true;
-            }
-            ptr.visible = visible;
-            ptr.x = p.Position.x;
-            ptr.y = p.Position.y;
-            if info.PointerShapeBufferSize > 0 {
-                let mut buf = vec![0u8; info.PointerShapeBufferSize as usize];
-                let mut req = 0u32;
-                let mut si = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-                // SAFETY: buf 足够大（PointerShapeBufferSize）
-                if unsafe { self.dup.GetFramePointerShape(buf.len() as u32, buf.as_mut_ptr().cast(), &mut req, &mut si) }.is_ok() {
-                    let height = if si.Type == cursor::SHAPE_MONOCHROME { si.Height / 2 } else { si.Height };
-                    ptr.shape = Some(CursorShape { kind: si.Type, width: si.Width, height, pitch: si.Pitch, data: buf });
-                    changed = true;
-                }
             }
         }
         Ok(changed)
@@ -309,7 +286,7 @@ impl Dxgi {
 struct Gdi;
 
 impl Gdi {
-    /// BitBlt 一个显示器（虚拟桌面坐标），并用 DrawIconEx 把光标画上
+    /// BitBlt 一个显示器（虚拟桌面坐标）；不画光标（CAPTUREBLT 不含光标）
     fn grab(d: &DisplayInfo) -> Result<Desk, String> {
         let (x, y, w, h) = (d.bounds.x as i32, d.bounds.y as i32, d.width as i32, d.height as i32);
         if w <= 0 || h <= 0 {
@@ -325,22 +302,6 @@ impl Gdi {
             let bmp = CreateCompatibleBitmap(sdc, w, h);
             let old = SelectObject(mdc, bmp.into());
             let ok = BitBlt(mdc, 0, 0, w, h, Some(sdc), x, y, SRCCOPY | CAPTUREBLT).is_ok();
-            // 光标
-            let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
-            if ok && GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 {
-                let mut ii = ICONINFO::default();
-                if GetIconInfo(ci.hCursor.into(), &mut ii).is_ok() {
-                    let cx = ci.ptScreenPos.x - x - ii.xHotspot as i32;
-                    let cy = ci.ptScreenPos.y - y - ii.yHotspot as i32;
-                    let _ = DrawIconEx(mdc, cx, cy, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
-                    if !ii.hbmMask.is_invalid() {
-                        let _ = DeleteObject(ii.hbmMask.into());
-                    }
-                    if !ii.hbmColor.is_invalid() {
-                        let _ = DeleteObject(ii.hbmColor.into());
-                    }
-                }
-            }
             let mut bi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

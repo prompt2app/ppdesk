@@ -1,11 +1,13 @@
 //! PP远程被控端媒体（SPEC-RS §4）：显示器枚举、抓屏、H.264 编码。
 //!
-//! - 抓屏：mac ScreenCaptureKit（420v 直通 VideoToolbox，光标画进画面）；Windows DXGI Desktop Duplication
-//!   （拷回 CPU、合成光标、按档位缩小、转 NV12；失败回退 GDI）；
+//! - 抓屏：mac ScreenCaptureKit（420v 直通 VideoToolbox）；Windows DXGI Desktop Duplication
+//!   （拷回 CPU、按档位缩小、转 NV12；失败回退 GDI）；画面里都**不带光标**，光标位置和形状由 [`cursor`] 单独取、经 ctrl 同步；
 //!   测试画面 [`fake`]（`PPDESK_FAKE_SCREEN`，与 Electron 版同一个假显示器 `fake-1` 1280×720）。
 //! - 编码：mac VideoToolbox（硬件优先，失败退 VT 软件）；Windows Media Foundation（同步 MFT，NV12 输入）。
 //!   输出统一为 Annex-B，IDR 前带 SPS/PPS，GOP 无限长，只在请求时出 IDR。
 //! - 帧传递「最新帧优先」由调用方（ppdesk-host 的视频管线）负责：抓屏回调只把帧交给 [`FrameSink`]。
+//! - 出错不让整个程序退出：抓屏线程、系统回调都用 [`catch_panic`] 包住，panic 时记日志并经 [`CaptureStream::failed`] 报告，
+//!   由会话以 `capture-failed` 结束（release 配置是 `panic = "unwind"`）。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -80,6 +82,30 @@ pub trait CaptureStream: Send + Sync {
     fn ended(&self) -> Option<String> {
         None
     }
+    /// 抓屏线程 / 回调出错（panic）时返回原因，会话应以 `capture-failed` 结束
+    fn failed(&self) -> Option<String> {
+        None
+    }
+}
+
+/// panic 负载 → 文字
+pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知错误".into()
+    }
+}
+
+/// 运行 `f`，panic 时记 ERROR 日志并返回 Err(说明)；线程入口和系统回调都用它包住，出错只影响对应会话
+pub fn catch_panic<R>(what: &str, f: impl FnOnce() -> R) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        let m = format!("{what}异常：{}", panic_message(p.as_ref()));
+        log::error!("[media] {m}");
+        m
+    })
 }
 
 /// 编码输出（Annex-B，IDR 前已带 SPS/PPS）

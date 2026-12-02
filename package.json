@@ -1,10 +1,10 @@
 {
   "name": "ppdesk",
   "productName": "PP远程",
-  "version": "0.1.2",
+  "version": "0.1.7",
   "description": "PP远程（PPDesk）：跨平台（macOS / Windows）远程桌面协助工具。https://github.com/prompt2app/ppdesk",
   "main": "src/main/main.js",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "homepage": "https://github.com/prompt2app/ppdesk",
   "repository": {
     "type": "git",
@@ -19,11 +19,13 @@
     "server": "node server/index.js",
     "test": "node --test \"test/unit/*.test.js\" && npm --prefix server test",
     "e2e": "node test/e2e/run.mjs",
+    "e2e:input-block": "node test/e2e/input-block.mjs",
     "dist:mac": "electron-builder --mac --publish never && node scripts/verify-mac-sign.js",
     "dist:win": "electron-builder --win --x64 --publish never",
     "dist": "electron-builder --mac --win",
     "dist:win:zip": "electron-builder --win zip --x64",
-    "verify:mac-sign": "node scripts/verify-mac-sign.js"
+    "verify:mac-sign": "node scripts/verify-mac-sign.js",
+    "icons": "node scripts/build-icons.mjs"
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6"
@@ -44,6 +46,10 @@
     "files": [
       "src/**/*",
       "package.json",
+      "build/trayTemplate@2x.png",
+      "build/trayTemplate.png",
+      "build/tray@2x.png",
+      "build/tray.png",
       "!**/*.map",
       "!**/test/**",
       "!**/*.md"
@@ -76,6 +82,7 @@
         "NSScreenCaptureUsageDescription": "PP远程需要录制屏幕，才能把本机画面发送给正在协助你的伙伴。",
         "NSAppleEventsUsageDescription": "PP远程需要控制键盘和鼠标，伙伴才能远程操作本机。",
         "NSAccessibilityUsageDescription": "PP远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。",
+        "NSLocalNetworkUsageDescription": "PP远程需要访问本地网络，和同一局域网里的电脑直接连接，画面更流畅、延迟更低；不允许时只能经服务器中转。",
         "LSUIElement": false
       }
     },
@@ -95,7 +102,7 @@
       ]
     },
     "win": {
-      "icon": "build/icon.png",
+      "icon": "build/icon-win.png",
       "target": [
         {
           "target": "nsis",
@@ -106,12 +113,13 @@
       ]
     },
     "nsis": {
-      "oneClick": false,
+      "oneClick": true,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
+      "runAfterFinish": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "PP远程"
+      "shortcutName": "PP远程",
+      "deleteAppDataOnUninstall": false
     }
   },
   "author": "prompt2app"

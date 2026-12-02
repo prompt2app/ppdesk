@@ -175,14 +175,14 @@ pub fn init(user_data: &Path) -> Option<PathBuf> {
         directives,
         echo: cfg!(debug_assertions) || std::env::var("PPDESK_LOG_STDERR").is_ok(),
     };
-    if LOGGER.set(logger).is_ok() {
-        let l = LOGGER.get().unwrap();
+    if let (Ok(()), Some(l)) = (LOGGER.set(logger), LOGGER.get()) {
         let max = l.directives.iter().map(|d| d.1).chain([l.default_level]).max().unwrap_or(log::LevelFilter::Info);
         let _ = log::set_logger(l);
         log::set_max_level(max);
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            write_line("FATAL", &format!("panic: {info}"));
+            let t = std::thread::current();
+            write_line("FATAL", &format!("panic（线程 {}）: {info}", t.name().unwrap_or("?")));
             prev(info);
         }));
     }

@@ -1052,7 +1052,7 @@ impl SessionManager {
             return self.host_fail(conn_id, "busy");
         }
         if self.store.data.require_confirm && !self.opts.auto_accept {
-            let i = self.host_idx(conn_id).unwrap();
+            let Some(i) = self.host_idx(conn_id) else { return };
             let h = &mut self.hosts[i];
             h.state = HState::Confirming;
             h.confirm_seq += 1;

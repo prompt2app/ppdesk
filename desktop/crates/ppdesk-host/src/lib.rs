@@ -1,8 +1,14 @@
-//! PP远程被控端会话（SPEC-RS §4、§7–§9）：认证通过后由应用壳启动，原生实现 Electron 版 `src/renderer/host/host.js` 的全部职责：
-//! 抓屏 → H.264 → webrtc-rs（被控端发 offer，ctrl/file 两个 DataChannel）、画质档位与弱网自适应码率、
-//! 显示器列表与切换、心跳、键鼠注入、剪贴板双向同步、文件接收。协议字段与 host.js 完全一致。
+//! PP远程被控端会话（SPEC-RS §4、§7–§9、§18.9）：认证通过后由应用壳启动，原生实现 Electron 版 `src/renderer/host/host.js` 的全部职责：
+//! 抓屏 → H.264 → webrtc-rs（被控端发 offer，ctrl / file / input 三个 DataChannel）、画质档位与弱网自适应码率、
+//! 显示器列表与切换、心跳、键鼠注入、光标位置与形状同步、剪贴板双向同步、文件接收。协议字段与 host.js 完全一致。
+//!
+//! 线程：会话 actor、视频发送在 tokio；抓屏、编码、注入（ppdesk-input）、光标轮询（ppdesk-cursor）、文件写盘各自独立线程，
+//! **都不依赖 UI 主线程**——主线程卡在模态循环里（远程拖被控端自己窗口的标题栏）时会话照常工作。
+//! 出错不让程序退出：会话任务 panic 时由外层捕获，以 `host-crashed`（控制端显示「对方会话异常退出」）结束该会话并释放资源；
+//! 各工作线程自己捕获（见各模块）。
 
 pub mod abr;
+pub mod cursor;
 pub mod files;
 pub mod rtc_conn;
 pub mod session;
@@ -46,7 +52,43 @@ pub struct HostConfig {
     pub fake_input: bool,
     /// 测试用：随机丢弃的视频 RTP 包比例（0~0.5）
     pub fake_loss: f64,
+    /// 测试用（PPDESK_FAKE_PANIC）：在某个工作线程里故意 panic，验证出错只结束 / 影响本会话
+    pub fake_panic: FakePanic,
+    /// 测试画面里把光标画进画面（PPDESK_FAKE_SCREEN_MODE=cursor，cur-caps inFrame:true）
+    pub fake_cursor_in_frame: bool,
     pub user_data: PathBuf,
+}
+
+/// PPDESK_FAKE_PANIC 的取值
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FakePanic {
+    #[default]
+    None,
+    /// 抓屏回调里（第 30 帧）
+    Capture,
+    /// 编码线程里（第 30 帧）
+    Encode,
+    /// 注入线程处理第一个鼠标按下时
+    Input,
+    /// 写盘线程写第一批数据时
+    File,
+}
+
+impl FakePanic {
+    pub fn parse(s: &str) -> FakePanic {
+        match s {
+            "capture" => FakePanic::Capture,
+            "encode" => FakePanic::Encode,
+            "input" => FakePanic::Input,
+            "file" => FakePanic::File,
+            _ => FakePanic::None,
+        }
+    }
+}
+
+/// panic 负载 → 文字
+pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    ppdesk_media::panic_message(p)
 }
 
 enum Cmd {
@@ -63,7 +105,18 @@ impl HostSession {
     /// 在当前 tokio 运行时里启动会话
     pub fn start(cfg: HostConfig, env: Arc<dyn HostEnv>) -> HostSession {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(session::run(cfg, env, rx));
+        let conn_id = cfg.conn_id.clone();
+        let inner = tokio::spawn(session::run(cfg, env.clone(), rx));
+        // 会话任务 panic（release 是 unwind）：会话内的资源随栈展开释放（见 session::Teardown），这里只负责结束会话
+        tokio::spawn(async move {
+            if let Err(e) = inner.await {
+                if e.is_panic() {
+                    let msg = panic_message(e.into_panic().as_ref());
+                    log::error!("[host] 会话 {conn_id} 出错：{msg}，结束会话");
+                    env.close(&conn_id, "host-crashed");
+                }
+            }
+        });
         HostSession { tx }
     }
 

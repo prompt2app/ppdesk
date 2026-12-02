@@ -1,11 +1,16 @@
 //! 被控端会话 actor：逐段对照 `src/renderer/host/host.js` 移植（顺序、计时器、结束原因、ctrl 消息字段都与之相同）。
+//!
+//! 资源释放：PeerConnection 与会话里的异步任务由 [`Teardown`] 持有，正常结束、启动中途出错、会话任务 panic
+//! 三种情况都会关闭连接、停止任务；抓屏 / 编码 / 注入 / 光标 / 写盘线程随各自的对象 drop 停止。
 
 use crate::abr::{self, AbrState, Quality};
+use crate::cursor::{CursorPoller, CursorSender};
 use crate::files::{FileRx, WriteResult};
 use crate::rtc_conn::{self, PcEvent};
-use crate::video::{RtpPacketizer, VideoPipeline};
-use crate::{Cmd, HostConfig, HostEnv};
+use crate::video::{send_loop, RtpPacketizer, SendState, VideoPipeline};
+use crate::{Cmd, FakePanic, HostConfig, HostEnv};
 use ppdesk_input::{InputConfig, InputEvent, InputSession, Target};
+use ppdesk_media::cursor::CursorSample;
 use ppdesk_media::{CaptureParams, DisplayInfo, EncodedFrame};
 use rtc::data_channel::RTCDataChannelInit;
 use rtc::media_stream::{MediaStreamId, MediaStreamTrack, MediaStreamTrackId};
@@ -13,6 +18,7 @@ use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodingParameters, RTCRtpEncodingPar
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::statistics::report::RTCStatsReportEntry;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -32,6 +38,10 @@ const MAX_ICE_QUEUE: usize = 100;
 pub(crate) enum DcEvent {
     Ctrl(DataChannelEvent),
     File(DataChannelEvent),
+    /// input 通道（不排序、不重传，只传鼠标移动）
+    Input(DataChannelEvent),
+    /// 光标线程：位置或形状变了
+    Cursor(CursorSample),
     KeyframeRequest,
     /// 输入线程要提示控制端的话
     Toast(String),
@@ -63,6 +73,47 @@ pub fn clip_fits(text: &str) -> bool {
     text.encode_utf16().count() <= CLIP_MAX && json!({"t": "clip", "text": text}).to_string().len() <= CLIP_MAX
 }
 
+/// 连接与异步任务的所有者：drop 时（启动失败提前返回、会话任务 panic）停止任务并在后台关闭连接；
+/// 正常结束走 [`Teardown::shutdown`]（等关闭完成）
+pub(crate) struct Teardown {
+    pc: Option<Arc<dyn PeerConnection>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Teardown {
+    fn new(pc: Arc<dyn PeerConnection>) -> Teardown {
+        Teardown { pc: Some(pc), tasks: vec![] }
+    }
+
+    async fn shutdown(&mut self) {
+        // 先停掉持有 DataChannel / 轨道事件锁的任务，再关连接（否则 close 里的 unbind 可能等锁）
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        if let Some(pc) = self.pc.take() {
+            if tokio::time::timeout(Duration::from_secs(3), pc.close()).await.is_err() {
+                log::warn!("[host] 关闭 PeerConnection 超时");
+            }
+        }
+    }
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        if let Some(pc) = self.pc.take() {
+            log::info!("[host] 会话异常结束，后台关闭连接");
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), pc.close()).await;
+                });
+            }
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -77,15 +128,23 @@ struct Session {
     abr_prev: Option<(u64, i64)>,
     capture_params: CaptureParams,
     video: VideoPipeline,
+    send: Arc<SendState>,
     pc: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticRTP>,
-    packetizer: RtpPacketizer,
     ctrl: Arc<dyn DataChannel>,
     input: InputSession,
+    /// 已处理的最大鼠标移动序号（控制端发的 q）：移动经 input / ctrl 两条通道到达，更早的迟到了就丢掉
+    mm_seq: f64,
+    /// 鼠标移动统计：经 input 通道 / 经 ctrl / 迟到丢弃（日志与互通测试用）
+    mm_count: [u64; 3],
+    cursor: Option<CursorPoller>,
+    cursor_tx: CursorSender,
     file: Arc<dyn DataChannel>,
     files: FileRx,
+    /// file 通道里排队、还没处理的二进制字节（与 FileRx 共享）
+    file_queued: Arc<AtomicUsize>,
     clip: ClipState,
-    tasks: Vec<JoinHandle<()>>,
+    teardown: Teardown,
     dc_tx: mpsc::UnboundedSender<DcEvent>,
     remote_set: bool,
     ice_queue: Vec<Value>,
@@ -99,8 +158,6 @@ struct Session {
     next_abr: Option<Instant>,
     pli_task: bool,
     got_pong: bool,
-    rng: XorShift,
-    sent_frames: u64,
     started: Instant,
 }
 
@@ -108,8 +165,8 @@ pub(crate) async fn run(cfg: HostConfig, env: Arc<dyn HostEnv>, mut rx: mpsc::Un
     let conn_id = cfg.conn_id.clone();
     let (pc_tx, mut pc_rx) = mpsc::unbounded_channel();
     let (dc_tx, mut dc_rx) = mpsc::unbounded_channel();
-    let (enc_tx, mut enc_rx) = mpsc::channel::<EncodedFrame>(4);
-    let mut s = match Session::start(cfg, env.clone(), pc_tx, dc_tx, enc_tx).await {
+    let (enc_tx, enc_rx) = mpsc::channel::<EncodedFrame>(4);
+    let mut s = match Session::start(cfg, env.clone(), pc_tx, dc_tx, enc_tx, enc_rx).await {
         Ok(s) => s,
         Err((reason, msg)) => {
             log::warn!("[host] 会话启动失败 {conn_id} {reason}：{msg}");
@@ -126,7 +183,6 @@ pub(crate) async fn run(cfg: HostConfig, env: Arc<dyn HostEnv>, mut rx: mpsc::Un
             },
             Some(ev) = pc_rx.recv() => s.on_pc_event(ev).await,
             Some(ev) = dc_rx.recv() => s.on_dc_event(ev).await,
-            Some(f) = enc_rx.recv() => s.send_frame(f).await,
             _ = tick.tick() => s.on_tick().await,
         }
     }
@@ -140,7 +196,9 @@ impl Session {
         pc_tx: mpsc::UnboundedSender<PcEvent>,
         dc_tx: mpsc::UnboundedSender<DcEvent>,
         enc_tx: mpsc::Sender<EncodedFrame>,
+        enc_rx: mpsc::Receiver<EncodedFrame>,
     ) -> Result<Session, (&'static str, String)> {
+        ppdesk_media::cursor::set_fake_in_frame(cfg.fake_cursor_in_frame);
         let displays = list_displays(&cfg);
         // 没有可抓的屏幕：mac 未授权屏幕录制，或 Windows 远程桌面会话已断开 / 最小化
         let current =
@@ -148,7 +206,7 @@ impl Session {
         let quality = abr::quality(&cfg.quality).unwrap_or(abr::BALANCED);
         let ab = AbrState::new(quality.max_bitrate);
         let params = capture_params(&quality, &current);
-        let mut video = VideoPipeline::new(ab.bitrate, quality.max_fps, enc_tx);
+        let mut video = VideoPipeline::with_fake_panic(ab.bitrate, quality.max_fps, enc_tx, cfg.fake_panic);
         let size = video.capture(&current, params).map_err(|e| ("capture-failed", e))?;
         log::info!(
             "[host] 会话 {} 控制端 {} 抓屏 {} {}x{} → {}x{} 画质 {}",
@@ -163,6 +221,8 @@ impl Session {
         );
 
         let pc = rtc_conn::build(&cfg.ice_servers, pc_tx).await.map_err(|e| ("host-error", e))?;
+        // 从这里起提前返回（?）也会关闭连接、停止任务
+        let mut teardown = Teardown::new(pc.clone());
         let ssrc = rand_u32();
         let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             // 浏览器要求 msid / cname 非空
@@ -186,13 +246,19 @@ impl Session {
         let ordered = || Some(RTCDataChannelInit { ordered: true, ..Default::default() });
         let ctrl = pc.create_data_channel("ctrl", ordered()).await.map_err(|e| ("host-error", format!("创建 ctrl 通道失败：{e}")))?;
         let file = pc.create_data_channel("file", ordered()).await.map_err(|e| ("host-error", format!("创建 file 通道失败：{e}")))?;
+        // 鼠标移动专用：不排序、不重传（与 host.js 相同，创建顺序 ctrl、file、input）
+        let input_dc = pc
+            .create_data_channel("input", Some(RTCDataChannelInit { ordered: false, max_retransmits: Some(0), ..Default::default() }))
+            .await
+            .map_err(|e| ("host-error", format!("创建 input 通道失败：{e}")))?;
         let files = {
             let tx = dc_tx.clone();
-            let writer = crate::files::spawn_writer(cfg.conn_id.clone(), move |r| {
+            let writer = crate::files::spawn_writer(cfg.conn_id.clone(), cfg.fake_panic == FakePanic::File, move |r| {
                 let _ = tx.send(DcEvent::FileWritten(r));
             });
             FileRx::new(writer, env.download_dir())
         };
+        let file_queued = files.queued();
         let input = {
             let tx = dc_tx.clone();
             InputSession::new(
@@ -200,24 +266,48 @@ impl Session {
                     conn_id: cfg.conn_id.clone(),
                     host_platform: cfg.host_platform.clone(),
                     fake_log: cfg.fake_input.then(|| cfg.user_data.join("input-log.jsonl")),
+                    fake_panic: cfg.fake_panic == FakePanic::Input,
                 },
                 Arc::new(move |m| {
                     let _ = tx.send(DcEvent::Toast(m));
                 }),
             )
         };
-        let mut tasks = vec![];
-        for (dc, is_ctrl) in [(ctrl.clone(), true), (file.clone(), false)] {
+        for (dc, kind) in [(ctrl.clone(), 0u8), (file.clone(), 1), (input_dc.clone(), 2)] {
             let tx = dc_tx.clone();
-            tasks.push(tokio::spawn(async move {
+            let queued = file_queued.clone();
+            teardown.tasks.push(tokio::spawn(async move {
                 while let Some(ev) = dc.poll().await {
                     let closed = matches!(ev, DataChannelEvent::OnClose);
-                    if tx.send(if is_ctrl { DcEvent::Ctrl(ev) } else { DcEvent::File(ev) }).is_err() || closed {
+                    let ev = match kind {
+                        0 => DcEvent::Ctrl(ev),
+                        1 => {
+                            // 计入文件接收积压：事件排在会话里还没处理时也占内存
+                            if let DataChannelEvent::OnMessage(m) = &ev {
+                                if !m.is_string {
+                                    queued.fetch_add(m.data.len(), Ordering::SeqCst);
+                                }
+                            }
+                            DcEvent::File(ev)
+                        }
+                        _ => DcEvent::Input(ev),
+                    };
+                    if tx.send(ev).is_err() || closed {
                         break;
                     }
                 }
             }));
         }
+        let send = Arc::new(SendState::default());
+        send.bitrate.store(ab.bitrate, Ordering::Relaxed);
+        send.fake_loss_permille.store((cfg.fake_loss.clamp(0.0, 0.5) * 1000.0).round() as u32, Ordering::Relaxed);
+        teardown.tasks.push(tokio::spawn(send_loop(
+            enc_rx,
+            track.clone(),
+            RtpPacketizer::new(ssrc, rtc_conn::H264_PT, Instant::now()),
+            send.clone(),
+            cfg.conn_id.clone(),
+        )));
         let offer = pc.create_offer(None).await.map_err(|e| ("host-error", format!("createOffer 失败：{e}")))?;
         pc.set_local_description(offer).await.map_err(|e| ("host-error", format!("setLocalDescription 失败：{e}")))?;
         let sdp = pc.local_description().await.map(|d| d.sdp).unwrap_or_default();
@@ -225,7 +315,6 @@ impl Session {
         env.send_signal(&cfg.conn_id, json!({"kind": "offer", "sdp": sdp}));
 
         Ok(Session {
-            packetizer: RtpPacketizer::new(ssrc, rtc_conn::H264_PT, Instant::now()),
             cfg,
             env,
             displays,
@@ -235,14 +324,20 @@ impl Session {
             abr_prev: None,
             capture_params: params,
             video,
+            send,
             pc,
             track,
             ctrl,
             input,
+            mm_seq: 0.0,
+            mm_count: [0; 3],
+            cursor: None,
+            cursor_tx: CursorSender::default(),
             files,
+            file_queued,
             clip: ClipState::default(),
             file,
-            tasks,
+            teardown,
             dc_tx,
             remote_set: false,
             ice_queue: vec![],
@@ -256,8 +351,6 @@ impl Session {
             next_abr: None,
             pli_task: false,
             got_pong: false,
-            rng: XorShift(rand_u32() as u64 | 1),
-            sent_frames: 0,
             started: Instant::now(),
         })
     }
@@ -272,27 +365,23 @@ impl Session {
     }
 
     async fn cleanup(&mut self) {
-        // 先停掉持有 DataChannel / 轨道事件锁的任务，再关连接（否则 close 里的 unbind 可能等锁）
-        for t in self.tasks.drain(..) {
-            t.abort();
-        }
-        // 没收完的文件删掉（写盘线程在 FileRx 释放后也会清理）
+        // 光标线程先停（它往 dc_tx 发）；没收完的文件删掉（写盘线程在 FileRx 释放后也会清理）
+        self.cursor = None;
         self.files.abort();
         let st = self.video.stats();
         log::info!(
-            "[host] 会话清理 {}：抓屏 {} 帧，编码 {} 帧（关键帧 {}），发送 {} 帧，{:.0}s，编码器 {}",
+            "[host] 会话清理 {}：抓屏 {} 帧，编码 {} 帧（关键帧 {}），发送 {} 帧，光标更新 {} 次，{:.0}s，编码器 {}",
             self.cfg.conn_id,
             st.frames_captured,
             st.frames_encoded,
             st.keyframes,
-            self.sent_frames,
+            self.send.sent_frames.load(Ordering::Relaxed),
+            self.cursor_tx.count,
             self.started.elapsed().as_secs_f64(),
             st.encoder
         );
-        let pc = self.pc.clone();
-        if tokio::time::timeout(Duration::from_secs(3), pc.close()).await.is_err() {
-            log::warn!("[host] 关闭 PeerConnection 超时");
-        }
+        log::info!("[host] 鼠标移动：input 通道 {} 条，ctrl {} 条，迟到丢弃 {} 条", self.mm_count[0], self.mm_count[1], self.mm_count[2]);
+        self.teardown.shutdown().await;
     }
 
     // ------------------------------------------------------------ 信令
@@ -378,6 +467,7 @@ impl Session {
                 match s {
                     RTCPeerConnectionState::Connected => {
                         self.connected = true;
+                        self.send.connected.store(true, Ordering::SeqCst);
                         self.connect_deadline = None;
                         self.disconnect_deadline = None;
                         self.video.request_idr();
@@ -404,7 +494,7 @@ impl Session {
     fn spawn_keyframe_listener(&mut self) {
         let track = self.track.clone();
         let tx = self.dc_tx.clone();
-        self.tasks.push(tokio::spawn(async move {
+        self.teardown.tasks.push(tokio::spawn(async move {
             loop {
                 match track.poll().await {
                     Some(TrackLocalEvent::OnRtcpPacket(p)) => {
@@ -423,8 +513,10 @@ impl Session {
     async fn on_tick(&mut self) {
         let now = Instant::now();
         if let Some(e) = self.video.error() {
+            // 抓屏 / 编码线程出错：只结束本会话（程序和其他会话不受影响）
             log::error!("[host] 视频管线失败 {e}");
-            return self.close("host-error");
+            self.toast("被控端抓屏或编码出错，本次连接已结束，请重新连接").await;
+            return self.close("host-crashed");
         }
         if let Some(e) = self.video.capture_ended() {
             // 与 host.js watchTrack 相同：采集停止（显示器拔掉、用户在菜单栏停止共享、撤销权限）就结束会话，不留一个定格画面
@@ -455,27 +547,9 @@ impl Session {
 
     // ------------------------------------------------------------ 视频
 
-    async fn send_frame(&mut self, f: EncodedFrame) {
-        if !self.connected {
-            return; // 连上之前的帧丢掉；连上时会请求 IDR
-        }
-        for p in self.packetizer.packetize(&f) {
-            if self.cfg.fake_loss > 0.0 && self.rng.next_f64() < self.cfg.fake_loss {
-                continue;
-            }
-            if let Err(e) = self.track.write_rtp(p).await {
-                log::debug!("[host] 写 RTP 失败 {e}");
-                return;
-            }
-        }
-        self.sent_frames += 1;
-        if self.sent_frames == 1 {
-            log::info!("[host] 开始发送画面 {}x{} {}", f.width, f.height, self.cfg.conn_id);
-        }
-    }
-
     fn apply_rate(&self) {
         self.video.set_rate(self.abr.bitrate, self.quality.max_fps);
+        self.send.bitrate.store(self.abr.bitrate, Ordering::Relaxed);
     }
 
     /// 画质档位：抓屏尺寸 / 帧率变了就重开抓屏（SCK GPU 缩放），码率交给编码器
@@ -599,6 +673,9 @@ impl Session {
             Ok(size) => {
                 self.current = target;
                 self.capture_params = params;
+                if let Some(c) = &self.cursor {
+                    c.set_display(self.current.clone());
+                }
                 log::info!("[host] 已切换到显示器 {} {} {}x{}", self.current.id, self.current.name, size.0, size.1);
             }
             Err(e) => {
@@ -632,6 +709,19 @@ impl Session {
         match ev {
             DcEvent::KeyframeRequest => self.video.request_idr_throttled(),
             DcEvent::Toast(m) => self.toast(&m).await,
+            DcEvent::Cursor(c) => self.send_cursor(&c).await,
+            DcEvent::Input(e) => {
+                if let DataChannelEvent::OnMessage(m) = e {
+                    if m.is_string {
+                        // input 通道只处理鼠标移动（与 host.js 相同）
+                        if let Ok(v) = serde_json::from_slice::<Value>(&m.data) {
+                            if v.get("t").and_then(|t| t.as_str()) == Some("mm") {
+                                self.on_input(v, true).await;
+                            }
+                        }
+                    }
+                }
+            }
             DcEvent::Ctrl(e) => match e {
                 DataChannelEvent::OnOpen => self.on_ctrl_open().await,
                 DataChannelEvent::OnMessage(m) => {
@@ -659,6 +749,9 @@ impl Session {
                             self.files.on_text(&v);
                         }
                     } else {
+                        let n = m.data.len();
+                        // 收包任务先加后发事件，这里减不会下溢
+                        self.file_queued.fetch_sub(n, Ordering::SeqCst);
                         self.files.on_binary(&m.data);
                     }
                     self.flush_file_out().await;
@@ -680,7 +773,16 @@ impl Session {
     async fn on_ctrl_open(&mut self) {
         log::info!("[host] ctrl 通道已打开 {}", self.cfg.conn_id);
         self.ctrl_open = true;
+        // 先告诉控制端画面里有没有光标（真实抓屏不带光标，控制端据此显示本机指针 + 被控端光标形状）
+        let in_frame = self.current.fake && self.cfg.fake_cursor_in_frame;
+        self.send_ctrl(&json!({"t": "cur-caps", "inFrame": in_frame})).await;
         self.send_displays().await;
+        if self.cursor.is_none() {
+            let tx = self.dc_tx.clone();
+            self.cursor = Some(CursorPoller::start(self.current.clone(), move |c| {
+                let _ = tx.send(DcEvent::Cursor(c));
+            }));
+        }
         if !self.ready {
             self.ready = true;
             self.env.session_ready(&self.cfg.conn_id);
@@ -740,6 +842,14 @@ impl Session {
         tokio::task::spawn_blocking(move || env.write_clipboard(&t));
     }
 
+    /// host.js sendCursor：位置或形状变了才发，发送成功才记为已发
+    async fn send_cursor(&mut self, c: &CursorSample) {
+        let Some(msg) = self.cursor_tx.next(c) else { return };
+        if self.send_ctrl(&msg).await {
+            self.cursor_tx.commit(&msg);
+        }
+    }
+
     async fn flush_file_out(&mut self) {
         for m in std::mem::take(&mut self.files.out) {
             if let Err(e) = self.file.send_text(&m.to_string()).await {
@@ -785,22 +895,38 @@ impl Session {
                     self.send_abr(None, None).await;
                 }
             }
-            _ => {
-                let Some(evt) = InputEvent::parse(&msg) else { return };
-                let msg_from = ppdesk_input::from_platform_of(&msg);
-                let from = ppdesk_input::effective_from_platform(&evt, &self.cfg.peer_platform, msg_from.as_deref()).to_string();
-                if self.cfg.host_platform == "win" {
-                    if let InputEvent::Combo { keys } = &evt {
-                        if ppdesk_input::is_ctrl_alt_del(keys) {
-                            // 与 host.js 相同：被控端是 Windows 时直接拒绝，不交给注入层
-                            self.toast("Windows 系统限制，无法远程发送 Ctrl+Alt+Del").await;
-                            return;
-                        }
-                    }
-                }
-                self.input.handle(evt, &from, &self.target());
+            _ => self.on_input(msg, false).await,
+        }
+    }
+
+    /// 键鼠事件（ctrl 通道全部类型、input 通道只有 mm）
+    async fn on_input(&mut self, msg: Value, via_input: bool) {
+        if msg.get("t").and_then(|t| t.as_str()) == Some("mm") {
+            self.mm_count[if via_input { 0 } else { 1 }] += 1;
+            if !accept_move_seq(&mut self.mm_seq, &msg) {
+                self.mm_count[2] += 1;
+                return; // 迟到的旧位置
             }
         }
+        let Some(evt) = InputEvent::parse(&msg) else { return };
+        if self.current.fake {
+            // 测试画面：注入层不动真鼠标，由这里移动测试光标（光标线程据此上报位置和形状）
+            if let InputEvent::Move { x, y } = &evt {
+                ppdesk_media::cursor::fake_move(&self.current.id, *x, *y);
+            }
+        }
+        let msg_from = ppdesk_input::from_platform_of(&msg);
+        let from = ppdesk_input::effective_from_platform(&evt, &self.cfg.peer_platform, msg_from.as_deref()).to_string();
+        if self.cfg.host_platform == "win" {
+            if let InputEvent::Combo { keys } = &evt {
+                if ppdesk_input::is_ctrl_alt_del(keys) {
+                    // 与 host.js 相同：被控端是 Windows 时直接拒绝，不交给注入层
+                    self.toast("Windows 系统限制，无法远程发送 Ctrl+Alt+Del").await;
+                    return;
+                }
+            }
+        }
+        self.input.handle(evt, &from, &self.target());
     }
 
     /// 输入注入的目标：当前显示器
@@ -808,6 +934,17 @@ impl Session {
         let b = self.current.bounds;
         Target { display_id: self.current.id.clone(), bounds: ppdesk_input::Bounds { x: b.x, y: b.y, width: b.width, height: b.height } }
     }
+}
+
+/// host.js handleInput 的 q 规则：移动经 input（不排序）和 ctrl（补发最后位置）两条通道到达，
+/// 序号比已处理的小就是迟到的旧位置，丢掉；没有 q（旧版控制端）的照常处理
+fn accept_move_seq(seq: &mut f64, msg: &Value) -> bool {
+    let Some(q) = msg.get("q").and_then(|q| q.as_f64()).filter(|q| q.is_finite()) else { return true };
+    if q < *seq {
+        return false;
+    }
+    *seq = q;
+    true
 }
 
 /// 档位 → 抓屏参数；测试画面固定 30fps（与 Electron 版 captureStream(30) 相同）
@@ -823,22 +960,26 @@ fn list_displays(cfg: &HostConfig) -> Vec<DisplayInfo> {
     }
 }
 
-/// 测试丢包用的小随机数发生器
-struct XorShift(u64);
-
-impl XorShift {
-    fn next_f64(&mut self) -> f64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        (x >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 fn rand_u32() -> u32 {
     let u = uuid::Uuid::new_v4();
     let b = u.as_bytes();
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_seq_drops_late_moves() {
+        let mut seq = 0.0;
+        let mm = |q: Value| json!({"t": "mm", "x": 0.5, "y": 0.5, "q": q});
+        assert!(accept_move_seq(&mut seq, &mm(json!(1))));
+        assert!(accept_move_seq(&mut seq, &mm(json!(3)))); // input 通道上 2 丢了 / 晚到
+        assert!(!accept_move_seq(&mut seq, &mm(json!(2))), "迟到的 2 被丢掉");
+        assert!(accept_move_seq(&mut seq, &mm(json!(3))), "ctrl 补发同一个序号照常处理（与 host.js 的 < 比较相同）");
+        assert!(accept_move_seq(&mut seq, &json!({"t": "mm", "x": 0.1, "y": 0.1})), "旧版控制端不带 q");
+        assert!(accept_move_seq(&mut seq, &mm(json!("x"))), "q 不是数字时忽略");
+        assert_eq!(seq, 3.0);
+    }
 }

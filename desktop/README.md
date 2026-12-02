@@ -9,28 +9,34 @@
 | `crates/ppdesk-auth` | SPAKE2 验证码认证、fmac（与 `src/main/auth.js` 字节级一致，`testdata/auth-vectors.json` 校验） |
 | `crates/ppdesk-signal` | 信令客户端（tokio-tungstenite + rustls + 系统证书），移植自 `signaling.js` |
 | `crates/ppdesk-core` | 配置（沿用 Electron 的 `config.json`）、日志 `logs/ppdesk.log`、会话状态机（移植自 `session-manager.js`）、运行时 |
-| `crates/ppdesk-media` | 抓屏 + 编码（设计里的 capture/codec 合成一个 crate）：mac ScreenCaptureKit + VideoToolbox；Windows DXGI（GDI 兜底）+ Media Foundation；测试画面 FakeScreen；NV12 转换、光标合成；`examples/probe.rs` 探测本机抓屏/编码 |
-| `crates/ppdesk-input` | 键鼠注入：mac CGEvent、Windows SendInput、测试模式写 `input-log.jsonl`（格式与 Electron 版相同）；keymap 移植自 `keymap.js` |
-| `crates/ppdesk-host` | 被控端会话：webrtc-rs 建连、H.264 视频轨、ctrl/file 通道、画质档位、丢包自适应码率、剪贴板轮询、文件接收 |
+| `crates/ppdesk-media` | 抓屏 + 编码（设计里的 capture/codec 合成一个 crate）：mac ScreenCaptureKit + VideoToolbox；Windows DXGI（GDI 兜底）+ Media Foundation；测试画面 FakeScreen；NV12 转换；抓屏不带光标，`cursor.rs` 取光标位置与形状（mac NSCursor 比对 / Windows GetCursorInfo）；`examples/probe.rs` 探测本机抓屏/编码，`examples/cursor.rs` 打印光标 |
+| `crates/ppdesk-input` | 键鼠注入（独立线程，不在 UI 线程；单个事件出错只丢弃该事件）：mac CGEvent、Windows SendInput、测试模式写 `input-log.jsonl`（格式与 Electron 版相同）；keymap 移植自 `keymap.js` |
+| `crates/ppdesk-host` | 被控端会话：webrtc-rs 建连、H.264 视频轨（限速发送、NACK 缓冲 4096）、ctrl/file/input 通道、光标同步（cur / cur-caps）、画质档位、丢包自适应码率、剪贴板轮询、文件接收；出错只结束本会话 |
 | `src-tauri` | Tauri 应用壳：窗口、托盘、菜单、对话框、`window.ppdesk` 桥接命令 |
 | `ui/` | 由 `scripts/sync-ui.mjs` 从 `src/renderer` 同步的界面（生成物，勿手改）；`ui/bridge/ppdesk-bridge.js` 是唯一手写的前端文件 |
 | `tests/interop-auth.mjs` | Electron 控制端 → Rust 被控端的认证互通测试（本地信令服务器 127.0.0.1:8877） |
 | `tests/electron-to-rs.mjs` | Electron 控制端 → Rust 被控端：画面、ping、端到端延迟、键鼠、剪贴板双向、24MB 文件、显示器切换、画质、资源占用、断开、弱网降码率（16 步） |
 | `tests/rs-to-electron.mjs` | Rust 控制端 → Electron 被控端：认证、画面、输入、剪贴板、文件、断开（经 `PPDESK_E2E_DIR` 的 cmd.jsonl 驱动 WebView） |
+| `tests/robustness.mjs` | 健壮性：`PPDESK_FAKE_PANIC` 四种出错只影响本会话、主线程卡住时注入与光标照常、不同阶段反复突然断开后线程 / 内存回到基线 |
+| `scripts/check-licenses.mjs` | 依赖许可检查（全部平台的依赖都须与 AGPL-3.0-only 兼容，CI 里跑） |
 | `tests/auth-crosscheck.mjs` | `ppdesk-auth` 与 `auth.js` 的随机交叉验证（真随机握手双向互跑 + 随机输入比对，不需要网络） |
 
 ## 常用命令（在 `desktop/` 下）
 
 ```bash
 cargo test --workspace                                   # 单元测试（含全部认证向量）
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features ppdesk/dev-flags -- -D warnings
+cargo xwin clippy --target x86_64-pc-windows-msvc --workspace --all-targets --features ppdesk/dev-flags -- -D warnings   # 在 mac 上检查 Windows 代码
+node scripts/check-licenses.mjs --list                   # 依赖许可检查
 cargo run -p ppdesk                                      # 开发运行（用正式 userData，会和已安装的 Electron 版共用设备 ID，测试请设 PPDESK_USER_DATA）
 PPDESK_USER_DATA=/tmp/pp-a PPDESK_SERVER=ws://127.0.0.1:8877 cargo run -p ppdesk --features dev-flags
 node scripts/sync-ui.mjs                                 # 改了 src/renderer 之后同步界面
 node tests/interop-auth.mjs                              # 互通测试（先在仓库根目录 npm ci、npm ci --prefix server）
 node tests/rs-to-electron.mjs                            # Rust 控制端连 Electron 被控端（同上）
-node tests/electron-to-rs.mjs                            # Electron 控制端连 Rust 被控端（E2E_PORT=8878 换端口，PPDESK_EXE 指定要测的可执行文件）
+node tests/electron-to-rs.mjs                            # Electron 控制端连 Rust 被控端（E2E_PORT=8879 换端口，PPDESK_EXE 指定要测的可执行文件）
+node tests/robustness.mjs                                # 健壮性（同上；E2E_ROUNDS 断开轮数）
 cargo run -p ppdesk-media --example probe 3              # 探测本机屏幕录制权限、显示器、真实抓屏 + 编码 3 秒
+cargo run -p ppdesk-media --example cursor 5             # 打印光标位置与形状 5 秒（mac 另打印标准光标特征）
 node tests/auth-crosscheck.mjs 300                       # 与 auth.js 随机交叉验证
 cargo build --release -p ppdesk --features custom-protocol   # 正式配置的可执行文件
 npx tauri build --bundles dmg                            # 打安装包（M6 完善签名与体积检查）
@@ -38,11 +44,24 @@ npx tauri build --bundles dmg                            # 打安装包（M6 完
 
 环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）正式包也认；
 `PPDESK_AUTO_ACCEPT`、`PPDESK_FAKE_SCREEN`（`1` 一块测试画面，`2` 再加一块 1920×1080）、`PPDESK_FAKE_INPUT`、
-`PPDESK_FAKE_LOSS`（发送端随机丢视频帧的百分比，测自适应码率）、`PPDESK_DOWNLOAD_DIR`、`PPDESK_E2E_DIR` 只在 `--features dev-flags` 构建里生效。
-`PPDESK_E2E_DIR` 下：`state.json`（AppState）、`cmd.jsonl` → `result.jsonl`（在指定窗口执行脚本）、
+`PPDESK_FAKE_LOSS`（发送端随机丢视频帧的百分比，测自适应码率）、`PPDESK_FAKE_PANIC`（`capture` / `encode` / `input` / `file`：
+本进程第一个会话里在对应线程故意出错一次）、`PPDESK_FAKE_SCREEN_MODE=cursor`（测试画面里画光标，cur-caps inFrame:true）、
+`PPDESK_DOWNLOAD_DIR`、`PPDESK_E2E_DIR` 只在 `--features dev-flags` 构建里生效。
+`PPDESK_E2E_DIR` 下：`state.json`（AppState）、`cmd.jsonl` → `result.jsonl`（在指定窗口执行脚本；`{"id":1,"blockMainMs":3000}` 让主线程卡住）、
 `clipboard.txt` / `clipboard-writes.jsonl`（剪贴板打桩，测试不碰系统剪贴板）。
+
+## 代理软件
+
+开了 Clash 等代理（尤其 TUN / 增强模式）时，PP远程的 UDP 直连会被代理接管，表现为连不上或只能走中转、延迟高。
+请在代理规则里让 PP远程直连：Clash 规则加 `PROCESS-NAME,PPDesk,DIRECT`（Windows 写 `PROCESS-NAME,PPDesk.exe,DIRECT`；
+开发版进程名是 `ppdesk` / `ppdesk.exe`），放在其它规则前面。
 
 ## 许可与自查
 
-本项目 MIT。可以参考 RustDesk 的思路，但它是 AGPL-3.0：**不得复制 RustDesk 代码，也不依赖它的 crate（scrap、hbb_common 等）**。
-提交前自查：新增依赖的许可证（MIT / Apache-2.0 / BSD 等宽松许可）、没有从 AGPL 项目粘贴的代码、openh264 只走按需下载（不开 `source` 特性）。
+0.1.7 及以前按 MIT 发布，之后整个仓库（含本目录）按 **AGPL-3.0-only** 发布，见根目录 [LICENSE](../LICENSE)；
+各 crate 的 `license` 字段、安装包（`tauri.conf.json` 的 `bundle.license` / `licenseFile`）一致。
+
+- 新增依赖只接受与 AGPL-3.0 兼容的许可（MIT / Apache-2.0 / BSD / ISC / Zlib / MPL-2.0 等），`node scripts/check-licenses.mjs` 检查全部平台的依赖，CI 里跑；
+- **不得复制 RustDesk（AGPL）、CrossDesk（GPL）的代码，也不依赖 RustDesk 的 crate（scrap、hbb_common 等）**——
+  这条在改为 AGPL 后**暂时保留**，是否放宽（例如在保留版权声明的前提下引用 AGPL 代码）待用户决定；可以参考公开的设计文档与 Parsec 等公开资料；
+- openh264 只走按需下载（不开 `source` 特性）。

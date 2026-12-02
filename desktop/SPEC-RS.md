@@ -14,6 +14,12 @@
 >
 > **下一阶段 M3（用户 2026-12-02 定）：控制端原生收流与显示**——Rust 自己收流（webrtc-rs）、硬件解码、直接渲染、收到完整一帧立即显示，界面仍由 WebView 叠加，设计见 §18。
 > 原计划的 M3（键鼠/剪贴板/文件真机完整）顺延为 M4，原 M4（Windows）为 M5，原 M5（打包发布）为 M6（§15）。M3 的 A 段先修 M2 遗留问题（§18.15）。
+>
+> **M3-A 段完成（2026-12-02）**：许可改 AGPL-3.0-only + 依赖许可检查进 CI；main 的 `src/` 等按文件同步（不 merge）；release `panic="unwind"`，
+> 抓屏 / 编码 / 注入 / 写盘 / 光标线程与 SCK 回调都捕获 panic，出错只结束本会话（`host-crashed`）或只丢弃该事件；连接与任务由 Teardown 守卫释放；
+> 视频按包限速发送（独立任务）、NACK 缓冲 4096；文件接收积压计入数据通道排队、32MB 硬上限；长文件名按字节截断；SCK queueDepth 6；
+> 被控端抓屏不带光标，`cur` / `cur-caps` 同步位置与形状（mac NSCursor 比对、Windows GetCursorInfo），`input` 通道 + `q` 序号；
+> 注入线程不在 UI 线程，主线程卡 4 秒时注入、光标照常（`tests/robustness.mjs`）。未做：VT 普通码控压小 IDR（需真机对比）、gwin 真机验收（见 §18.15 A 段说明）。
 
 ## 0. 目标与约束
 
@@ -80,7 +86,7 @@ desktop/
     ppdesk-capture/         # trait Capturer + mac::Sck、win::Dxgi、win::Gdi、fake::FakeScreen；显示器枚举
     ppdesk-codec/           # trait Encoder + mac::VideoToolbox、win::MediaFoundation、soft::OpenH264；color（yuv crate）
     ppdesk-input/           # trait Injector + mac::CgEvent、win::SendInput、fake::FakeInput（写 input-log.jsonl）；keymap
-    ppdesk-host/            # 被控端会话：webrtc-rs PC、视频发送任务、ctrl/file 通道处理、ABR、剪贴板轮询、文件接收
+    ppdesk-host/            # 被控端会话：webrtc-rs PC、视频发送任务（限速）、ctrl/file/input 通道处理、光标同步、ABR、剪贴板轮询、文件接收
     ppdesk-core/            # Store(config.json)、AppState、SessionManager（控制端 + 被控端会话路由、计时器、锁定）、日志、devflags
   src-tauri/                # Tauri 2 应用壳：commands.rs（桥接全表）、windows.rs、tray.rs、overlay.rs、confirm.rs、build.rs、tauri.conf.json、capabilities/*.json
   ui/                       # 前端：由 scripts/sync-ui.mjs 从 ../src/renderer 同步，加 bridge/ppdesk-bridge.js；生成物不手改
@@ -587,6 +593,11 @@ jobs:
 | Chromium 被控端编码（参考） | VP8 约 8ms，OpenH264 约 19ms（1080p） | gwin 4 核无 GPU | main `docs/field-notes.md` |
 | Chromium 回环编解码（Electron 45） | 未测（运行时 Mac 锁屏，窗口渲染暂停） | — | `scripts/exp/chromium-codec`，M3-B1 补 |
 | Windows 真机 | 未测 | 硬件异步 MFT、RDP 场景、真实 SendInput 都要在真机上验 | M5 补 |
+| M3-A：Electron → Rust 端到端延迟 | p50 26ms，p90 35ms，max 43ms | 测试画面，同机，debug + dev-flags（限速发送之后） | electron-to-rs.mjs |
+| M3-A：主线程卡住时注入 / 光标 | 卡住后约 310ms 内点击、按键注入完成，光标形状同步到控制端 | `blockMainMs: 4000`，debug 与 release 构建都测 | robustness.mjs |
+| M3-A：反复断开资源 | 9 次在不同阶段突然断开（输完码即关、出画面后关、传 64MB 文件中途关）：线程 30 → 34（峰值 39），RSS 144 → 146MB；无半截文件 | release + dev-flags（panic=unwind） | robustness.mjs |
+| M3-A：大文件接收内存 | 128MB 接收期间 RSS +1MB；控制端发送约 6.7MB/s，没触发背压（M2 时 24MB 38.8MB/s，同步 main 的控制端后约 5.5MB/s，待查） | 同上 | robustness.mjs |
+| M3-A：mac 光标形状 | 13 种标准光标 + macOS 15 起 24 个窗口边框调整光标按热点 / 尺寸 / 图像摘要比对；箭头与「禁止」同尺寸同热点靠图像区分；没有 NSApplication 的进程取不到（单测里不同步形状） | M5 Max，macOS 27 | `examples/cursor.rs` |
 
 ## 18. M3 原生收流与显示（控制端）
 
@@ -914,6 +925,14 @@ A 段验收：
 - `PPDESK_FAKE_PANIC` 四种各跑一次：进程不退出，对应会话以正确原因结束，紧接着的新连接正常出画面。
 - 文件：1GB 文件接收期间 RSS 增量 ≤ 32MB；200 字节以上的中文长文件名能落盘；连接 50 次、每次在不同阶段（认证后、建连中、出画面后）强制失败，线程数和 RSS 回到基线（±5MB）。
 - 真机（gwin，Rust 被控端安装到开发目录 `C:\Users\ppadmin\ppdev`，用前查占用）：控制端远程拖动被控端 PP远程 自己窗口的标题栏、点它的按钮，会话不卡死；最小化 PP远程 主窗口后画面、统计、光标照常；被控端光标形状变化在 Electron 控制端上 100ms 内跟随。
+
+A 段完成情况（2026-12-02）：
+- 与上表的差异：抓屏 / 编码中途出错的结束原因用 `host-crashed`（控制端已有文案「对方会话异常退出」），不用 `capture-failed`（那条文案是「授予屏幕录制权限」，会误导）；
+  启动阶段失败仍是 `capture-failed` / `host-error`。panic 钩子先记 `FATAL panic（线程 …）`，随后被 catch_unwind 接住时再记一条 ERROR。
+- objc2 只开 `exception`（光标形状查询用 `objc2::exception::catch`），没开 `catch-all`（会给每个 msg_send 加开销）；SCK 回调、编码、抓屏线程是 Rust 侧 catch_unwind。
+- 验收覆盖：electron-to-rs 新增 cur-caps / 本机指针 / 形状跟随 / input 通道计数断言；迟到的旧位置丢弃与「滚轮前 ctrl 补发」由单测（`accept_move_seq`）和日志计数覆盖
+  （本机回环不会乱序，端到端测不出丢弃）；`PPDESK_FAKE_PANIC` 四种、主线程阻塞、反复断开、大文件内存见 `tests/robustness.mjs`（连接次数 9 次、文件 128MB，比验收写的 50 次 / 1GB 少，CI 时间考虑）。
+- 未做：VT 普通码控压小 IDR（要真机弱网对比）；gwin 真机（拖被控端自己窗口标题栏、最小化主窗口、真实光标形状 100ms 跟随）；Windows 光标形状只在交叉编译 / CI 上验证过。
 
 **B 段：mac 原生收流、解码、渲染、本地指针、测量钩子**
 

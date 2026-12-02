@@ -14,15 +14,60 @@
   var CLIP_MAX = 200 * 1024;
   var FILE_PAUSE_KEY = '__edFilePaused';
 
-  // 画质预设：smooth=2Mbps/30fps/≤1280 宽，balanced=5Mbps/30fps/≤1920 宽，hd=12Mbps/60fps/原始
+  // 画质预设：smooth=2Mbps/30fps/≤1280 宽，balanced=5Mbps/60fps/≤1920 宽，hd=12Mbps/60fps/原始
   var QUALITY = {
     smooth: { label: '流畅', maxBitrate: 2000000, maxFramerate: 30, maxWidth: 1280 },
-    balanced: { label: '均衡', maxBitrate: 5000000, maxFramerate: 30, maxWidth: 1920 },
+    balanced: { label: '均衡', maxBitrate: 5000000, maxFramerate: 60, maxWidth: 1920 },
     hd: { label: '高清', maxBitrate: 12000000, maxFramerate: 60, maxWidth: 0 }
   };
 
   function isQuality(level) {
     return level === 'smooth' || level === 'balanced' || level === 'hd';
+  }
+
+  // 传输清晰度（只影响编码尺寸，不改对方系统分辨率）：
+  // auto = 跟随画质档（QUALITY.maxWidth，原有行为）；orig = 原画（不缩小）；1080 / 720 = 缩到 1920×1080 / 1280×720 框内。
+  // 用户明确选了清晰度时以它为准（不再受画质档宽度上限限制），码率 / 帧率仍按画质档。
+  var CLARITY = {
+    auto: { label: '自动' },
+    orig: { label: '原画' },
+    '1080': { label: '1080p', w: 1920, h: 1080 },
+    '720': { label: '720p', w: 1280, h: 720 }
+  };
+
+  function isClarity(v) {
+    return v === 'auto' || v === 'orig' || v === '1080' || v === '720';
+  }
+
+  /** 源尺寸 w×h 在画质档 level、清晰度 clarity 下的 scaleResolutionDownBy（≥1） */
+  function encodeScale(w, h, level, clarity) {
+    if (!(w > 0) || !(h > 0)) return 1;
+    if (clarity === 'orig') return 1;
+    var c = CLARITY[clarity];
+    if (c && c.w) {
+      // 按长边 / 短边放进框里（竖屏也一样）
+      return Math.max(1, Math.max(w, h) / c.w, Math.min(w, h) / c.h);
+    }
+    var q = QUALITY[level] || QUALITY.balanced;
+    return q.maxWidth && w > q.maxWidth ? w / q.maxWidth : 1;
+  }
+
+  /**
+   * 「匹配本地窗口」：从对方支持的分辨率里选不超过 maxW×maxH、宽高比最接近的一档（比例差不多时取面积大的）。
+   * 都放不下返回 null（调用方可改用本地屏幕尺寸再试）。modes: [{w, h}]
+   */
+  function pickMatch(modes, maxW, maxH) {
+    if (!Array.isArray(modes) || !(maxW > 0) || !(maxH > 0)) return null;
+    var want = maxW / maxH;
+    var best = null;
+    modes.forEach(function (m) {
+      if (!m || !(m.w > 0) || !(m.h > 0) || m.w > maxW || m.h > maxH) return;
+      var diff = Math.abs(Math.log((m.w / m.h) / want));
+      if (!best || diff < best.diff - 0.01 || (Math.abs(diff - best.diff) <= 0.01 && m.w * m.h > best.m.w * best.m.h)) {
+        best = { m: m, diff: diff };
+      }
+    });
+    return best ? best.m : null;
   }
 
   /** '835948575' → '835 948 575' */
@@ -208,23 +253,11 @@
       }
       var rtpType = direction === 'outbound' ? 'outbound-rtp' : 'inbound-rtp';
       var rtp = null;
-      var pair = null;
-      var pairsById = {};
-      var transport = null;
-      var candidates = {};
       report.forEach(function (s) {
         if (s.type === rtpType && (s.kind === 'video' || s.mediaType === 'video')) rtp = s;
-        else if (s.type === 'candidate-pair') pairsById[s.id] = s;
-        else if (s.type === 'transport') transport = s;
-        else if (s.type === 'local-candidate' || s.type === 'remote-candidate') candidates[s.id] = s;
       });
-      if (transport && transport.selectedCandidatePairId) pair = pairsById[transport.selectedCandidatePairId];
-      if (!pair) {
-        Object.keys(pairsById).forEach(function (k) {
-          var p = pairsById[k];
-          if (!pair && (p.selected || (p.nominated && p.state === 'succeeded'))) pair = p;
-        });
-      }
+      var ice = summarizeIce(report);
+      var pair = ice.pair;
       var now = performance.now();
       var bytes = rtp ? (direction === 'outbound' ? rtp.bytesSent : rtp.bytesReceived) || 0 : 0;
       var frames = rtp ? (direction === 'outbound' ? rtp.framesEncoded : rtp.framesDecoded) || 0 : 0;
@@ -236,10 +269,12 @@
         rtt: pair && typeof pair.currentRoundTripTime === 'number' ? Math.round(pair.currentRoundTripTime * 1000) : null,
         relay: false,
         path: null,
+        ice: ice,
+        frames: frames,
         packetsLost: rtp ? rtp.packetsLost || 0 : 0
       };
       if (pair) {
-        sample.path = classifyPath(candidates[pair.localCandidateId], candidates[pair.remoteCandidateId]);
+        sample.path = ice.path;
         sample.relay = !!(sample.path && sample.path.relay);
       }
       if (prev) {
@@ -305,6 +340,218 @@
     return path.via === 'remote' ? '中转（对方）' : '中转';
   }
 
+  // ---------------------------------------------------------------- ICE 排障信息
+  // 日志里只记地址的「类型」和掩码后的网段（192.168.1.*），不记完整 IP。
+
+  function ipv4(addr) {
+    var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(addr || ''));
+    if (!m) return null;
+    var p = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    return p.every(function (x) { return x <= 255; }) ? p : null;
+  }
+
+  /**
+   * 地址类型：lan（私网）/ cgnat（100.64/10，运营商级 NAT 或 Tailscale 一类）/ proxy（198.18/15，
+   * Clash 等代理软件 TUN 网卡常用）/ loopback / linklocal / mdns（*.local，浏览器隐藏的本机地址）/
+   * public / ipv6-lan / ipv6 / unknown
+   */
+  function addrKind(addr) {
+    var a = String(addr || '').toLowerCase();
+    if (!a) return 'unknown';
+    if (/\.local\.?$/.test(a)) return 'mdns';
+    var p = ipv4(a);
+    if (p) {
+      if (p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168)) return 'lan';
+      if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return 'cgnat';
+      if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return 'proxy';
+      if (p[0] === 127) return 'loopback';
+      if (p[0] === 169 && p[1] === 254) return 'linklocal';
+      return 'public';
+    }
+    if (a.indexOf(':') >= 0) {
+      if (a === '::1') return 'loopback';
+      if (/^fe[89ab]/.test(a)) return 'linklocal';
+      if (/^f[cd]/.test(a)) return 'ipv6-lan';
+      return 'ipv6';
+    }
+    return 'unknown';
+  }
+
+  /** 192.168.1.23 → 192.168.1.*；IPv6 只留前两段；mDNS 名 → *.local */
+  function maskAddr(addr) {
+    var a = String(addr || '');
+    if (!a) return '';
+    if (/\.local\.?$/i.test(a)) return '*.local';
+    var p = ipv4(a);
+    if (p) return p[0] + '.' + p[1] + '.' + p[2] + '.*';
+    if (a.indexOf(':') >= 0) return a.split(':').slice(0, 2).join(':') + ':*';
+    return '?';
+  }
+
+  function candInfo(c) {
+    if (!c) return null;
+    var addr = c.address || c.ip || '';
+    return {
+      type: c.candidateType || '?',
+      protocol: String(c.protocol || '').toLowerCase() || null,
+      relayProtocol: c.relayProtocol ? String(c.relayProtocol).toLowerCase() : null,
+      kind: addrKind(addr),
+      net: maskAddr(addr),
+      networkType: c.networkType || null,
+      _subnet: (function () { var p = ipv4(addr); return p ? p[0] + '.' + p[1] + '.' + p[2] : null; })(),
+      _addr: addr
+    };
+  }
+
+  /** 解析 candidate 字符串（a=candidate:... typ host ...）→ {type, protocol, kind, net} */
+  function describeCandidate(cand) {
+    var s = cand && typeof cand === 'object' ? cand.candidate : cand;
+    var parts = String(s || '').replace(/^a=/, '').split(/\s+/);
+    if (parts.length < 8) return null;
+    var typIdx = parts.indexOf('typ');
+    var info = {
+      type: typIdx >= 0 ? parts[typIdx + 1] : '?',
+      protocol: String(parts[2] || '').toLowerCase(),
+      kind: addrKind(parts[4]),
+      net: maskAddr(parts[4])
+    };
+    var tcpIdx = parts.indexOf('tcptype');
+    if (tcpIdx >= 0) info.tcptype = parts[tcpIdx + 1];
+    return info;
+  }
+
+  function candText(c) {
+    if (!c) return '?';
+    var s = c.type + '/' + (c.relayProtocol ? c.relayProtocol : c.protocol || '?');
+    return s + '(' + c.kind + (c.net && c.net !== '?' ? ' ' + c.net : '') + ')';
+  }
+
+  /**
+   * 从 getStats 报告里整理 ICE 状态：选中的候选对、双方候选的类型统计、候选对状态统计，
+   * 以及「双方明明在同一局域网却走了中转」的判断。
+   * 返回 {pair, path, selected:{local, remote, rtt, state}|null, local:[], remote:[], pairs:{state:n}, lan:{...}, lanHint}
+   */
+  function summarizeIce(report) {
+    var pairsById = {};
+    var transport = null;
+    var cands = {};
+    var locals = [];
+    var remotes = [];
+    report.forEach(function (s) {
+      if (s.type === 'candidate-pair') pairsById[s.id] = s;
+      else if (s.type === 'transport') transport = transport || s;
+      else if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
+        cands[s.id] = s;
+        (s.type === 'local-candidate' ? locals : remotes).push(candInfo(s));
+      }
+    });
+    var pair = null;
+    if (transport && transport.selectedCandidatePairId) pair = pairsById[transport.selectedCandidatePairId] || null;
+    if (!pair) {
+      Object.keys(pairsById).forEach(function (k) {
+        var p = pairsById[k];
+        if (!pair && (p.selected || (p.nominated && p.state === 'succeeded'))) pair = p;
+      });
+    }
+    var pairs = {};
+    Object.keys(pairsById).forEach(function (k) {
+      var st = pairsById[k].state || '?';
+      pairs[st] = (pairs[st] || 0) + 1;
+    });
+    var out = { pair: pair, path: null, selected: null, local: locals, remote: remotes, pairs: pairs, lan: null, lanHint: null };
+    if (pair) {
+      var lc = cands[pair.localCandidateId];
+      var rc = cands[pair.remoteCandidateId];
+      out.path = classifyPath(lc, rc);
+      out.selected = {
+        local: candInfo(lc),
+        remote: candInfo(rc),
+        rtt: typeof pair.currentRoundTripTime === 'number' ? Math.round(pair.currentRoundTripTime * 1000) : null,
+        state: pair.state || null
+      };
+    }
+    out.lan = lanInfo(locals, remotes);
+    if (out.path && out.path.relay && (out.lan.sameSubnet || out.lan.sameNat)) {
+      out.lanHint = '局域网直连失败';
+      out.path.lanHint = out.lanHint;
+    }
+    if (out.path) out.path.proxy = out.lan.proxy;
+    return out;
+  }
+
+  /**
+   * 双方是否像在同一局域网：本地与对方的 host 候选在同一 /24 私网网段（sameSubnet），
+   * 或双方 STUN 探到的公网出口地址相同（sameNat，host 地址被 mDNS 隐藏时靠它判断）。
+   * proxy：本机有 198.18/15 的 host 候选（代理软件的 TUN 虚拟网卡）。
+   */
+  function lanInfo(locals, remotes) {
+    var info = { sameSubnet: false, sameNat: false, proxy: false };
+    var localNets = {};
+    var localPub = {};
+    locals.forEach(function (c) {
+      if (c.type === 'host' && c.kind === 'lan' && c._subnet) localNets[c._subnet] = 1;
+      if (c.type === 'host' && c.kind === 'proxy') info.proxy = true;
+      if ((c.type === 'srflx' || c.type === 'prflx') && c.kind === 'public' && c._addr) localPub[c._addr] = 1;
+    });
+    remotes.forEach(function (c) {
+      if (c.type === 'host' && c.kind === 'lan' && c._subnet && localNets[c._subnet]) info.sameSubnet = true;
+      if (c.type === 'srflx' && c.kind === 'public' && c._addr && localPub[c._addr]) info.sameNat = true;
+    });
+    return info;
+  }
+
+  function countTypes(list) {
+    var m = {};
+    list.forEach(function (c) {
+      var k = c.type + '/' + (c.relayProtocol || c.protocol || '?') + (c.kind && c.kind !== 'unknown' ? ':' + c.kind : '');
+      m[k] = (m[k] || 0) + 1;
+    });
+    return Object.keys(m).map(function (k) { return k + (m[k] > 1 ? '×' + m[k] : ''); }).join(' ') || '无';
+  }
+
+  /** 一行日志：选中候选对 + 双方候选统计 + 候选对状态 */
+  function formatIceSummary(sum) {
+    if (!sum) return '无 ICE 统计';
+    var parts = [];
+    if (sum.selected) {
+      parts.push('选中 ' + pathText(sum.path) + '：本地 ' + candText(sum.selected.local) + ' ⇄ 对方 ' + candText(sum.selected.remote) +
+        (sum.selected.rtt != null ? ' RTT ' + sum.selected.rtt + 'ms' : ''));
+    } else {
+      parts.push('尚无选中的候选对');
+    }
+    parts.push('本地候选 ' + countTypes(sum.local));
+    parts.push('对方候选 ' + countTypes(sum.remote));
+    parts.push('候选对 ' + (Object.keys(sum.pairs).map(function (k) { return k + '×' + sum.pairs[k]; }).join(' ') || '无'));
+    if (sum.lan) {
+      var flags = [];
+      if (sum.lan.sameSubnet) flags.push('同一网段');
+      else if (sum.lan.sameNat) flags.push('同一公网出口');
+      if (sum.lan.proxy) flags.push('本机有代理 TUN 网卡');
+      if (flags.length) parts.push(flags.join('，'));
+    }
+    if (sum.lanHint) parts.push('⚠ ' + sum.lanHint);
+    return parts.join('；');
+  }
+
+  /** 选中候选对的指纹（变化时重新记日志） */
+  function selectedKey(sum) {
+    if (!sum || !sum.selected) return '';
+    return candText(sum.selected.local) + '|' + candText(sum.selected.remote);
+  }
+
+  /**
+   * 「局域网直连失败、改走中转」的可读原因。platform 为本机系统（'mac'/'win'/...）。
+   */
+  function lanHintDetail(path, platform) {
+    if (!path || !path.lanHint) return '';
+    var reasons = [];
+    if (platform === 'mac') reasons.push('本机的 PP远程 没有「本地网络」权限（系统设置 › 隐私与安全性 › 本地网络，打开 PP远程 后重新连接）');
+    reasons.push(path.proxy ? '本机开着代理软件的 TUN/增强模式（如 Clash），局域网流量被它接管' : '代理软件（如 Clash 的 TUN/增强模式）接管了局域网流量');
+    reasons.push('对方电脑的防火墙拦截了 PP远程');
+    return '双方在同一局域网，但直连失败，已改走中转服务器（延迟更高、画质受限）。可能原因：\n' +
+      reasons.map(function (r, i) { return (i + 1) + '. ' + r; }).join('\n');
+  }
+
   // ---------------------------------------------------------------- 弱网自适应码率
 
   var ABR = {
@@ -368,6 +615,179 @@
     }
     next.goodSince = null;
     return { state: next, changed: false, action: 'hold' };
+  }
+
+  // ---------------------------------------------------------------- 视频统计日志（每 10 秒一行，排查「卡」用）
+
+  var VIDEO_LOG_INTERVAL = 10000;
+
+  /**
+   * 从 getStats 报告里取视频收发的累计计数。direction: 'outbound'（被控端）/ 'inbound'（控制端）。
+   * 被控端额外取 media-source（采集源实际出了多少帧）——区分「抓屏不出帧」和「编码/网络跟不上」。
+   */
+  function pickVideoStats(report, direction) {
+    var o = { ts: 0, has: false };
+    var transport = null;
+    var pairs = {};
+    var sources = {};
+    var srcId = null;
+    report.forEach(function (s) {
+      var video = s.kind === 'video' || s.mediaType === 'video';
+      if (direction === 'outbound' && s.type === 'outbound-rtp' && video) {
+        srcId = s.mediaSourceId || null;
+        o.has = true;
+        o.ts = s.timestamp;
+        o.frames = s.framesEncoded || 0;
+        o.bytes = s.bytesSent || 0;
+        o.width = s.frameWidth || 0;
+        o.height = s.frameHeight || 0;
+        o.limit = s.qualityLimitationReason || '';
+        o.limitDur = s.qualityLimitationDurations || null;
+        o.target = s.targetBitrate || 0;
+        o.impl = s.encoderImplementation || '';
+        o.keyFrames = s.keyFramesEncoded || 0;
+        o.pli = s.pliCount || 0;
+      } else if (direction === 'outbound' && s.type === 'media-source' && video) {
+        sources[s.id] = s;
+      } else if (direction === 'inbound' && s.type === 'inbound-rtp' && video) {
+        o.has = true;
+        o.ts = s.timestamp;
+        o.frames = s.framesDecoded || 0;
+        o.recvFrames = s.framesReceived || 0;
+        o.dropped = s.framesDropped || 0;
+        o.bytes = s.bytesReceived || 0;
+        o.width = s.frameWidth || 0;
+        o.height = s.frameHeight || 0;
+        o.freezes = s.freezeCount || 0;
+        o.freezeDur = s.totalFreezesDuration || 0;
+        o.lost = s.packetsLost || 0;
+        o.jitter = typeof s.jitter === 'number' ? Math.round(s.jitter * 1000) : null;
+        o.impl = s.decoderImplementation || '';
+      } else if (s.type === 'transport') {
+        transport = transport || s;
+      } else if (s.type === 'candidate-pair') {
+        pairs[s.id] = s;
+      }
+    });
+    // 采集源：取发送端当前在用的那个（mediaSourceId）；replaceTrack（切换显示器 / 改分辨率后重新抓屏）后
+    // 会换成新的 media-source，帧数从 0 重新累计，formatVideoLog 据 capId 判断换没换源
+    var src = (srcId && sources[srcId]) || null;
+    if (!src) Object.keys(sources).forEach(function (k) { src = sources[k]; });
+    if (src) {
+      o.capId = src.id || '';
+      o.capFrames = src.frames || 0;
+      o.capWidth = src.width || 0;
+      o.capHeight = src.height || 0;
+    }
+    var pair = transport && transport.selectedCandidatePairId ? pairs[transport.selectedCandidatePairId] : null;
+    if (pair && typeof pair.availableOutgoingBitrate === 'number') o.avail = pair.availableOutgoingBitrate;
+    return o;
+  }
+
+  function perSec(cur, prev, key, dt) {
+    var d = (Number(cur[key]) || 0) - (Number(prev[key]) || 0);
+    return dt > 0 && d > 0 ? d / dt : 0;
+  }
+
+  /**
+   * 两次 pickVideoStats 之间的一行日志。extra: {cursor: 次数}（这段时间收发的远端光标位置更新数）。
+   * 例（被控端）：采集 30fps 编码 30fps 发送 1.2 Mbps 目标 4.8 Mbps 可用 5.6 Mbps 1920×1080 受限 none
+   */
+  function formatVideoLog(prev, cur, direction, extra) {
+    if (!cur || !cur.has) return '无视频统计';
+    var dt = prev && prev.has && cur.ts > prev.ts ? (cur.ts - prev.ts) / 1000 : 0;
+    var p = prev && prev.has ? prev : cur;
+    var parts = [];
+    var size = cur.width && cur.height ? cur.width + '×' + cur.height : '--';
+    if (direction === 'outbound') {
+      if (cur.capFrames != null) {
+        var capSize = cur.capWidth ? '(' + cur.capWidth + '×' + cur.capHeight + ')' : '';
+        if (p !== cur && p.capId !== cur.capId) {
+          // 这段时间里重新抓过屏：新采集源的帧数从 0 算起，没法和上次相减，别记成「采集 0fps」误导排查
+          parts.push('采集 --fps' + capSize + '（期间重新抓屏）');
+        } else {
+          parts.push('采集 ' + perSec(cur, p, 'capFrames', dt).toFixed(1) + 'fps' + capSize);
+        }
+      }
+      parts.push('编码 ' + perSec(cur, p, 'frames', dt).toFixed(1) + 'fps');
+      parts.push('发送 ' + formatBitrate(perSec(cur, p, 'bytes', dt) * 8));
+      if (cur.target) parts.push('目标 ' + formatBitrate(cur.target));
+      if (cur.avail) parts.push('可用带宽 ' + formatBitrate(cur.avail));
+      parts.push(size);
+      var lim = '受限 ' + (cur.limit || '?');
+      if (cur.limitDur && p.limitDur && dt) {
+        var busy = ['cpu', 'bandwidth', 'other'].map(function (k) {
+          var d = (cur.limitDur[k] || 0) - (p.limitDur[k] || 0);
+          return d > 0.05 ? k + ' ' + d.toFixed(1) + 's' : '';
+        }).filter(Boolean);
+        if (busy.length) lim += '（' + busy.join(' ') + '）';
+      }
+      parts.push(lim);
+      var kf = (cur.keyFrames || 0) - (p.keyFrames || 0);
+      var pli = (cur.pli || 0) - (p.pli || 0);
+      if (kf > 0 || pli > 0) parts.push('关键帧 +' + kf + ' PLI +' + pli);
+    } else {
+      parts.push('接收 ' + perSec(cur, p, 'recvFrames', dt).toFixed(1) + 'fps');
+      parts.push('解码 ' + perSec(cur, p, 'frames', dt).toFixed(1) + 'fps');
+      parts.push('码率 ' + formatBitrate(perSec(cur, p, 'bytes', dt) * 8));
+      parts.push(size);
+      var dropped = (cur.dropped || 0) - (p.dropped || 0);
+      if (dropped > 0) parts.push('丢弃 ' + dropped + ' 帧');
+      var fz = (cur.freezes || 0) - (p.freezes || 0);
+      if (fz > 0) parts.push('卡顿 ' + fz + ' 次 ' + Math.max(0, (cur.freezeDur || 0) - (p.freezeDur || 0)).toFixed(1) + 's');
+      var lost = (cur.lost || 0) - (p.lost || 0);
+      if (lost > 0) parts.push('丢包 ' + lost);
+      if (cur.jitter != null) parts.push('抖动 ' + cur.jitter + 'ms');
+    }
+    if (extra && typeof extra.cursor === 'number' && dt) parts.push('光标 ' + (extra.cursor / dt).toFixed(1) + '次/s');
+    if (cur.impl) parts.push(cur.impl);
+    return parts.join(' ');
+  }
+
+  // ---------------------------------------------------------------- 远端光标
+
+  /**
+   * mapToVideo 的反向：远端显示器 0..1 坐标 → 相对 video 元素左上角的像素位置（object-fit: contain）。
+   * rect 只用 width/height。无法换算时返回 null。
+   */
+  function videoToElement(x, y, rect, vw, vh) {
+    if (!vw || !vh || !rect || !rect.width || !rect.height || !isFinite(x) || !isFinite(y)) return null;
+    var scale = Math.min(rect.width / vw, rect.height / vh);
+    var cw = vw * scale;
+    var ch = vh * scale;
+    return { left: (rect.width - cw) / 2 + x * cw, top: (rect.height - ch) / 2 + y * ch };
+  }
+
+  /** 光标位置是否明显变化（0..1 坐标，阈值约万分之五，2560 宽时约 1 像素） */
+  function cursorMoved(a, b) {
+    if (!a || !b) return a !== b;
+    return Math.abs(a.x - b.x) > 0.0005 || Math.abs(a.y - b.y) > 0.0005;
+  }
+
+  // ---- 指针（光标） ----
+  // 控制端两种显示方式：
+  //   remote：画面上不显示本机指针，只看对方画面里的指针（一个指针，形状就是对方的真实形状，但要等画面回来才动）；
+  //   local ：显示本机指针（立即响应），形状跟随对方当前的指针形状；对方画面里的指针会稍晚跟上（看到两个指针）。
+  // 被控端抓屏画面里本来就带系统指针（Chromium 抓屏一定会把指针画进去，见 docs/field-notes.md），去不掉，
+  // 所以默认 remote；被控端声明画面里没有指针（cur-caps inFrame:false）时只能用 local。
+  var CURSOR_MODES = { remote: '只显示对方的指针', local: '显示本机指针' };
+  var CURSOR_MODE_DEFAULT = 'remote';
+  function isCursorMode(v) { return v === 'remote' || v === 'local'; }
+  /** 实际是否隐藏本机指针：mode 为用户选择，inFrame 为对方画面里是否带指针（未知时按带指针算） */
+  function hideLocalPointer(mode, inFrame) {
+    return (isCursorMode(mode) ? mode : CURSOR_MODE_DEFAULT) === 'remote' && inFrame !== false;
+  }
+  // 被控端报的指针形状 → CSS cursor（未知形状按箭头）
+  var CURSOR_CSS = {
+    arrow: 'default', text: 'text', vtext: 'vertical-text', hand: 'pointer', wait: 'wait', progress: 'progress',
+    crosshair: 'crosshair', move: 'move', 'ew-resize': 'ew-resize', 'ns-resize': 'ns-resize',
+    'nwse-resize': 'nwse-resize', 'nesw-resize': 'nesw-resize', 'not-allowed': 'not-allowed', help: 'help', none: 'none'
+  };
+  function cursorCss(shape) {
+    return (typeof shape === 'string' && Object.prototype.hasOwnProperty.call(CURSOR_CSS, shape)) ? CURSOR_CSS[shape] : 'default';
+  }
+  function isCursorShape(shape) {
+    return typeof shape === 'string' && Object.prototype.hasOwnProperty.call(CURSOR_CSS, shape);
   }
 
   function formatBitrate(bps) {
@@ -445,8 +865,27 @@
     return { x: x, y: y, inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
   }
 
+  /** 一句话版本（弹出提示用，单行） */
+  function lanHintShort(path, platform) {
+    if (!path || !path.lanHint) return '';
+    return '双方在同一局域网，但直连失败，已改走中转（延迟更高）。' + (platform === 'mac' ?
+      '请在「系统设置 › 隐私与安全性 › 本地网络」里打开 PP远程，或关闭代理软件的 TUN 模式后重新连接' :
+      '可能是代理软件（TUN 模式）或防火墙拦截了局域网连接');
+  }
+
   var api = Object.freeze({
     mapToVideo: mapToVideo,
+    videoToElement: videoToElement,
+    cursorMoved: cursorMoved,
+    CURSOR_MODES: CURSOR_MODES,
+    CURSOR_MODE_DEFAULT: CURSOR_MODE_DEFAULT,
+    isCursorMode: isCursorMode,
+    hideLocalPointer: hideLocalPointer,
+    cursorCss: cursorCss,
+    isCursorShape: isCursorShape,
+    VIDEO_LOG_INTERVAL: VIDEO_LOG_INTERVAL,
+    pickVideoStats: pickVideoStats,
+    formatVideoLog: formatVideoLog,
     CHUNK_SIZE: CHUNK_SIZE,
     HIGH_WATER: HIGH_WATER,
     LOW_WATER: LOW_WATER,
@@ -455,6 +894,10 @@
     setFilePaused: setFilePaused,
     QUALITY: QUALITY,
     isQuality: isQuality,
+    CLARITY: CLARITY,
+    isClarity: isClarity,
+    encodeScale: encodeScale,
+    pickMatch: pickMatch,
     formatId: formatId,
     getQuery: getQuery,
     uuid: uuid,
@@ -467,6 +910,14 @@
     createStatsSampler: createStatsSampler,
     classifyPath: classifyPath,
     pathText: pathText,
+    addrKind: addrKind,
+    maskAddr: maskAddr,
+    describeCandidate: describeCandidate,
+    summarizeIce: summarizeIce,
+    formatIceSummary: formatIceSummary,
+    selectedKey: selectedKey,
+    lanHintDetail: lanHintDetail,
+    lanHintShort: lanHintShort,
     ABR: ABR,
     computeLossRate: computeLossRate,
     createAbrState: createAbrState,

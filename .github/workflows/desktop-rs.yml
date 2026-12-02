@@ -6,9 +6,11 @@ on:
     branches: [feat/rust]
     paths:
       - 'desktop/**'
-      - 'src/renderer/**'
-      - 'src/main/auth.js'
+      - 'src/**'
       - 'server/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'LICENSE'
       - '.github/workflows/desktop-rs.yml'
   workflow_dispatch:
 
@@ -26,7 +28,7 @@ defaults:
 
 jobs:
   vectors:
-    name: 测试向量 / 界面同步检查
+    name: 测试向量 / 界面同步 / 依赖许可检查
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +43,8 @@ jobs:
         run: node scripts/sync-ui.mjs --check
       - name: Rust 工具链（版本由 desktop/rust-toolchain.toml 决定）
         run: rustup show
+      - name: 依赖许可检查（全部平台的依赖都须与 AGPL-3.0-only 兼容）
+        run: node scripts/check-licenses.mjs --list
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
@@ -118,6 +122,8 @@ jobs:
         run: SKIP_BUILD=1 E2E_MIN_FPS=8 node tests/electron-to-rs.mjs
       - name: Rust 控制端 → Electron 被控端（画面、输入、剪贴板、文件）
         run: SKIP_BUILD=1 node tests/rs-to-electron.mjs
+      - name: 健壮性（模拟出错只结束本会话、主线程卡住时注入照常、反复断开后资源回到基线）
+        run: SKIP_BUILD=1 node tests/robustness.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -152,6 +158,8 @@ jobs:
         run: cargo run -q -p ppdesk-media --example probe 3
       - name: Electron 控制端 → Rust 被控端
         run: node tests/electron-to-rs.mjs
+      - name: 健壮性（模拟出错、主线程卡住、反复断开）
+        run: SKIP_BUILD=1 node tests/robustness.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:

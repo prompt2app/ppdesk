@@ -98,7 +98,7 @@ struct Shared {
 
 impl Shared {
     fn set_online(&self, online: bool, error: Option<String>) {
-        let mut e = self.error.lock().unwrap();
+        let mut e = self.error.lock().unwrap_or_else(|p| p.into_inner());
         let changed = self.online.load(Ordering::SeqCst) != online || *e != error;
         self.online.store(online, Ordering::SeqCst);
         *e = error.clone();
@@ -109,7 +109,7 @@ impl Shared {
     }
 
     fn send(&self, msg: &Value) -> bool {
-        let guard = self.tx.lock().unwrap();
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
         let Some(tx) = guard.as_ref() else { return false };
         let text = msg.to_string();
         if text.len() > MAX_MSG {
@@ -167,11 +167,11 @@ impl SignalClient {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.shared.error.lock().unwrap().clone()
+        self.shared.error.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn ice_servers(&self) -> Value {
-        self.shared.ice_servers.lock().unwrap().clone()
+        self.shared.ice_servers.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -214,7 +214,7 @@ async fn run(shared: Arc<Shared>, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
             }
         }
         let outcome = connect_once(&shared, &mut cmd_rx, &mut backoff_ms, &mut ice_task).await;
-        *shared.tx.lock().unwrap() = None;
+        *shared.tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(t) = ice_task.take() {
             t.abort();
         }
@@ -235,7 +235,7 @@ async fn run(shared: Arc<Shared>, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                 continue;
             }
             Outcome::Reconnect => {
-                let err = shared.error.lock().unwrap().clone();
+                let err = shared.error.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 shared.set_online(false, err);
             }
         }
@@ -280,14 +280,15 @@ async fn connect_once(
         Err(_) => {
             log::warn!("[signaling] 连接超时 {url}");
             if !shared.online.load(Ordering::SeqCst) {
-                *shared.error.lock().unwrap() = Some("无法连接信令服务器".into());
+                *shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some("无法连接信令服务器".into());
             }
             return Outcome::Reconnect;
         }
         Ok(Err(e)) => {
             let invalid = matches!(e, tokio_tungstenite::tungstenite::Error::Url(_));
             log::warn!("[signaling] 连接失败 {url} {e}");
-            *shared.error.lock().unwrap() = Some(if invalid { "服务器地址无效" } else { "无法连接信令服务器" }.into());
+            *shared.error.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(if invalid { "服务器地址无效" } else { "无法连接信令服务器" }.into());
             return Outcome::Reconnect;
         }
         Ok(Ok((ws, _))) => ws,
@@ -295,7 +296,7 @@ async fn connect_once(
     log::info!("[signaling] 已连接 {url}");
     let (mut sink, mut stream) = ws.split();
     let (tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-    *shared.tx.lock().unwrap() = Some(tx);
+    *shared.tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     let mut last_msg = Instant::now();
     shared.send(&register_message(&(shared.get_info)()));
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -321,7 +322,7 @@ async fn connect_once(
                 let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
                 if !msg.get("type").map(|t| t.is_string()).unwrap_or(false) { continue; }
                 last_msg = Instant::now();
-                match msg["type"].as_str().unwrap() {
+                match msg["type"].as_str().unwrap_or("") {
                     "registered" => {
                         let (Some(id), Some(key)) = (msg["deviceId"].as_str(), msg["deviceKey"].as_str()) else { continue };
                         set_ice(shared, &msg, ice_task);
@@ -349,7 +350,7 @@ async fn connect_once(
             _ = ping.tick() => {
                 if last_msg.elapsed() > PONG_TIMEOUT {
                     log::warn!("[signaling] 心跳超时，重连");
-                    *shared.tx.lock().unwrap() = None;
+                    *shared.tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     shared.set_online(false, None);
                     let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
                     return Outcome::Reconnect;
@@ -374,7 +375,7 @@ async fn connect_once(
 /// 保存服务器下发的 iceServers（最多 16 条）；带 iceTtl 时在过半时续期
 fn set_ice(shared: &Arc<Shared>, msg: &Value, ice_task: &mut Option<tokio::task::JoinHandle<()>>) {
     let Some(list) = msg["iceServers"].as_array() else { return };
-    *shared.ice_servers.lock().unwrap() = Value::Array(list.iter().take(16).cloned().collect());
+    *shared.ice_servers.lock().unwrap_or_else(|p| p.into_inner()) = Value::Array(list.iter().take(16).cloned().collect());
     if let Some(t) = ice_task.take() {
         t.abort();
     }

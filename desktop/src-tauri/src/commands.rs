@@ -361,7 +361,7 @@ fn log_page(w: WebviewWindow, lim: State<PageLogLimiter>, level: Option<Value>, 
     let Some(r) = role(&w) else { return };
     let sec = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     {
-        let mut m = lim.0.lock().unwrap();
+        let mut m = lim.0.lock().unwrap_or_else(|p| p.into_inner());
         let e = m.entry(w.label().to_string()).or_insert((sec, 0));
         if e.0 != sec {
             *e = (sec, 0);

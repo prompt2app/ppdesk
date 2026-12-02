@@ -14,6 +14,10 @@ objc2-core-foundation = "=0.3.2"
 objc2-core-media = "=0.3.2"
 objc2-core-video = "=0.3.2"
 objc2-video-toolbox = "=0.3.2"
+# 光标形状（NSCursor.currentSystemCursor 与标准光标比对）；exception：ObjC 异常转成可处理的错误
+objc2 = { version = "=0.6.5", features = ["exception"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSData", "NSGeometry"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSCursor", "NSImage"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.101.0", features = [

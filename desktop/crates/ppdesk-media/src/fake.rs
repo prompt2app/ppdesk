@@ -2,11 +2,13 @@
 //! 画渐变背景、网格、移动方块、时间文字、四角黄色标记（与 Electron 版 host.js 的假画面同构），
 //! 另在顶部画一行 64 位「时间条码」（被控端系统时间毫秒数，大端，每位 16×16 黑白块），供延迟测量。
 //! 测试画面也走真实编码器，所以测试模式同样覆盖编码和发送。
+//! 默认不画光标（与真实抓屏一致，cur-caps inFrame:false）；[`crate::cursor::set_fake_in_frame`] 打开后在
+//! [`crate::cursor::fake_position`] 处画一个箭头（覆盖 inFrame:true 的分支）。
 
 use crate::nv12::{rgb_to_yuv, Canvas};
 use crate::{CaptureParams, CaptureStream, DisplayInfo, Frame, FrameData, FrameSink, Rect};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FAKE_W: u32 = 1280;
@@ -52,6 +54,7 @@ pub struct FakeScreen {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     size: (u32, u32),
+    failed: Arc<Mutex<Option<String>>>,
 }
 
 impl FakeScreen {
@@ -62,14 +65,28 @@ impl FakeScreen {
         let size = crate::scaled_size(display.width, display.height, params.max_width);
         let label = format!("PPDESK RUST {} {}X{}", display.id.to_uppercase().replace('-', " "), display.width, display.height);
         let fps = params.fps.clamp(1, 60);
-        let thread = std::thread::Builder::new().name("ppdesk-fake-screen".into()).spawn(move || run(st, sink, fps, size, &label)).ok();
-        FakeScreen { stop, thread, size }
+        let id = display.id.clone();
+        let failed = Arc::new(Mutex::new(None));
+        let fl = failed.clone();
+        let thread = std::thread::Builder::new()
+            .name("ppdesk-fake-screen".into())
+            .spawn(move || {
+                if let Err(e) = crate::catch_panic("抓屏线程", || run(st, sink, fps, size, &label, &id)) {
+                    *fl.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                }
+            })
+            .ok();
+        FakeScreen { stop, thread, size, failed }
     }
 }
 
 impl CaptureStream for FakeScreen {
     fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -82,7 +99,7 @@ impl Drop for FakeScreen {
     }
 }
 
-fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, size: (u32, u32), label: &str) {
+fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, size: (u32, u32), label: &str, display_id: &str) {
     let (w, h) = (size.0 as usize, size.1 as usize);
     let bg = background(w, h);
     let start = Instant::now();
@@ -92,6 +109,11 @@ fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, size: (u32, u32), label
         let mut buf = bg.clone();
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         draw(&mut buf, w, h, start.elapsed().as_secs_f64(), now_ms, label);
+        if crate::cursor::fake_in_frame() {
+            if let Some((x, y)) = crate::cursor::fake_position(display_id) {
+                draw_arrow(&mut Canvas::new(&mut buf, w, h), (x * w as f64) as i64, (y * h as f64) as i64);
+            }
+        }
         sink(Frame { width: size.0, height: size.1, ts: Instant::now(), data: FrameData::Nv12(Arc::new(buf)) });
         next += interval;
         let now = Instant::now();
@@ -150,6 +172,17 @@ fn draw(buf: &mut [u8], w: usize, h: usize, t: f64, now_ms: u64, label: &str) {
         c.fill_rect(x, y, m, m, (0xff, 0xcc, 0x00));
     }
     draw_barcode(&mut c, now_ms);
+}
+
+/// 画一个 12×18 的箭头光标（黑边白芯），尖端在 (x, y)
+fn draw_arrow(c: &mut Canvas, x: i64, y: i64) {
+    for row in 0..18i64 {
+        let len = (row * 2 / 3 + 1).min(12);
+        c.fill_rect(x, y + row, len, 1, (0, 0, 0));
+        if row > 1 && len > 2 {
+            c.fill_rect(x + 1, y + row, len - 2, 1, (255, 255, 255));
+        }
+    }
 }
 
 /// 顶部时间条码：64 位大端，1 = 白块，0 = 黑块

@@ -5,6 +5,8 @@
 //       ctrl 双向 ping/pong；测试画面顶部的时间条码 → 端到端延迟；
 //       多显示器（PPDESK_FAKE_SCREEN=2：fake-1 1280×720 + fake-2 1920×1080）列表与切换；
 //       画质档位（smooth 限宽 1280 / hd 不限）→ 分辨率、码率变化且画面不中断；
+//       指针（SPEC-RS §18.9）：被控端 cur-caps inFrame:false → 控制端显示本机指针、「只显示对方指针」不可选，
+//       本机指针形状跟随被控端光标形状（测试画面按位置给出 text / move / arrow）；鼠标移动走 input 通道（带序号 q）；
 //       控制端断开后被控端会话结束；PPDESK_FAKE_LOSS=15 模拟丢包 → 被控端自动降码率并通知控制端（「自动降码率」标记）。
 // 运行：node desktop/tests/electron-to-rs.mjs（先 npm ci、npm ci --prefix server；脚本会自动 cargo build --features dev-flags）
 // 只停自己启动的进程（按 PID）。端口被占用时设 E2E_PORT=8878。
@@ -419,6 +421,37 @@ async function main() {
   assert(Array.isArray(combo.mapped) && combo.mapped.every((m) => typeof m === 'string'), '组合键每个键都能映射：' + JSON.stringify(combo));
   log(`  输入事件 ${evts.length} 条；中心 → (${centre.px},${centre.py})；组合键 ${combo.keys.join('+')} → ${combo.mapped.join('+')}`);
 
+  stepLog('指针：画面不带光标（cur-caps inFrame:false），本机指针形状跟随被控端（cur 消息），移动走 input 通道');
+  const caps = await viewer.evaluate(() => ({
+    hidden: document.body.classList.contains('pointer-hidden'),
+    remoteDisabled: document.querySelector('[data-cursor-mode="remote"]')?.disabled,
+    note: document.getElementById('cursor-note')?.textContent || '',
+  }));
+  assert(!caps.hidden && caps.remoteDisabled === true, '画面里没有指针时应显示本机指针、「只显示对方指针」不可选：' + JSON.stringify(caps));
+  // 测试画面的光标形状（ppdesk-media cursor::fake_shape）：画面中间的「窗口」里是 text、窗口标题栏是 move、窗口外是 arrow
+  const shapes = [];
+  for (const [fx, fy, css] of [[0.5, 0.5, 'text'], [0.1, 0.5, 'default'], [0.5, 0.28, 'move'], [0.5, 0.6, 'text']]) {
+    await viewer.evaluate(([x, y]) => {
+      const v = document.getElementById('video');
+      const r = v.getBoundingClientRect();
+      // object-fit: contain 的画面区域
+      const k = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+      const w = v.videoWidth * k;
+      const h = v.videoHeight * k;
+      const cx = r.left + (r.width - w) / 2 + w * x;
+      const cy = r.top + (r.height - h) / 2 + h * y;
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
+    }, [fx, fy]);
+    const got = await waitFor(async () => {
+      const c = await viewer.evaluate(() => document.getElementById('video').style.cursor);
+      return c === css ? c : null;
+    }, `移到画面 (${fx},${fy}) 后本机指针形状为 ${css}`, 5000).catch(async (e) => {
+      throw new Error(`${e.message}；实际 ${await viewer.evaluate(() => document.getElementById('video').style.cursor)}`);
+    });
+    shapes.push(got);
+  }
+  log(`  本机指针形状依次：${shapes.join(' → ')}；${caps.note}`);
+
   stepLog('剪贴板：Electron 控制端 → Rust 被控端（含 150KB 大文本，验证 SCTP 消息上限）');
   const clipA = '控制端剪贴板 ' + crypto.randomBytes(4).toString('hex');
   await el.app.evaluate((_e, t) => {
@@ -511,6 +544,11 @@ async function main() {
   const m = rustLog().match(/会话清理 .*：抓屏 (\d+) 帧，编码 (\d+) 帧（关键帧 (\d+)），发送 (\d+) 帧/);
   assert(m, 'Rust 日志：会话清理统计');
   log(`  被控端统计：抓屏 ${m[1]} 编码 ${m[2]} 关键帧 ${m[3]} 发送 ${m[4]}`);
+  const mm = rustLog().match(/鼠标移动：input 通道 (\d+) 条，ctrl (\d+) 条，迟到丢弃 (\d+) 条/);
+  assert(mm && Number(mm[1]) > 0, '鼠标移动应经 input 通道到达：' + (mm && mm[0]));
+  const cur = rustLog().match(/光标更新 (\d+) 次/);
+  assert(cur && Number(cur[1]) >= 4, '被控端应发出光标更新：' + (cur && cur[0]));
+  log(`  ${mm[0]}；${cur[0]}`);
 
   stepLog('弱网自适应码率：重启被控端并模拟 15% 丢包 → 自动降码率，控制端显示「自动降码率」');
   await stopRust();

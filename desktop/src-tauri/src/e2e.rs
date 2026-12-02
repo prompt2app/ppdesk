@@ -3,6 +3,8 @@
 //! - `<dir>/cmd.jsonl`：测试脚本追加 `{"id":1,"window":"main"|"viewer"|<label>,"js":"<async 函数体>"}`，
 //!   这里每 100ms 读一次新行，在对应窗口里执行（`"viewer"` 指最近打开的控制端窗口；带 `"focus":true` 时先把窗口提到前台），
 //!   结果经 `e2e_result` 命令追加到 `<dir>/result.jsonl`：`{"id":1,"ok":true,"value":...}` / `{"id":1,"ok":false,"error":"..."}`。
+//! - `{"id":2,"blockMainMs":3000}`：让主线程（窗口和事件循环所在的 UI 线程）卡住这么久，模拟远程拖被控端自己窗口标题栏时的模态循环，
+//!   验证注入、光标、心跳不依赖主线程（test/e2e/input-block.mjs 的 Rust 版，desktop/tests/robustness.mjs）。
 //! - 剪贴板打桩：读 `<dir>/clipboard.txt`（不存在为空），写追加到 `<dir>/clipboard-writes.jsonl`，
 //!   测试不碰用户真实的系统剪贴板。
 //! - AppState 变化时写 `<dir>/state.json`（在 ppdesk-core 的运行时里）。
@@ -90,6 +92,16 @@ pub fn start(app: AppHandle) {
 
 fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
     let id = cmd["id"].clone();
+    if let Some(ms) = cmd["blockMainMs"].as_u64() {
+        let ms = ms.min(10_000);
+        let r = app.run_on_main_thread(move || {
+            log::info!("[e2e] 主线程阻塞 {ms}ms 开始");
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            log::info!("[e2e] 主线程阻塞结束");
+        });
+        append_line("result.jsonl", &json!({"id": id, "ok": r.is_ok(), "value": ms}));
+        return;
+    }
     let target = cmd["window"].as_str().unwrap_or("main");
     let label = if target == "viewer" { viewers.last().cloned() } else { Some(target.to_string()) };
     let Some(w) = label.and_then(|l| app.get_webview_window(&l)) else {

@@ -1,6 +1,10 @@
 //! PP远程被控端键鼠注入（SPEC-RS §8）：移植 Electron 版 `src/main/input.js`。
 //!
-//! - 每个被控会话一个 [`InputSession`]（独立线程串行注入，连续的鼠标移动只取最后一个）；
+//! - 每个被控会话一个 [`InputSession`]（独立线程「ppdesk-input」串行注入，连续的鼠标移动只取最后一个）。
+//!   **注入绝不放在拥有窗口的 UI 线程**：远程点到被控端自己窗口的标题栏 / 边框时，系统在拥有窗口的线程里进入模态循环、
+//!   一直等鼠标抬起，注入线程若就是它就会「自己等自己」卡死（Electron 版 0.1.7 的真机问题，docs/field-notes.md）。
+//!   注入线程不创建窗口，所以主线程卡在模态循环里时「抬起」照常注入，模态循环随即结束；
+//!   单个事件注入出错（panic）只丢弃该事件并提示一次，线程继续服务；
 //!   记录按下的键和鼠标键，`release-all` / 会话结束时全部抬起，避免「粘键」。
 //! - 后端：mac CGEvent（kCGHIDEventTap，按物理键码）、Windows SendInput；
 //!   `PPDESK_FAKE_INPUT` 时不注入，写 `<userData>/input-log.jsonl`（字段与 Electron 版完全相同）。
@@ -173,7 +177,12 @@ pub struct InputConfig {
     pub host_platform: String,
     /// 测试模式：不注入，写这个文件（`<userData>/input-log.jsonl`）
     pub fake_log: Option<PathBuf>,
+    /// 测试用（PPDESK_FAKE_PANIC=input）：处理第一个鼠标按下时故意 panic，验证出错只丢弃该事件
+    pub fake_panic: bool,
 }
+
+/// 注入出错时给控制端的提示（只提示一次）
+pub const PANIC_TOAST: &str = "被控端注入键盘鼠标时出错，已忽略这次操作";
 
 /// 系统注入后端（在输入线程里创建和使用）
 pub(crate) trait Backend {
@@ -236,6 +245,8 @@ struct State {
     keys: Vec<(String, keymap::Key)>,
     buttons: Vec<u8>,
     warned: Vec<&'static str>,
+    /// PPDESK_FAKE_PANIC=input 已触发过
+    panicked: bool,
 }
 
 /// 数字按 JS JSON.stringify 的样子写：整数不带 .0（日志与 Electron 版逐字段一致）
@@ -267,8 +278,12 @@ fn make_backend(host_platform: &str) -> Result<Box<dyn Backend>, String> {
     }
 }
 
+fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "未知错误".into())
+}
+
 fn run(cfg: InputConfig, toast: ToastFn, rx: mpsc::Receiver<Msg>) {
-    let mut st = State { cfg, toast, backend: None, log: None, keys: vec![], buttons: vec![], warned: vec![] };
+    let mut st = State { cfg, toast, backend: None, log: None, keys: vec![], buttons: vec![], warned: vec![], panicked: false };
     if let Some(p) = st.cfg.fake_log.clone() {
         match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
             Ok(f) => st.log = Some(f),
@@ -302,11 +317,18 @@ fn run(cfg: InputConfig, toast: ToastFn, rx: mpsc::Receiver<Msg>) {
                 if matches!(evt, InputEvent::Move { .. }) && matches!(queue.front(), Some(Msg::Event(InputEvent::Move { .. }, ..))) {
                     continue;
                 }
-                st.handle(evt, &from, &target);
+                let kind = evt.kind();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.handle(evt, &from, &target)));
+                if let Err(p) = r {
+                    log::error!("[input] 注入 {kind} 出错，已丢弃该事件：{}", panic_message(p.as_ref()));
+                    st.warn_once("panic", PANIC_TOAST.into());
+                }
             }
         }
     }
-    st.release_all();
+    if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.release_all())) {
+        log::error!("[input] 会话结束时抬起按键出错：{}", panic_message(p.as_ref()));
+    }
 }
 
 impl State {
@@ -349,20 +371,31 @@ impl State {
         if let InputEvent::ReleaseAll = evt {
             return self.release_all();
         }
+        if self.cfg.fake_panic && !self.panicked && matches!(evt, InputEvent::Button { down: true, .. }) {
+            self.panicked = true;
+            panic!("PPDESK_FAKE_PANIC=input：模拟注入出错");
+        }
         if self.log.is_some() {
             return self.handle_fake(evt, from, target);
         }
-        if self.backend.is_none() {
-            return;
+        // 注入时把后端拿出来（借用规则）；出错也要放回去，否则之后的事件都注入不了
+        let Some(mut be) = self.backend.take() else { return };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inject(be.as_mut(), evt, from, target)));
+        self.backend = Some(be);
+        if let Err(p) = r {
+            std::panic::resume_unwind(p);
         }
-        if let Some(w) = self.backend.as_mut().and_then(|b| b.check()) {
+    }
+
+    fn inject(&mut self, be: &mut dyn Backend, evt: InputEvent, from: &str, target: &Target) {
+        if let Some(w) = be.check() {
             self.warn_once("ax", w);
         }
         let host = self.cfg.host_platform.clone();
         match evt {
             InputEvent::Move { x, y } => {
                 let (px, py) = map_point(&target.bounds, x, y);
-                self.backend.as_mut().unwrap().move_to(px, py);
+                be.move_to(px, py);
             }
             InputEvent::Button { down, b, n } => {
                 if down {
@@ -372,12 +405,12 @@ impl State {
                 } else {
                     self.buttons.retain(|x| *x != b);
                 }
-                self.backend.as_mut().unwrap().button(b, down, n.unwrap_or(1));
+                be.button(b, down, n.unwrap_or(1));
             }
             InputEvent::Wheel { dx, dy } => {
                 let ax = scroll_amount(dx, &host) * dx.signum() as i32;
                 let ay = scroll_amount(dy, &host) * dy.signum() as i32;
-                self.backend.as_mut().unwrap().wheel(ax, ay);
+                be.wheel(ax, ay);
             }
             InputEvent::Key { down, code, .. } => {
                 let Some((code, k)) = self.resolve(&code, from) else { return };
@@ -388,11 +421,10 @@ impl State {
                 } else {
                     self.keys.retain(|(c, _)| *c != code);
                 }
-                self.backend.as_mut().unwrap().key(&k, down);
+                be.key(&k, down);
             }
             InputEvent::Combo { keys } => {
                 let ks: Vec<keymap::Key> = keys.iter().filter_map(|c| self.resolve(c, from)).map(|x| x.1).collect();
-                let be = self.backend.as_mut().unwrap();
                 for k in &ks {
                     be.key(k, true);
                 }
@@ -535,7 +567,7 @@ mod tests {
         let toasts: Arc<Mutex<Vec<String>>> = Arc::default();
         let t2 = toasts.clone();
         let s = InputSession::new(
-            InputConfig { conn_id: "c1".into(), host_platform: "win".into(), fake_log: Some(file.clone()) },
+            InputConfig { conn_id: "c1".into(), host_platform: "win".into(), fake_log: Some(file.clone()), fake_panic: false },
             Arc::new(move |m| t2.lock().unwrap().push(m)),
         );
         let target = Target { display_id: "fake-1".into(), bounds: Bounds { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 } };
@@ -575,6 +607,35 @@ mod tests {
         // 第二次 release-all（会话结束）什么都没按
         assert_eq!(lines[10]["keys"], json!([]));
         assert_eq!(toasts.lock().unwrap().as_slice(), ["Windows 不允许程序模拟 Ctrl+Alt+Del，已忽略"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panic_in_injection_drops_only_that_event() {
+        let dir = std::env::temp_dir().join(format!("ppdesk-input-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("input-log.jsonl");
+        let _ = std::fs::remove_file(&file);
+        let toasts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let t2 = toasts.clone();
+        let s = InputSession::new(
+            InputConfig { conn_id: "c1".into(), host_platform: "mac".into(), fake_log: Some(file.clone()), fake_panic: true },
+            Arc::new(move |m| t2.lock().unwrap().push(m)),
+        );
+        let target = Target { display_id: "fake-1".into(), bounds: Bounds { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 } };
+        let ev = |v: Value| InputEvent::parse(&v).unwrap();
+        s.handle(ev(json!({"t":"md","b":0})), "mac", &target); // 这一个出错被丢弃
+        s.handle(ev(json!({"t":"md","b":2})), "mac", &target);
+        s.handle(ev(json!({"t":"mu","b":2})), "mac", &target);
+        s.handle(ev(json!({"t":"kd","code":"KeyA","key":"a"})), "mac", &target);
+        drop(s);
+        let t: Vec<String> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["t"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(t, ["md", "mu", "kd", "release-all"], "出错的事件被丢弃，线程继续注入之后的事件");
+        assert_eq!(toasts.lock().unwrap().as_slice(), [PANIC_TOAST]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

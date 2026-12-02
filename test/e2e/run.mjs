@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PORT = Number(process.env.E2E_PORT || 8877);
@@ -19,6 +20,10 @@ const DIR_B = path.join(TMP, 'userB');
 const DL_A = path.join(TMP, 'downloadsA');
 const DL_B = path.join(TMP, 'downloadsB');
 fs.mkdirSync(SHOTS, { recursive: true });
+const Rtc = createRequire(import.meta.url)('../../src/renderer/common/rtc-common.js');
+// 输入通路：Windows 默认、或 PPDESK_INPUT_UTILITY=1 时经注入子进程（utilityProcess，input-log 每行带 via:'utility'），
+// 否则在主进程注入（input-log 行没有 via，格式与以前一致）。mac 上用 PPDESK_INPUT_UTILITY=1 把子进程通路也跑一遍。
+const EXPECT_VIA = process.env.PPDESK_INPUT_UTILITY === '1' || (process.platform === 'win32' && process.env.PPDESK_INPUT_UTILITY !== '0') ? 'utility' : 'main';
 
 const errors = [];
 const cleanups = [];
@@ -136,7 +141,89 @@ async function launch(tag, userData, extraEnv) {
       globalThis.__e2eWrites.push(String(t));
     };
   });
+  // 鼠标位置打桩：被控端悬浮条按 screen.getCursorScreenPoint() 判断展开/缩回，
+  // 测试用 globalThis.__e2eCursor 指定位置；没指定时当作在屏幕外，避免本机真实鼠标干扰。
+  await app.evaluate(({ screen }) => {
+    globalThis.__e2eCursor = null;
+    screen.getCursorScreenPoint = () => globalThis.__e2eCursor || { x: -99999, y: -99999 };
+  });
+  // 指针形状打桩：被控端主进程的 cursor-shape（Windows 上读系统指针）换成 globalThis.__e2eShape
+  await app.evaluate((_e, file) => {
+    globalThis.__e2eShape = null;
+    process.mainModule.require(file).get = () => globalThis.__e2eShape;
+  }, path.join(ROOT, 'src', 'main', 'cursor-shape.js'));
+  // 记录 powerSaveBlocker 的调用（被控期间应阻止系统睡眠，结束后恢复）
+  await app.evaluate(({ powerSaveBlocker }) => {
+    globalThis.__e2ePower = [];
+    const start = powerSaveBlocker.start.bind(powerSaveBlocker);
+    const stop = powerSaveBlocker.stop.bind(powerSaveBlocker);
+    powerSaveBlocker.start = (type) => {
+      const id = start(type);
+      globalThis.__e2ePower.push({ op: 'start', type, id });
+      return id;
+    };
+    powerSaveBlocker.stop = (id) => {
+      globalThis.__e2ePower.push({ op: 'stop', id });
+      return stop(id);
+    };
+  });
   return { app, main, tag };
+}
+
+/** 正在生效的 powerSaveBlocker：[{id, type}] */
+function powerBlocks(inst) {
+  return inst.app.evaluate(({ powerSaveBlocker }) => {
+    const live = new Map();
+    for (const e of globalThis.__e2ePower) {
+      if (e.op === 'start') live.set(e.id, e.type);
+      else live.delete(e.id);
+    }
+    return Array.from(live, ([id, type]) => ({ id, type, started: powerSaveBlocker.isStarted(id) }));
+  });
+}
+
+// 被控端悬浮条窗口的位置大小
+function overlayBounds(inst) {
+  return inst.app.evaluate(({ BrowserWindow }) => {
+    const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().includes('/overlay/'));
+    return w ? w.getBounds() : null;
+  });
+}
+function setShape(inst, shape) {
+  return inst.app.evaluate((_e, v) => { globalThis.__e2eShape = v; }, shape);
+}
+const videoCursor = (page) => page.evaluate(() => getComputedStyle(document.getElementById('video')).cursor);
+function setCursor(inst, pt) {
+  return inst.app.evaluate((_e, p) => {
+    globalThis.__e2eCursor = p;
+  }, pt);
+}
+const isMini = (b) => b && b.width <= 170 && b.height <= 32;
+const isFull = (b) => b && b.width >= 240 && b.height >= 40;
+
+// 控制端工具栏
+const toolbarCollapsed = (page) => page.evaluate(() => document.getElementById('toolbar-wrap').classList.contains('collapsed'));
+/** 像用户一样把鼠标移到窗口最顶部热区，等工具栏展开，再移到工具栏上 */
+async function showToolbar(page) {
+  // 工具栏可能正好在检查之后自动收起（上一步关菜单后排了 1.5 秒收起）：移上去后再确认一次，最多试 3 次
+  for (let i = 0; i < 3; i++) {
+    await showToolbarOnce(page);
+    await sleep(60);
+    if (!(await toolbarCollapsed(page))) return;
+  }
+  throw new Error('工具栏无法展开');
+}
+async function showToolbarOnce(page) {
+  if (await toolbarCollapsed(page)) {
+    const r = await page.evaluate(() => {
+      const b = document.getElementById('toolbar').getBoundingClientRect();
+      return { x: b.left + b.width / 2 };
+    });
+    await page.mouse.move(r.x, 2);
+    await waitFor(async () => !(await toolbarCollapsed(page)), '鼠标移到顶部热区后工具栏展开', 3000, 50);
+  }
+  const box = await page.locator('#toolbar').boundingBox();
+  await page.mouse.move(box.x + 20, box.y + box.height / 2);
 }
 
 function windowsOf(inst, file) {
@@ -159,6 +246,25 @@ function readInputLog() {
     .map((l) => JSON.parse(l));
 }
 
+// 被控端分辨率 mock（PPDESK_FAKE_RESOLUTION=1）的调用记录
+function readResLog() {
+  const f = path.join(DIR_A, 'resolution-log.jsonl');
+  if (!fs.existsSync(f)) return [];
+  return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+const RES_RESTORE = () => path.join(DIR_A, 'resolution-restore.json');
+const videoSize = (page) => page.evaluate(() => {
+  const v = document.getElementById('video');
+  return v.videoWidth + 'x' + v.videoHeight;
+});
+async function openResMenu(page) {
+  await showToolbar(page);
+  if (!(await page.evaluate(() => document.getElementById('menu-res').classList.contains('open')))) {
+    await page.click('#menu-res [data-menu="res"]');
+  }
+  await page.waitForSelector('#res-list .menu-item', { state: 'visible', timeout: 3000 });
+}
+
 function readConfig(dir) {
   return JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
 }
@@ -174,10 +280,15 @@ async function shot(page, name) {
 async function main() {
   if (!process.env.E2E_SERVER_URL) await startServer();
 
-  stepLog('启动 A（被控端，假屏幕 + 假输入）和 B（控制端）');
+  stepLog('启动 A（被控端，假屏幕 + 假输入 + 分辨率 mock）和 B（控制端）');
+  // 模拟上次被控时改了分辨率（1280×720 → 1600×900）后程序崩溃：A 启动时应自动恢复成 1280×720
+  fs.mkdirSync(DIR_A, { recursive: true });
+  fs.writeFileSync(path.join(DIR_A, 'fake-resolution.json'), JSON.stringify({ w: 1600, h: 900 }));
+  fs.writeFileSync(RES_RESTORE(), JSON.stringify({ entries: { 'fake-1': { device: 'fake-1', displayId: 'fake-1', platform: 'mock', mode: { w: 1280, h: 720, hz: 60, bpp: 32 }, savedAt: Date.now() } } }));
   const A = await launch('A', DIR_A, {
     ...(process.env.E2E_REAL_SCREEN ? {} : { PPDESK_FAKE_SCREEN: '1' }),
     PPDESK_FAKE_INPUT: '1',
+    PPDESK_FAKE_RESOLUTION: '1',
     PPDESK_DOWNLOAD_DIR: DL_A,
   });
   const B = await launch('B', DIR_B, { PPDESK_DOWNLOAD_DIR: DL_B });
@@ -193,6 +304,10 @@ async function main() {
     return /^\d{9}$/.test(d) ? d : null;
   }, 'B 显示设备 ID', 20000);
   assert(idA !== idB, 'A、B 的 ID 应不同');
+  await waitFor(() => !fs.existsSync(RES_RESTORE()), 'A 启动时恢复上次残留的分辨率并删除恢复记录', 8000);
+  const startRestore = readResLog();
+  assert(startRestore.length === 1 && startRestore[0].op === 'restore' && startRestore[0].w === 1280 && startRestore[0].h === 720,
+    '启动时应把残留的 1600×900 恢复成 1280×720：' + JSON.stringify(startRestore));
   log(`A=${fmt(idA)}  B=${fmt(idB)}`);
 
   stepLog('A 打开「允许他人远程协助」');
@@ -231,6 +346,18 @@ async function main() {
   await shot(viewer, '03-viewer-bad-code');
 
   stepLog('输入正确验证码（小写，验证不区分大小写），等待真实画面');
+  // 记录 viewer 每条通道发出的鼠标移动（鼠标移动应走 input 通道，停下后经 ctrl 补发最后位置）
+  await viewer.evaluate(() => {
+    window.__e2eMm = { ctrl: 0, input: 0 };
+    window.__e2eSent = []; // 'ctrl:mm' / 'input:mm' / 'ctrl:wh' …（看发送顺序）
+    const send0 = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (d) {
+      if (typeof d === 'string' && d.indexOf('{"t":"mm"') === 0 && this.label in window.__e2eMm) window.__e2eMm[this.label]++;
+      const m = typeof d === 'string' && /^\{"t":"(mm|wh)"/.exec(d);
+      if (m && window.__e2eSent.length < 5000) window.__e2eSent.push(this.label + ':' + m[1]);
+      return send0.apply(this, arguments);
+    };
+  });
   await viewer.fill('#code-input', codeA.toLowerCase());
   await waitFor(() => viewer.isEnabled('#code-submit'), '提交按钮可用', 5000);
   await viewer.click('#code-submit');
@@ -266,9 +393,86 @@ async function main() {
   await waitFor(async () => ((await overlay.textContent('body')) || '').includes(fmt(idB)), '悬浮条显示控制端 ID');
   await shot(overlay, '05-host-overlay');
 
+  stepLog('被控端悬浮条：约 3 秒后缩成小标签，悬停展开，离开 2 秒缩回');
+  const fullB = await overlayBounds(A);
+  assert(isFull(fullB), '刚开始被控时悬浮条应完整显示：' + JSON.stringify(fullB));
+  const miniB = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return isMini(b) ? b : null;
+  }, '悬浮条窗口缩成小标签（窗口尺寸真的变小）', 8000);
+  assert(Math.abs(miniB.x + miniB.width / 2 - (fullB.x + fullB.width / 2)) <= 2, '小标签仍在屏幕顶部正中');
+  await waitFor(() => overlay.evaluate(() => getComputedStyle(document.getElementById('mini')).display === 'flex' && getComputedStyle(document.getElementById('bar')).visibility === 'hidden'), '小标签形态的样式');
+  await sleep(200);
+  await shot(overlay, '05b-host-overlay-mini');
+  log(`悬浮条 ${fullB.width}x${fullB.height} → 小标签 ${miniB.width}x${miniB.height}`);
+  await setCursor(A, { x: miniB.x + miniB.width / 2, y: miniB.y + miniB.height / 2 });
+  await waitFor(async () => isFull(await overlayBounds(A)), '鼠标悬停小标签后展开成完整条', 3000, 50);
+  await overlay.waitForSelector('#disconnect', { state: 'visible', timeout: 3000 });
+  await setCursor(A, null);
+  await sleep(1200);
+  assert(isFull(await overlayBounds(A)), '鼠标离开不到 2 秒不应缩回');
+  await waitFor(async () => isMini(await overlayBounds(A)), '鼠标离开约 2 秒后缩回小标签', 4000, 100);
+
+  stepLog('被控端悬浮条：拖到屏幕左边缘附近自动贴边，展开时也靠左');
+  const waA = await A.app.evaluate(({ BrowserWindow, screen }) => {
+    const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().includes('/overlay/'));
+    const b = w.getBounds();
+    const wa = screen.getDisplayMatching(b).workArea;
+    w.setPosition(wa.x + 15, b.y + 30); // 模拟用户拖动
+    return wa;
+  });
+  const snapped = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return b && b.x === waA.x && isMini(b) ? b : null;
+  }, '小标签贴到左边缘', 3000, 100);
+  await setCursor(A, { x: snapped.x + 10, y: snapped.y + 10 });
+  const fullLeft = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return isFull(b) ? b : null;
+  }, '贴边后悬停展开', 3000, 50);
+  assert(fullLeft.x === waA.x && fullLeft.y === snapped.y, '贴左边时完整条也从左边缘展开：' + JSON.stringify(fullLeft));
+  await setCursor(A, null);
+  await waitFor(async () => isMini(await overlayBounds(A)), '离开后缩回', 4000, 100);
+
+  stepLog('控制端工具栏：出画面约 3 秒后自动收起，顶部热区展开，离开 1.5 秒收起');
+  await waitFor(() => toolbarCollapsed(viewer), '工具栏自动收起', 8000);
+  const hit = await viewer.evaluate(() => {
+    const r = document.getElementById('toolbar').getBoundingClientRect();
+    const el = document.elementFromPoint(r.left + 30, 30);
+    return el && el.id;
+  });
+  assert(hit === 'video', '收起后工具栏原位置应能点到远程画面，实际：' + hit);
+  await sleep(300);
+  await shot(viewer, '04b-viewer-toolbar-collapsed');
+  const vbox = await viewer.locator('#video').boundingBox();
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await showToolbar(viewer);
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await sleep(900);
+  assert(!(await toolbarCollapsed(viewer)), '离开工具栏不到 1.5 秒不应收起');
+  await waitFor(() => toolbarCollapsed(viewer), '离开工具栏约 1.5 秒后收起', 3000, 50);
+
+  stepLog('控制端工具栏：固定后不自动收起');
+  await showToolbar(viewer);
+  await viewer.click('#btn-pin');
+  assert(await viewer.evaluate(() => localStorage.getItem('ppdesk.viewer.toolbarPinned') === '1'), '固定状态写入 localStorage');
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await sleep(2200);
+  assert(!(await toolbarCollapsed(viewer)), '固定后不应自动收起');
+  await showToolbar(viewer);
+  await viewer.click('#btn-pin');
+  assert(await viewer.evaluate(() => localStorage.getItem('ppdesk.viewer.toolbarPinned') === '0'), '取消固定写入 localStorage');
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await waitFor(() => toolbarCollapsed(viewer), '取消固定后自动收起', 4000);
+
   stepLog('A 主界面显示活动会话');
   await waitFor(() => A.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'A 会话角标显示 1', 5000);
   await waitFor(() => B.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'B 会话角标显示 1', 5000);
+
+  stepLog('被控期间 A 阻止系统睡眠，B（控制端）不阻止');
+  const pbA = await powerBlocks(A);
+  assert(pbA.length === 1 && pbA[0].type === 'prevent-display-sleep' && pbA[0].started, 'A 应有一个生效的 prevent-display-sleep：' + JSON.stringify(pbA));
+  assert((await powerBlocks(B)).length === 0, 'B 不应阻止睡眠');
 
   stepLog('在画面上移动、点击、按键，检查 A 的 input-log.jsonl');
   const box = await viewer.locator('#video').boundingBox();
@@ -311,19 +515,212 @@ async function main() {
   const lastMm = mms[mms.length - 1];
   assert(Math.abs(lastMm.x - 0.5) < 0.02 && Math.abs(lastMm.y - 0.5) < 0.02, `中心点换算应约为 0.5：${JSON.stringify(lastMm)}`);
   assert(lastMm.px === 640 && lastMm.py === 360, `像素坐标应为 640,360：${lastMm.px},${lastMm.py}`);
+  {
+    const mmc = await viewer.evaluate(() => window.__e2eMm);
+    assert(mmc.input > 0, '鼠标移动应走 input 通道：' + JSON.stringify(mmc));
+    assert(mmc.ctrl > 0, '点击前 / 停下后应经 ctrl 可靠发送位置：' + JSON.stringify(mmc));
+  }
+  {
+    // 移动后马上滚轮：滚轮前位置要经 ctrl 可靠送到（input 通道的移动可能丢，滚轮会滚到别的窗口）
+    await sleep(300);
+    await viewer.evaluate(() => { window.__e2eSent.length = 0; });
+    await viewer.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.6, { steps: 3 });
+    await viewer.mouse.wheel(0, 120);
+    const seq = await waitFor(() => viewer.evaluate(() => (window.__e2eSent.indexOf('ctrl:wh') >= 0 ? window.__e2eSent.slice() : null)), '滚轮已发出', 3000, 50);
+    const iw = seq.indexOf('ctrl:wh');
+    assert(seq[iw - 1] === 'ctrl:mm', '滚轮前应经 ctrl 补发位置：' + seq.join(','));
+  }
   const kdA = evts.find((e) => e.t === 'kd' && e.code === 'KeyA');
   assert(kdA.mapped === 'A', 'KeyA 应映射为 nut-js Key.A');
+  {
+    const hostPage = windowsOf(A, 'host')[0];
+    const via = await hostPage.evaluate(() => window.ppdesk.inputVia());
+    assert(via === EXPECT_VIA, `host 页面输入通路应为 ${EXPECT_VIA}，实际 ${via}`);
+    const wrong = evts.filter((e) => (EXPECT_VIA === 'utility' ? e.via !== 'utility' : 'via' in e));
+    assert(!wrong.length, `输入事件应全部经 ${EXPECT_VIA} 注入：` + JSON.stringify(wrong.slice(0, 3)));
+    log(`输入通路：${via}`);
+  }
   log(`输入事件 ${evts.length} 条，最后一次移动 x=${lastMm.x.toFixed(3)} y=${lastMm.y.toFixed(3)} → (${lastMm.px},${lastMm.py})`);
 
-  stepLog('快捷键菜单：发送组合键');
+  stepLog('对方自己移动鼠标：控制端按被控端发来的坐标画出对方光标，本地一动鼠标就隐藏');
+  await setCursor(A, { x: 320, y: 540 }); // 假显示器 1280×720 上的 (0.25, 0.75)
+  const rc = await waitFor(() => viewer.evaluate(() => {
+    const el = document.getElementById('remote-cursor');
+    if (!el.classList.contains('show')) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top };
+  }), '控制端显示对方光标', 5000, 50);
+  {
+    const vb = await viewer.locator('#video').boundingBox();
+    const sc = Math.min(vb.width / 1280, vb.height / 720);
+    const ex = vb.x + (vb.width - 1280 * sc) / 2 + 0.25 * 1280 * sc;
+    const ey = vb.y + (vb.height - 720 * sc) / 2 + 0.75 * 720 * sc;
+    assert(Math.abs(rc.x - ex) <= 2 && Math.abs(rc.y - ey) <= 2, `对方光标位置应约为 (${ex.toFixed(0)},${ey.toFixed(0)})，实际 (${rc.x},${rc.y})`);
+  }
+  await shot(viewer, '04c-viewer-remote-cursor');
+  // 对方继续移动：位置跟着变
+  await setCursor(A, { x: 960, y: 180 });
+  await waitFor(() => viewer.evaluate((x0) => {
+    const el = document.getElementById('remote-cursor');
+    return el.classList.contains('show') && el.getBoundingClientRect().left > x0 + 50;
+  }, rc.x), '对方光标跟着移动', 5000, 50);
+  // 本地鼠标在画面上一动，对方光标就是本地鼠标，不另画
+  await viewer.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.4);
+  await waitFor(() => viewer.evaluate(() => !document.getElementById('remote-cursor').classList.contains('show')), '本地移动鼠标后隐藏对方光标', 3000, 50);
+  // 真实系统里对方光标会被移到本地鼠标处（假输入不会动光标，这里手动对齐）
+  // 等这次移动（0.6, 0.4）真正写进输入日志，别拿到上一步留下的旧位置
+  const mmNow = await waitFor(() => {
+    const m = readInputLog().filter((e) => e.t === 'mm').pop();
+    return m && Math.abs(m.x - 0.6) < 0.02 && Math.abs(m.y - 0.4) < 0.02 ? m : null;
+  }, '最后一次移动', 5000, 50);
+  await setCursor(A, { x: mmNow.px, y: mmNow.py });
+  await sleep(900);
+  assert(!(await viewer.evaluate(() => document.getElementById('remote-cursor').classList.contains('show'))), '本地停下后（对方光标就在本地鼠标处）也不应显示');
+  await setCursor(A, null);
+
+  stepLog('指针：默认只显示对方画面里的指针（画面上隐藏本机指针）；改成「显示本机指针」后形状跟随对方');
+  assert((await videoCursor(viewer)) === 'none', '对方画面带指针时默认隐藏本机指针，实际 ' + (await videoCursor(viewer)));
+  await showToolbar(viewer);
+  await viewer.click('#menu-cursor [data-menu="cursor"]');
+  await sleep(200);
+  assert(await viewer.evaluate(() => document.querySelector('[data-cursor-mode="remote"]').classList.contains('selected')), '默认选中「只显示对方的指针」');
+  await shot(viewer, '06b-viewer-cursor-menu');
+  await viewer.click('[data-cursor-mode="local"]');
+  await waitFor(async () => (await videoCursor(viewer)) === 'default', '显示本机指针（对方形状未知时为箭头）', 3000, 50);
+  assert(await viewer.evaluate(() => localStorage.getItem('ppdesk.viewer.cursorMode') === 'local'), '指针方式写入 localStorage');
+  await setShape(A, 'text');
+  await setCursor(A, { x: 640, y: 360 });
+  await waitFor(async () => (await videoCursor(viewer)) === 'text', '对方指针变成文本 I 形，本机指针跟着变', 5000, 50);
+  await setShape(A, 'hand');
+  await waitFor(async () => (await videoCursor(viewer)) === 'pointer', '对方指针变成手形（位置不动也同步）', 5000, 50);
+  await setShape(A, 'ew-resize');
+  await setCursor(A, { x: 600, y: 300 });
+  await waitFor(async () => (await videoCursor(viewer)) === 'ew-resize', '左右调整大小', 5000, 50);
+  await showToolbar(viewer);
+  await viewer.click('#menu-cursor [data-menu="cursor"]');
+  await sleep(150);
+  await viewer.click('[data-cursor-mode="remote"]');
+  await waitFor(async () => (await videoCursor(viewer)) === 'none', '改回只显示对方的指针', 3000, 50);
+  {
+    // 黑边（object-fit:contain 留出的空白）上不藏本机指针：那里的移动不发给对方，藏了就找不到鼠标
+    const bar = await viewer.evaluate(() => {
+      const v = document.getElementById('video');
+      const r = v.getBoundingClientRect();
+      const s = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+      const bx = (r.width - v.videoWidth * s) / 2, by = (r.height - v.videoHeight * s) / 2;
+      if (by >= 8) return { x: r.left + r.width / 2, y: r.bottom - by / 2 };
+      if (bx >= 8) return { x: r.right - bx / 2, y: r.top + r.height / 2 };
+      return null;
+    });
+    if (bar) {
+      await viewer.mouse.move(bar.x, bar.y);
+      await waitFor(async () => (await videoCursor(viewer)) === 'default', '黑边上显示本机指针', 3000, 50);
+      await viewer.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
+      await waitFor(async () => (await videoCursor(viewer)) === 'none', '回到画面上又只显示对方的指针', 3000, 50);
+    } else {
+      log('画面没有黑边，跳过黑边指针检查');
+    }
+  }
+  await setShape(A, null);
+  await setCursor(A, null);
+
+  stepLog('快捷键菜单：发送组合键（菜单打开期间工具栏不收起）');
+  await showToolbar(viewer);
   await viewer.click('#menu-keys [data-menu="keys"]');
   await sleep(200);
   await shot(viewer, '06-viewer-keys-menu');
+  await viewer.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.8);
+  await sleep(2000);
+  assert(!(await toolbarCollapsed(viewer)), '下拉菜单打开期间工具栏不应收起');
+  assert(await viewer.evaluate(() => document.getElementById('menu-keys').classList.contains('open')), '菜单仍打开');
   // 被控端是 mac：菜单只列 mac 组合键，「Cmd + Shift + 3」按对方系统编写，⌘ 应映射到 LeftSuper
   await viewer.locator('#keys-list [data-combo]', { hasText: 'Shift + 3' }).first().click();
   const combo = await waitFor(() => readInputLog().find((e) => e.t === 'combo'), 'input-log 出现 combo', 5000);
   assert(combo.keys.join('+') === 'MetaLeft+ShiftLeft+Digit3', `combo 键：${combo.keys}`);
   assert(combo.mapped[0] === 'LeftSuper', `combo 映射：${combo.mapped}`);
+
+  stepLog('分辨率菜单：列出对方支持的分辨率，修改后画面自动适配，传输清晰度、匹配本地窗口');
+  await openResMenu(viewer);
+  await waitFor(() => viewer.locator('#res-list [data-res="1920x1080"]').count(), '菜单列出对方支持的分辨率', 8000);
+  const resMenu = await viewer.evaluate(() => Array.from(document.querySelectorAll('#res-list [data-res]')).map((b) => ({
+    k: b.dataset.res, sel: b.classList.contains('selected'), small: (b.querySelector('small') || {}).textContent || '', dis: b.disabled,
+  })));
+  const resKeys = resMenu.map((x) => x.k).filter((k) => /^\d/.test(k));
+  assert(resKeys.join(' ') === '1920x1080 1680x1050 1600x900 1280x1024 1440x900 1366x768 1280x800 1280x720 1024x768',
+    '分辨率按面积降序、去重、不含 800×600：' + resKeys.join(' '));
+  const r720 = resMenu.find((x) => x.k === '1280x720');
+  assert(r720.sel && /当前/.test(r720.small), '当前 1280×720 应打勾并标「当前」');
+  assert(/推荐/.test(resMenu.find((x) => x.k === '1920x1080').small), '1920×1080 标「推荐」');
+  assert(!resMenu.some((x) => x.k === 'reset'), '还没改过时不显示「恢复原分辨率」');
+  assert(await viewer.evaluate(() => document.querySelector('#res-list [data-clarity="auto"]').classList.contains('selected')), '清晰度默认「自动」');
+  await shot(viewer, '11-viewer-res-menu');
+  assert(await viewer.evaluate(() => getComputedStyle(document.getElementById('toasts')).zIndex === '29'),
+    '菜单打开时提示条应退到工具栏（含菜单）下面，不挡菜单项');
+  // 加了「分辨率」按钮后，常见窗口宽度下工具栏仍应一行放下（「收起」不被挤到第二行）
+  {
+    const setViewerContentSize = (w, h) => B.app.evaluate(({ BrowserWindow }, [w, h]) => {
+      const x = BrowserWindow.getAllWindows().find((v) => v.webContents.getURL().includes('/viewer/'));
+      x.setContentSize(w, h);
+    }, [w, h]);
+    const orig = await viewer.evaluate(() => [window.innerWidth, window.innerHeight]);
+    for (const w of [1280, 1120, 1000]) {
+      await setViewerContentSize(w, orig[1]);
+      await waitFor(() => viewer.evaluate((w) => window.innerWidth === w, w), `viewer 宽度变为 ${w}`, 3000);
+      const h = await viewer.evaluate(() => document.getElementById('toolbar').getBoundingClientRect().height);
+      assert(h < 50, `窗口宽 ${w} 时工具栏应一行放下：高 ${h}`);
+    }
+    await setViewerContentSize(orig[0], orig[1]);
+    await waitFor(() => viewer.evaluate((w) => window.innerWidth === w, orig[0]), '恢复 viewer 宽度', 3000);
+    await openResMenu(viewer);
+  }
+  await viewer.click('#res-list [data-res="1600x900"]');
+  await waitFor(() => readResLog().some((e) => e.op === 'set' && e.w === 1600 && e.h === 900), 'A 收到修改为 1600×900', 8000);
+  await waitFor(async () => (await videoSize(viewer)) === '1600x900', '画面自动适配为 1600×900（不断开会话）', 10000);
+  await waitFor(async () => /已把对方分辨率改为 1600×900/.test((await viewer.textContent('#toasts')) || ''), '提示已修改', 5000);
+  await waitFor(async () => (await viewer.textContent('#st-res')) === '1600×900', '统计栏显示实际收到的 1600×900', 5000);
+  assert(fs.existsSync(RES_RESTORE()), '修改后应记下原分辨率');
+  {
+    const vb = await viewer.locator('#video').boundingBox();
+    const sc = Math.min(vb.width / 1600, vb.height / 900);
+    await viewer.mouse.move(vb.x + (vb.width - 1600 * sc) / 2 + 0.25 * 1600 * sc, vb.y + (vb.height - 900 * sc) / 2 + 0.5 * 900 * sc);
+    const mm = await waitFor(() => {
+      const m = readInputLog().filter((e) => e.t === 'mm').pop();
+      return m && Math.abs(m.px - 400) <= 2 ? m : null;
+    }, '改分辨率后坐标按新尺寸换算', 5000);
+    assert(Math.abs(mm.py - 450) <= 2, `y 应约为 450：${mm.py}`);
+  }
+  await openResMenu(viewer);
+  await waitFor(() => viewer.evaluate(() => {
+    const b = document.querySelector('#res-list [data-res="1600x900"]');
+    const r = document.querySelector('#res-list [data-res="reset"]');
+    return b && b.classList.contains('selected') && r && /1280×720/.test(r.textContent);
+  }), '菜单显示当前 1600×900 和「恢复原分辨率 1280×720」', 5000);
+  await shot(viewer, '11b-viewer-res-changed');
+  // 传输清晰度 720p：只缩小编码尺寸，对方系统分辨率不变
+  const setsBefore = readResLog().length;
+  await viewer.click('#res-list [data-clarity="720"]');
+  await waitFor(async () => (await viewer.textContent('#st-res')) === '1280×720', '清晰度 720p：收到的画面缩到 1280×720', 10000);
+  assert(readResLog().length === setsBefore, '改清晰度不应改对方分辨率');
+  assert(await viewer.evaluate((id) => localStorage.getItem('ppdesk.viewer.clarity.' + id) === '720', idA), '清晰度按对方 ID 记住');
+  await openResMenu(viewer);
+  await viewer.click('#res-list [data-clarity="auto"]');
+  await waitFor(async () => (await viewer.textContent('#st-res')) === '1600×900', '清晰度改回自动：恢复 1600×900', 10000);
+  // 匹配本地窗口
+  await openResMenu(viewer);
+  const win = await viewer.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  const modes = resKeys.map((k) => ({ w: Number(k.split('x')[0]), h: Number(k.split('x')[1]) }));
+  const expect = Rtc.pickMatch(modes, win.w, win.h);
+  assert(expect, '本地窗口应能放下至少一档');
+  const matchText = await viewer.textContent('#res-list [data-res="match"]');
+  assert(matchText.includes(`${expect.w}×${expect.h}`), `「匹配本地窗口」应为 ${expect.w}×${expect.h}（窗口 ${win.w}×${win.h}）：${matchText}`);
+  await viewer.click('#res-list [data-res="match"]');
+  await waitFor(() => readResLog().some((e, i) => i >= setsBefore && e.op === 'set' && e.w === expect.w && e.h === expect.h), `匹配本地窗口：改为 ${expect.w}×${expect.h}`, 8000);
+  await waitFor(async () => (await videoSize(viewer)) === `${expect.w}x${expect.h}`, '画面适配', 10000);
+  // 再改成 1600×900，留到断开时检查自动恢复
+  await openResMenu(viewer);
+  await viewer.click('#res-list [data-res="1600x900"]');
+  await waitFor(async () => (await videoSize(viewer)) === '1600x900', '再次改为 1600×900', 10000);
+  log('分辨率：' + readResLog().map((e) => `${e.op} ${e.w}x${e.h}`).join(' → '));
 
   stepLog('剪贴板同步：B → A');
   const clipB = 'e2e 控制端剪贴板 ' + crypto.randomBytes(4).toString('hex');
@@ -359,9 +756,16 @@ async function main() {
   await shot(viewer, '07-viewer-file-sent');
   log('文件已保存到', savedPath);
 
-  stepLog('B 点击断开');
+  stepLog('B 点击断开（断开前被控端还按着左键和 Shift：会话结束要全部抬起）');
+  await windowsOf(A, 'host')[0].evaluate(() => {
+    window.ppdesk.input({ t: 'md', b: 0, displayId: 'fake-1' });
+    window.ppdesk.input({ t: 'kd', code: 'ShiftLeft', key: 'Shift', displayId: 'fake-1' });
+  });
+  await waitFor(() => readInputLog().some((e) => e.t === 'kd' && e.code === 'ShiftLeft' && e.ts > Date.now() - 5000), '按下左键和 Shift 已注入', 5000);
+  const heldFrom = readInputLog().length;
   const tempBefore = readConfig(DIR_A).tempCode;
   const closed = viewer.waitForEvent('close', { timeout: 10000 });
+  await showToolbar(viewer);
   await viewer.click('#btn-disconnect');
   await closed;
   await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
@@ -374,6 +778,17 @@ async function main() {
   log(`A 临时码 ${tempBefore} → ${tempAfter}`);
   const lastRelease = readInputLog().filter((e) => e.t === 'release-all').pop();
   assert(lastRelease, '会话结束应 release-all');
+  {
+    const rel = readInputLog().slice(heldFrom).find((e) => e.t === 'release-all' && e.buttons.length);
+    assert(rel && rel.buttons.includes(0) && rel.keys.includes('LeftShift'), '会话结束时应抬起仍按着的左键和 Shift：' + JSON.stringify(readInputLog().slice(heldFrom)));
+    assert(EXPECT_VIA === 'utility' ? rel.via === 'utility' : !('via' in rel), `抬起应由 ${EXPECT_VIA} 执行`);
+  }
+  await waitFor(async () => (await powerBlocks(A)).length === 0, '会话结束后 A 恢复系统睡眠', 5000);
+  await waitFor(() => {
+    const last = readResLog().pop();
+    return last && last.op === 'restore' && last.w === 1280 && last.h === 720;
+  }, '断开后 A 自动恢复原分辨率 1280×720', 8000);
+  await waitFor(() => !fs.existsSync(RES_RESTORE()), '恢复后删除恢复记录', 3000);
 
   stepLog('B 的历史设备里有 A');
   const devB = readConfig(DIR_B).devices;
@@ -420,8 +835,14 @@ async function main() {
 
   stepLog('A 在悬浮条上点「断开」，B 显示对方已结束');
   const ov = await waitFor(() => windowsOf(A, 'overlay')[0], 'A 的悬浮条', 10000);
+  const ovMini = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return isMini(b) ? b : null;
+  }, '悬浮条缩成小标签', 8000);
+  await setCursor(A, { x: ovMini.x + ovMini.width / 2, y: ovMini.y + ovMini.height / 2 });
   await ov.waitForSelector('#disconnect', { state: 'visible' });
   await ov.click('#disconnect');
+  await setCursor(A, null);
   await waitFor(async () => /对方已结束远程控制/.test((await viewer2.textContent('#card-ended')) || ''), 'viewer 显示「对方已结束远程控制」', 10000);
   await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
   await shot(viewer2, '10-viewer-host-disconnected');
@@ -481,12 +902,16 @@ for (const fn of cleanups.reverse()) {
 }
 
 // 过滤非应用问题（浏览器内部的 WebRTC 统计弃用提示等不会出现在 error 级别）
-const realErrors = errors.filter((e) => !/Autofill\.|Request Autofill/.test(e));
+// 「Window move completed without beginning」是 macOS 在测试期间有人拖动/点击测试窗口时打印的系统警告，与应用无关
+// 「SharedImageManager::ProduceOverlay … non-existent mailbox」「Invalid mailbox」是 Chromium GPU 进程在视频画面销毁瞬间偶发的内部日志
+// （会话结束时 video 层已释放、合成器还在用旧帧），5 次里约 1 次，与应用逻辑无关
+const realErrors = errors.filter((e) => !/Autofill\.|Request Autofill|Window move completed without beginning|ProduceOverlay: Trying to Produce a Overlay representation from a non-existent mailbox|skia_output_device_buffer_queue\.cc:\d+\] Invalid mailbox/.test(e));
 if (realErrors.length) {
   console.log('\n收集到的错误：');
   for (const e of realErrors) console.log('  ' + e);
 }
-fs.rmSync(TMP, { recursive: true, force: true });
+// 程序可能还在写日志，删不干净时不要盖住真正的失败原因
+try { fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { console.warn('清理临时目录失败：', e.message); }
 
 if (failed) {
   console.error('\nE2E 失败：', failed.stack || failed.message);

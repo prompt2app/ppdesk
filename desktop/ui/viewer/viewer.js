@@ -15,6 +15,18 @@
   var ICE_TIMEOUT = 15000;       // 15s 未建立点对点连接 → 提示 TURN
   var DISCONNECT_GRACE = 10000;
   var PING_INTERVAL = 2000;
+  // 远端光标：本地鼠标刚动过（这么多毫秒内）时，对方光标的移动是我们自己造成的，不另画
+  var CURSOR_OWN_MS = 500;
+  // 对方光标与本地最后发出的位置相差超过这个比例（0..1 坐标）才算对方自己动了
+  var CURSOR_TOLERANCE = 0.003;
+  // 鼠标移动走「input」通道（不排序、不重传，丢了就丢了，下一次移动会补上；不会像 ctrl 通道那样丢一个包就堵住后面所有消息）。
+  // 停下这么久后再经 ctrl 可靠地补发一次最后的位置，免得最后一个移动恰好丢了、对方指针停在半路
+  var MOVE_SETTLE_MS = 120;
+  // ctrl 通道打开后这么久还没收到 res-list：对方是不支持分辨率功能的旧版本
+  var RES_OLD_MS = 4000;
+  var RES_BUSY_MS = 20000;       // 修改分辨率迟迟没有结果时解除「修改中」
+  var CLARITY_KEY = 'ppdesk.viewer.clarity.';  // + 对方 ID：记住每台设备选的传输清晰度
+  var CURSOR_MODE_KEY = 'ppdesk.viewer.cursorMode'; // 指针显示方式（rtc-common CURSOR_MODES），所有设备共用
 
   var ICONS = {
     mac: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>',
@@ -41,6 +53,9 @@
     earlyIce: [],
     ctrl: null,
     file: null,
+    input: null,             // 被控端新版本才有：鼠标移动专用的不可靠通道（旧版被控端没有，全走 ctrl）
+    mmSeq: 0,                // 鼠标移动序号（被控端据此丢掉迟到的旧移动）
+    unsettledMove: null,     // 最后一次经 input 通道发出、还没经 ctrl 补发的移动
     connected: false,
     endedByPeer: false,
     quality: 'balanced',
@@ -59,7 +74,19 @@
     wheelX: 0,
     wheelY: 0,
     rafId: 0,
-    pan: { vx: 0, vy: 0 }
+    pan: { vx: 0, vy: 0 },
+    remoteCur: null,         // 对方光标 {x,y}（0..1），不在当前显示器时为 null
+    lastSentMove: null,      // 本地最后发出的鼠标位置 {x,y}
+    lastMoveAt: 0,
+    curCount: 0,             // 收到的光标更新数（视频日志用）
+    cursorMode: R.CURSOR_MODE_DEFAULT, // remote：只看画面里对方的指针（隐藏本机指针）| local：显示本机指针（形状跟随对方）
+    curInFrame: true,        // 对方画面里是否带指针（被控端 cur-caps 告知；旧版被控端不发，真实抓屏都带）
+    remoteShape: null,       // 对方当前指针形状（'arrow' / 'text' / 'hand' / …，被控端支持时才有）
+    pointerOnPicture: true,  // 本机鼠标是否在画面内容上（object-fit 留出的黑边、原始大小时窗口外的部分不算）
+    vlog: null,
+    // 对方屏幕分辨率：status unknown（还没收到）| loading | ok | unsupported | old（对方旧版本）
+    res: { status: 'unknown', data: null, busy: false },
+    clarity: 'auto'          // 传输清晰度（rtc-common CLARITY）
   };
 
   // ================================================================ 工具
@@ -154,6 +181,11 @@
       'host-crashed': ['对方会话异常退出', '请重新连接。'],
       closed: ['对方已结束远程控制', '']
     };
+    if (r === 'capture-failed' && st.hostPlatform === 'win') {
+      map[r] = ['对方电脑没有可显示的桌面', '对方电脑是通过远程桌面（RDP）登录的，远程桌面断开后 Windows 会停止输出画面。\n请对方重新打开远程桌面；以后断开时，改用 PP远程 托盘菜单里的「断开远程桌面（保持可被远控）」。'];
+    } else if (r === 'capture-failed' && st.hostPlatform === 'mac') {
+      map[r] = ['对方无法共享屏幕', '对方 Mac 尚未给 PP远程 授予「屏幕录制」权限。'];
+    }
     var hit = map[r];
     if (!hit) {
       if (/user|disconnect|closed|hangup|bye/i.test(r)) hit = ['对方已结束远程控制', ''];
@@ -190,10 +222,13 @@
 
   function teardown() {
     clearAllTimers();
+    st.unsettledMove = null;
     releaseAll();
     if (st.sampler) { st.sampler.stop(); st.sampler = null; }
     renderPath(null);
     onAbr({ auto: false });
+    st.remoteCur = null;
+    renderRemoteCursor();
     cancelAnimationFrame(st.rafId);
     st.rafId = 0;
     failPendingTransfers('连接已断开');
@@ -346,13 +381,34 @@
 
   // ================================================================ WebRTC
 
+  // 连接排障日志（写进 logs/ppdesk.log）：关键时间点相对收到 offer 的时间，候选只记类型和网段
+  var iceDiag = { t0: 0, key: '', firstFrame: false, lanHintShown: false };
+  function vlog() {
+    var args = Array.prototype.slice.call(arguments);
+    console.log.apply(console, ['[viewer]'].concat(args));
+  }
+  function since() { return '+' + (Date.now() - iceDiag.t0) + 'ms'; }
+  /** iceServers 摘要：只记协议和传输方式（turn:udp turns:tcp stun），不记主机名和凭证 */
+  function iceServersText(list) {
+    var out = [];
+    list.forEach(function (s) {
+      [].concat((s && s.urls) || []).forEach(function (u) {
+        var m = /^(stuns?|turns?):[^?]*(?:\?transport=(\w+))?/i.exec(String(u));
+        if (m) out.push(m[1].toLowerCase() + (m[2] ? ':' + m[2].toLowerCase() : ''));
+      });
+    });
+    return out.join(' ') || '无';
+  }
+
   async function onOffer(data) {
     if (st.phase === 'ended') return;
     if (st.pc) { console.warn('[viewer] 重复的 offer，忽略'); return; }
     clearTimer('offer');
+    iceDiag.t0 = Date.now();
     var session = await st.sessionPromise;
     if (st.phase === 'ended') return;
     var iceServers = session && Array.isArray(session.iceServers) ? session.iceServers : [];
+    vlog('收到 offer，开始建立连接；ICE 服务器', iceServersText(iceServers));
     var pc = new RTCPeerConnection({ iceServers: iceServers });
     st.pc = pc;
     st.iceQueue = R.createIceQueue(pc);
@@ -370,14 +426,31 @@
       var ch = e.channel;
       if (ch.label === 'ctrl') bindCtrl(ch);
       else if (ch.label === 'file') bindFile(ch);
+      else if (ch.label === 'input') bindInput(ch);
     };
+    var gathered = [];
     pc.onicecandidate = function (e) {
-      if (e.candidate) ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      if (e.candidate) {
+        var d = R.describeCandidate(e.candidate);
+        if (d) gathered.push(d.type + '/' + d.protocol + ':' + d.kind);
+        ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      }
     };
+    pc.onicegatheringstatechange = function () {
+      if (pc.iceGatheringState === 'complete') vlog('[ICE] 本地候选收集完成', since(), gathered.join(' ') || '无');
+    };
+    var iceErrors = 0;
+    pc.onicecandidateerror = function (e) {
+      if (++iceErrors > 6) return;
+      vlog('[ICE] 候选收集出错', since(), (e && e.url) || '', (e && e.errorCode) || '', (e && e.errorText) || '');
+    };
+    pc.oniceconnectionstatechange = function () { vlog('iceConnectionState', pc.iceConnectionState, since()); };
     pc.onconnectionstatechange = onConnectionState;
 
     setTimer('ice', function () {
-      if (st.pc === pc && !st.connected) end('ice-failed');
+      if (st.pc !== pc || st.connected) return;
+      logIceNow(pc, '连接超时');
+      end('ice-failed');
     }, ICE_TIMEOUT);
 
     try {
@@ -386,6 +459,7 @@
       var answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       ED.sendSignal({ kind: 'answer', sdp: pc.localDescription.sdp });
+      vlog('已发送 answer', since());
     } catch (e) {
       console.error('[viewer] 处理 offer 失败', e);
       if (st.pc === pc) end('ice-failed', { detail: '协商失败：' + (e && e.message ? e.message : e) });
@@ -398,10 +472,18 @@
     st.iceQueue.add(candidate);
   }
 
+  /** 立即读一次 getStats 记 ICE 摘要（连接失败/超时时用，此时统计采样还没启动） */
+  function logIceNow(pc, tag) {
+    pc.getStats().then(function (report) {
+      vlog('[ICE]', tag, since(), R.formatIceSummary(R.summarizeIce(report)));
+    }).catch(function () { /* ignore */ });
+  }
+
   function onConnectionState() {
     var pc = st.pc;
     if (!pc) return;
     var s = pc.connectionState;
+    vlog('connectionState', s, since());
     if (s === 'connected') {
       st.connected = true;
       clearTimer('ice');
@@ -422,6 +504,7 @@
         }, DISCONNECT_GRACE);
       }
     } else if (s === 'failed') {
+      logIceNow(pc, '连接失败');
       end(st.connected ? 'network-lost' : 'ice-failed');
     }
   }
@@ -432,6 +515,7 @@
     updateTitle('');
     applyScale();
     focusStage();
+    tbOnStreaming();
   }
 
   var video = $('video');
@@ -439,7 +523,9 @@
   video.addEventListener('playing', onVideoReady);
   video.addEventListener('resize', function () {
     if (st.scale === 'original') applyScale();
+    renderRemoteCursor();
   });
+  $('stage').addEventListener('scroll', renderRemoteCursor, { passive: true });
 
   // ================================================================ ctrl 通道
 
@@ -447,10 +533,19 @@
     st.ctrl = ch;
     ch.onopen = function () {
       sendCtrl({ t: 'quality', level: st.quality });
+      if (st.clarity !== 'auto') sendCtrl({ t: 'clarity', v: st.clarity });
+      setTimer('resOld', function () {
+        if (st.res.status !== 'unknown') return;
+        st.res.status = 'old';
+        renderResMenu();
+      }, RES_OLD_MS);
       syncClipboardToPeer();
       clearTimer('ping');
       st.timers.ping = setInterval(function () { sendCtrl({ t: 'ping', ts: Date.now() }); }, PING_INTERVAL);
       sendCtrl({ t: 'ping', ts: Date.now() });
+      videoLogTick(true);
+      clearTimer('vlog');
+      st.timers.vlog = setInterval(videoLogTick, R.VIDEO_LOG_INTERVAL);
     };
     ch.onmessage = function (e) {
       var msg = R.parseJson(e.data);
@@ -460,6 +555,10 @@
         case 'clip': onRemoteClip(msg.text); break;
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
+        case 'cur': onRemoteCursor(msg); break;
+        case 'cur-caps': onCursorCaps(msg); break;
+        case 'res-list': onResList(msg); break;
+        case 'res-result': onResResult(msg); break;
         case 'ping': sendCtrl({ t: 'pong', ts: msg.ts }); break;
         case 'pong':
           if (typeof msg.ts === 'number') { st.rttApp = Math.max(0, Date.now() - msg.ts); renderRtt(); }
@@ -476,13 +575,228 @@
     };
   }
 
+  /** 每 10 秒记一行：接收/解码帧率、码率、分辨率、卡顿、丢包、对方光标更新频率（写进 logs/ppdesk.log） */
+  function videoLogTick(baseline) {
+    var pc = st.pc;
+    if (!pc) return;
+    pc.getStats().then(function (report) {
+      if (st.pc !== pc) return;
+      var cur = R.pickVideoStats(report, 'inbound');
+      var prev = st.vlog;
+      st.vlog = { stats: cur, cursor: st.curCount };
+      if (baseline === true || !prev || !prev.stats.has) return;
+      vlog('[视频]', R.formatVideoLog(prev.stats, cur, 'inbound', { cursor: st.curCount - prev.cursor }), '画质', st.quality);
+    }).catch(function () { /* ignore */ });
+  }
+
   function onDisplays(msg) {
     if (!Array.isArray(msg.list)) return;
     var prev = st.currentDisplay;
     st.displays = msg.list;
     st.currentDisplay = msg.current;
     renderDisplays();
+    renderResMenu();
     if (prev != null && String(prev) !== String(msg.current)) toast('已切换到 ' + displayName(msg.current));
+  }
+
+  // ================================================================ 分辨率
+
+  var RES_REASONS = {
+    rdp: '对方正在被远程桌面（RDP）登录，分辨率由远程桌面决定，无法修改',
+    unsupported: '对方系统不支持修改分辨率',
+    old: '对方版本过旧，不支持',
+    'no-device': '找不到对方的这个显示器，无法修改分辨率',
+    error: '读取对方支持的分辨率失败',
+    'bad-mode': '对方显示器不支持这个分辨率',
+    failed: '对方系统拒绝了修改',
+    busy: '对方正在修改分辨率，请稍候再试'
+  };
+
+  function resReasonText(reason, msg) {
+    var t = RES_REASONS[reason] || RES_REASONS.unsupported;
+    if (!msg || (reason !== 'failed' && reason !== 'error')) return t;
+    // msg 可能是 PowerShell 的原始报错（英文、带路径），菜单 / 提示里只露个开头，完整内容在对方日志里
+    msg = String(msg).replace(/\s+/g, ' ').trim();
+    if (msg.length > 60) msg = msg.slice(0, 60) + '…';
+    return t + '（' + msg + '）';
+  }
+
+  function sizeText(o) { return o ? o.w + '×' + o.h : ''; }
+
+  function onResList(msg) {
+    clearTimer('resOld');
+    if (!msg.loading) clearTimer('resRetry');
+    if (msg.loading) {
+      if (st.res.status === 'unknown') st.res.status = 'loading';
+    } else {
+      st.res.data = {
+        supported: !!msg.supported,
+        reason: typeof msg.reason === 'string' ? msg.reason : '',
+        msg: typeof msg.msg === 'string' ? msg.msg.slice(0, 200) : '',
+        // 对方发来的数据只取整数宽高、最多 80 档（与被控端发送上限一致），防止异常数据拖垮菜单
+        modes: Array.isArray(msg.modes) ? msg.modes.slice(0, 80).filter(function (m) {
+          return m && Number.isInteger(m.w) && Number.isInteger(m.h) && m.w > 0 && m.h > 0 && m.w <= 16384 && m.h <= 16384;
+        }).map(function (m) { return { w: m.w, h: m.h, cur: !!m.cur, rec: !!m.rec }; }) : [],
+        current: msg.current && msg.current.w > 0 ? msg.current : null,
+        original: msg.original && msg.original.w > 0 ? msg.original : null
+      };
+      st.res.status = msg.supported ? 'ok' : 'unsupported';
+    }
+    renderResMenu();
+  }
+
+  function onResResult(msg) {
+    clearTimer('resBusy');
+    st.res.busy = false;
+    if (msg.ok) {
+      toast(msg.reset ? '已恢复对方原来的分辨率' : '已把对方分辨率改为 ' + msg.w + '×' + msg.h + '，断开连接后会自动恢复', 4000);
+    } else {
+      toast((msg.reset ? '恢复对方分辨率失败：' : '修改对方分辨率失败：') + resReasonText(msg.reason, msg.msg), 5000);
+    }
+    renderResMenu();
+  }
+
+  /** 「匹配本地窗口」的目标：不超过本窗口（放不下时用本地屏幕）尺寸、宽高比最接近的一档 */
+  function resMatchTarget() {
+    var d = st.res.data;
+    if (!d || !d.modes.length) return null;
+    return R.pickMatch(d.modes, window.innerWidth, window.innerHeight) ||
+      R.pickMatch(d.modes, window.screen.width, window.screen.height) ||
+      d.modes.reduce(function (a, b) { return a.w * a.h <= b.w * b.h ? a : b; });
+  }
+
+  function menuEl(tag, cls, text) {
+    var el = document.createElement(tag);
+    el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+
+  function menuItem(attrs, label, small, opts) {
+    opts = opts || {};
+    var b = menuEl('button', 'menu-item' + (opts.selected ? ' selected' : ''));
+    Object.keys(attrs).forEach(function (k) { b.dataset[k] = attrs[k]; });
+    b.appendChild(menuEl('span', 'check'));
+    b.appendChild(document.createTextNode(label));
+    if (small) b.appendChild(menuEl('small', opts.smallClass || '', small));
+    if (opts.disabled) b.disabled = true;
+    if (opts.title) b.title = opts.title;
+    return b;
+  }
+
+  function currentDisplayInfo() {
+    for (var i = 0; i < st.displays.length; i++) {
+      if (String(st.displays[i].id) === String(st.currentDisplay)) return st.displays[i];
+    }
+    return null;
+  }
+
+  function renderResMenu() {
+    var list = $('res-list');
+    if (!list) return;
+    list.innerHTML = '';
+    var r = st.res;
+    var d = r.data;
+    list.appendChild(menuEl('div', 'menu-title', '对方屏幕分辨率（修改对方系统设置）'));
+    if (r.status === 'unknown' || r.status === 'loading') {
+      list.appendChild(menuEl('div', 'menu-note', '正在读取对方支持的分辨率…'));
+    } else if (r.status === 'old') {
+      list.appendChild(menuEl('div', 'menu-note warn', RES_REASONS.old));
+    } else if (r.status === 'unsupported') {
+      list.appendChild(menuEl('div', 'menu-note warn', resReasonText(d && d.reason, d && d.msg)));
+      // 读取失败 / 一时没对上显示器可能是临时的（如首次运行 PowerShell 超时），给个重试入口
+      if (d && (d.reason === 'error' || d.reason === 'no-device')) {
+        list.appendChild(menuItem({ res: 'retry' }, '重新读取', null, {}));
+      }
+    } else {
+      var match = resMatchTarget();
+      list.appendChild(menuItem({ res: 'match' }, '匹配本地窗口', match ? sizeText(match) : '无合适的档位', {
+        disabled: r.busy || !match,
+        title: '选一个不超过本窗口大小、宽高比最接近的分辨率，画面不用缩放'
+      }));
+      if (d.original) {
+        list.appendChild(menuItem({ res: 'reset' }, '恢复原分辨率', sizeText(d.original), { disabled: r.busy }));
+      }
+      list.appendChild(menuEl('div', 'menu-sep'));
+      d.modes.forEach(function (m) {
+        var tags = [];
+        if (m.cur) tags.push('当前');
+        if (m.rec) tags.push('推荐');
+        list.appendChild(menuItem({ res: m.w + 'x' + m.h }, m.w + ' × ' + m.h, tags.join(' · '), {
+          selected: !!m.cur,
+          disabled: r.busy,
+          smallClass: m.cur ? 'tag-cur' : m.rec ? 'tag-rec' : ''
+        }));
+      });
+      list.appendChild(menuEl('div', 'menu-note', r.busy ? '正在修改对方分辨率…' : '断开连接后自动恢复对方原来的分辨率'));
+    }
+
+    list.appendChild(menuEl('div', 'menu-sep'));
+    list.appendChild(menuEl('div', 'menu-title', '传输清晰度（只影响画面传输，不改对方系统）'));
+    var old = r.status === 'old';
+    if (old) list.appendChild(menuEl('div', 'menu-note warn', RES_REASONS.old));
+    var q = R.QUALITY[st.quality] || R.QUALITY.balanced;
+    var src = currentDisplayInfo();
+    var smalls = {
+      auto: '跟随画质「' + q.label + '」' + (q.maxWidth ? '，最宽 ' + q.maxWidth : '，不缩小'),
+      orig: src && src.width ? src.width + '×' + src.height : '不缩小',
+      '1080': '最高 1920×1080',
+      '720': '最高 1280×720'
+    };
+    ['auto', 'orig', '1080', '720'].forEach(function (v) {
+      list.appendChild(menuItem({ clarity: v }, R.CLARITY[v].label, smalls[v], { selected: st.clarity === v, disabled: old }));
+    });
+  }
+
+  function requestResolution(w, h) {
+    if (st.res.busy || st.res.status !== 'ok') return;
+    var cur = st.res.data && st.res.data.current;
+    if (cur && cur.w === w && cur.h === h) { toast('对方已经是 ' + w + '×' + h); return; }
+    if (!sendCtrl({ t: 'res-set', w: w, h: h })) return;
+    st.res.busy = true;
+    setTimer('resBusy', function () { st.res.busy = false; renderResMenu(); }, RES_BUSY_MS);
+    toast('正在把对方分辨率改为 ' + w + '×' + h + '…', 2500);
+    renderResMenu();
+  }
+
+  function onResMenuClick(key) {
+    if (key === 'retry') {
+      if (st.res.status !== 'unsupported' || !sendCtrl({ t: 'res-get' })) return;
+      st.res.status = 'loading';
+      // 对方没回（理论上不会）就回到原来的失败说明，避免一直「正在读取」
+      setTimer('resRetry', function () {
+        if (st.res.status === 'loading' && st.res.data) { st.res.status = 'unsupported'; renderResMenu(); }
+      }, RES_BUSY_MS);
+      toast('正在重新读取对方支持的分辨率…', 2000);
+      renderResMenu();
+    } else if (key === 'match') {
+      var m = resMatchTarget();
+      if (m) requestResolution(m.w, m.h);
+    } else if (key === 'reset') {
+      if (st.res.busy || !sendCtrl({ t: 'res-reset' })) return;
+      st.res.busy = true;
+      setTimer('resBusy', function () { st.res.busy = false; renderResMenu(); }, RES_BUSY_MS);
+      renderResMenu();
+    } else {
+      var p = /^(\d+)x(\d+)$/.exec(key);
+      if (p) requestResolution(Number(p[1]), Number(p[2]));
+    }
+  }
+
+  function setClarity(v, send) {
+    if (!R.isClarity(v)) return;
+    st.clarity = v;
+    if (send) {
+      sendCtrl({ t: 'clarity', v: v });
+      try { localStorage.setItem(CLARITY_KEY + st.peerId, v); } catch (e) { /* ignore */ }
+    }
+    renderResMenu();
+  }
+
+  function loadClarity() {
+    var v = null;
+    try { v = localStorage.getItem(CLARITY_KEY + st.peerId); } catch (e) { /* ignore */ }
+    setClarity(R.isClarity(v) ? v : 'auto', false);
   }
 
   function displayName(id) {
@@ -570,19 +884,39 @@
     $('st-res').textContent = s.width && s.height ? s.width + '×' + s.height : '--';
     $('st-fps').textContent = (s.fps || 0) + ' fps';
     renderPath(s.path, s.rtt);
+    logIceStats(s);
+  }
+
+  /** 选中的候选对变化时记日志；首帧解码记时间；同一局域网却走中转时提示一次原因 */
+  function logIceStats(s) {
+    var key = R.selectedKey(s.ice);
+    if (key && key !== iceDiag.key) {
+      vlog('[ICE]', iceDiag.key ? '候选对变化' : '已连接', since(), R.formatIceSummary(s.ice));
+      iceDiag.key = key;
+    }
+    if (!iceDiag.firstFrame && s.frames > 0) {
+      iceDiag.firstFrame = true;
+      vlog('首帧已解码', since(), (s.width || 0) + '×' + (s.height || 0));
+    }
+    if (s.path && s.path.lanHint && !iceDiag.lanHintShown) {
+      iceDiag.lanHintShown = true;
+      toast(R.lanHintShort(s.path, R.detectPlatform()), 12000);
+      vlog('[ICE] 同一局域网却走了中转', R.formatIceSummary(s.ice));
+    }
   }
 
   /** 连接类型：直连（本地 host/srflx/prflx）或 中转（relay，附到 TURN 的协议 udp/tcp/tls） */
   function renderPath(path, rtt) {
     var el = $('st-path');
     if (!path) { el.textContent = ''; el.className = 'path'; el.removeAttribute('title'); return; }
-    el.textContent = R.pathText(path);
+    el.textContent = R.pathText(path) + (path.lanHint ? ' · ' + path.lanHint : '');
     el.className = 'path ' + (path.relay ? 'relay' : 'direct');
     var tip = path.relay ?
       '经 TURN 服务器中转' + (path.protocol ? '（' + path.protocol.toUpperCase() + '）' : path.via === 'remote' ? '（对方经中转）' : '') :
       '点对点直连';
     tip += '\n本地候选：' + (path.localType || '?') + '，对方候选：' + (path.remoteType || '?');
     if (rtt != null) tip += '\nRTT：' + rtt + ' ms';
+    if (path.lanHint) tip += '\n\n' + R.lanHintDetail(path, R.detectPlatform());
     el.title = tip;
   }
 
@@ -622,11 +956,15 @@
 
   function flushInput() {
     st.rafId = 0;
+    var wheel = !!(st.wheelX || st.wheelY);
     if (st.pendingMove) {
-      sendInput({ t: 'mm', x: st.pendingMove.x, y: st.pendingMove.y });
+      // 滚轮作用在指针所在的窗口上：要滚动时位置经 ctrl 可靠发出，免得这次移动恰好丢了、滚到别的窗口
+      sendMove(st.pendingMove, wheel);
       st.pendingMove = null;
+    } else if (wheel) {
+      settleMoveNow();
     }
-    if (st.wheelX || st.wheelY) {
+    if (wheel) {
       sendInput({ t: 'wh', dx: Math.round(st.wheelX), dy: Math.round(st.wheelY) });
       st.wheelX = 0;
       st.wheelY = 0;
@@ -639,11 +977,141 @@
     }
   }
 
+  /** 按下 / 抬起鼠标键之前：把没发的移动经 ctrl 可靠发出，保证点击落在正确位置 */
   function flushMoveNow() {
     if (st.pendingMove) {
-      sendInput({ t: 'mm', x: st.pendingMove.x, y: st.pendingMove.y });
+      sendMove(st.pendingMove, true);
       st.pendingMove = null;
     }
+  }
+
+  /** 最后一次经 input 通道发出的移动还没经 ctrl 补发过：现在补发（停下 MOVE_SETTLE_MS 后 / 滚轮前） */
+  function settleMoveNow() {
+    var msg = st.unsettledMove;
+    st.unsettledMove = null;
+    clearTimer('moveSettle');
+    if (msg && st.mmSeq === msg.q) sendCtrl(msg);
+  }
+
+  function bindInput(ch) {
+    st.input = ch;
+    ch.onclose = function () { if (st.input === ch) st.input = null; };
+  }
+
+  /**
+   * 发一次鼠标移动。没按着键时走 input 通道（快，可能丢），停下后经 ctrl 补发最后的位置；
+   * 拖动中（按着键）和点击前走 ctrl（可靠、有序，拖动轨迹不缺点）。
+   */
+  function sendMove(p, reliable) {
+    var seq = ++st.mmSeq;
+    var msg = { t: 'mm', x: p.x, y: p.y, q: seq, fromPlatform: myPlatform };
+    var fast = !reliable && st.pressedButtons.size === 0 && st.input && st.input.readyState === 'open';
+    if (fast && R.sendJson(st.input, msg)) {
+      st.unsettledMove = msg;
+      setTimer('moveSettle', settleMoveNow, MOVE_SETTLE_MS);
+    } else {
+      st.unsettledMove = null;
+      clearTimer('moveSettle');
+      sendCtrl(msg);
+    }
+    st.lastSentMove = { x: p.x, y: p.y };
+    st.lastMoveAt = Date.now();
+    renderRemoteCursor();
+  }
+
+  // ================================================================ 对方光标
+
+  function onRemoteCursor(msg) {
+    st.curCount++;
+    if (R.isCursorShape(msg.s) && msg.s !== st.remoteShape) {
+      st.remoteShape = msg.s;
+      applyPointer();
+    }
+    if (msg.hide) st.remoteCur = null;
+    else if (isFinite(msg.x) && isFinite(msg.y)) st.remoteCur = { x: clamp01(Number(msg.x)), y: clamp01(Number(msg.y)) };
+    else return;
+    renderRemoteCursor();
+  }
+
+  // ================================================================ 本机指针
+
+  /**
+   * 画面上本机指针的样子：「只显示对方的指针」时隐藏（只看画面里对方的指针，一个指针）；
+   * 「显示本机指针」或对方画面里不带指针时显示，形状跟随对方当前的指针形状（对方支持时）。
+   */
+  function applyPointer() {
+    var hide = R.hideLocalPointer(st.cursorMode, st.curInFrame);
+    // 黑边上：鼠标移动不发给对方、画面里的指针停在边上，这时再藏本机指针用户就找不到鼠标了，按普通箭头显示
+    video.style.cursor = !st.pointerOnPicture ? 'default' : hide ? 'none' : R.cursorCss(st.remoteShape);
+    document.body.classList.toggle('pointer-hidden', hide);
+    renderCursorMenu();
+  }
+
+  function renderCursorMenu() {
+    var forced = st.curInFrame === false;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-cursor-mode]'), function (b) {
+      var m = b.dataset.cursorMode;
+      b.classList.toggle('selected', (forced ? 'local' : st.cursorMode) === m);
+      b.disabled = forced && m === 'remote';
+    });
+    var note = $('cursor-note');
+    if (!note) return;
+    if (forced) {
+      note.textContent = '对方画面里没有指针，只能显示本机指针。';
+    } else if (st.cursorMode === 'remote') {
+      note.textContent = '只看画面里对方的指针（它就是你的鼠标），形状和对方一致；会比手上慢一个网络来回。';
+    } else {
+      note.textContent = '本机指针立即响应' + (st.remoteShape ? '，形状跟随对方' : '') + '；画面里对方的指针会稍晚跟上，看起来是两个指针。';
+    }
+  }
+
+  function setCursorMode(mode, save) {
+    if (!R.isCursorMode(mode)) return;
+    st.cursorMode = mode;
+    if (save) { try { localStorage.setItem(CURSOR_MODE_KEY, mode); } catch (e) { /* ignore */ } }
+    applyPointer();
+  }
+
+  function onCursorCaps(msg) {
+    st.curInFrame = msg.inFrame !== false;
+    applyPointer();
+  }
+
+  /** 对方光标是否是对方自己（或对方的程序）移动的：离本地最后发出的位置较远，且本地鼠标最近没在动 */
+  function remoteCursorIsTheirs() {
+    var c = st.remoteCur;
+    if (!c) return false;
+    var m = st.lastSentMove;
+    if (m && Math.abs(c.x - m.x) <= CURSOR_TOLERANCE && Math.abs(c.y - m.y) <= CURSOR_TOLERANCE) return false;
+    var wait = st.lastMoveAt + CURSOR_OWN_MS - Date.now();
+    if (wait > 0) {
+      // 本地刚动过：先不画，等这段时间过去再看（期间可能没有新的光标消息）
+      setTimer('cursorRecheck', renderRemoteCursor, wait + 20);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 画对方光标：抓屏画面不一定带光标（Windows 上常见），只动鼠标时画面也不会更新，
+   * 所以对方自己移动鼠标时由控制端按被控端发来的坐标画出来；本地在操作时本地鼠标就是对方光标，不另画。
+   */
+  function renderRemoteCursor() {
+    var el = $('remote-cursor');
+    var show = st.phase === 'streaming' && remoteCursorIsTheirs();
+    if (show) {
+      var r = video.getBoundingClientRect();
+      var p = R.videoToElement(st.remoteCur.x, st.remoteCur.y, r, video.videoWidth, video.videoHeight);
+      var sr = $('stage').getBoundingClientRect();
+      var x = p ? r.left + p.left : -1;
+      var y = p ? r.top + p.top : -1;
+      if (!p || x < sr.left || x >= sr.right || y < sr.top || y >= sr.bottom) {
+        show = false;
+      } else {
+        el.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px)';
+      }
+    }
+    el.classList.toggle('show', show);
   }
 
   function updatePan(e) {
@@ -671,6 +1139,8 @@
     if (!dragging && isOverUi(e.target)) { st.pan.vx = st.pan.vy = 0; return; }
     updatePan(e);
     var p = mapPoint(e.clientX, e.clientY);
+    var onPicture = !!(p && p.inside);
+    if (onPicture !== st.pointerOnPicture) { st.pointerOnPicture = onPicture; applyPointer(); }
     if (!p) return;
     if (!p.inside && !dragging) return;
     st.pendingMove = { x: clamp01(p.x), y: clamp01(p.y) };
@@ -804,7 +1274,9 @@
   // ================================================================ 工具栏
 
   function closeMenus() {
-    Array.prototype.forEach.call(document.querySelectorAll('.tb-item.open'), function (el) { el.classList.remove('open'); });
+    var had = false;
+    Array.prototype.forEach.call(document.querySelectorAll('.tb-item.open'), function (el) { el.classList.remove('open'); had = true; });
+    if (had && typeof tbScheduleHide === 'function') tbScheduleHide();
   }
 
   function setQuality(level) {
@@ -814,6 +1286,7 @@
     Array.prototype.forEach.call(document.querySelectorAll('[data-quality]'), function (b) {
       b.classList.toggle('selected', b.dataset.quality === level);
     });
+    renderResMenu();
   }
 
   function applyScale() {
@@ -832,6 +1305,7 @@
       stage.scrollLeft = 0;
       stage.scrollTop = 0;
     }
+    renderRemoteCursor();
   }
 
   function setFullScreen(on) {
@@ -850,6 +1324,7 @@
     }).catch(function () { /* ignore */ });
   }
   window.addEventListener('resize', function () {
+    renderRemoteCursor();
     clearTimer('fsSync');
     st.timers.fsSync = setTimeout(syncFullScreen, 200);
   });
@@ -914,13 +1389,105 @@
   // 工具栏按钮不抢焦点（保持键盘转发）
   toolbar.addEventListener('mousedown', function (e) { e.preventDefault(); });
 
+  // ---------------------------------------------------------------- 工具栏自动收起
+  // 出画面约 3 秒后自动收起成顶部小把手；鼠标移到窗口最顶部几像素（工具栏左右范围内）或悬停把手时展开，
+  // 离开工具栏 1.5 秒后再收起；下拉菜单打开期间不收起；「固定工具栏」后不自动收起（记在 localStorage）。
+  // 热区只看 mousemove 的坐标，不拦截事件，顶部的鼠标移动照常发给远端。
+  var TB_FIRST_HIDE_MS = 3000;
+  var TB_LEAVE_HIDE_MS = 1500;
+  var TB_HOTZONE_PX = 6;
+  var TB_HOTZONE_DWELL_MS = 150; // 鼠标只是快速划过顶部（比如去点远端的菜单栏）不展开
+  var TB_PIN_KEY = 'ppdesk.viewer.toolbarPinned';
+  var tbHover = false;
+  var tbPinned = false;
+  try { tbPinned = localStorage.getItem(TB_PIN_KEY) === '1'; } catch (e) { /* ignore */ }
+
+  function tbCollapsed() { return toolbar.classList.contains('collapsed'); }
+  function tbMenuOpen() { return !!document.querySelector('.tb-item.open'); }
+
+  function tbShow() {
+    clearTimer('tbHotzone');
+    toolbar.classList.remove('collapsed');
+  }
+  function tbHide() {
+    clearTimer('tbHide');
+    clearTimer('tbHotzone');
+    toolbar.classList.add('collapsed');
+    closeMenus();
+  }
+  /** 稍后自动收起（固定、菜单打开、鼠标在工具栏上时不收） */
+  function tbScheduleHide(ms) {
+    clearTimer('tbHide');
+    if (tbPinned || st.phase !== 'streaming' || tbCollapsed()) return;
+    setTimer('tbHide', function () {
+      if (tbPinned || tbHover || tbMenuOpen() || st.phase !== 'streaming') return;
+      tbHide();
+    }, ms || TB_LEAVE_HIDE_MS);
+  }
+  function tbSetPinned(on) {
+    tbPinned = !!on;
+    try { localStorage.setItem(TB_PIN_KEY, tbPinned ? '1' : '0'); } catch (e) { /* ignore */ }
+    var b = $('btn-pin');
+    b.classList.toggle('active', tbPinned);
+    b.setAttribute('aria-pressed', tbPinned ? 'true' : 'false');
+    b.title = tbPinned ? '取消固定（工具栏会自动收起）' : '固定工具栏（不自动收起）';
+    if (tbPinned) clearTimer('tbHide');
+    else if (!tbHover) tbScheduleHide();
+  }
+  /** 进入远程画面：先完整显示，约 3 秒后收起 */
+  function tbOnStreaming() {
+    tbShow();
+    tbScheduleHide(TB_FIRST_HIDE_MS);
+  }
+  tbSetPinned(tbPinned);
+  (function () {
+    var m = null;
+    try { m = localStorage.getItem(CURSOR_MODE_KEY); } catch (e) { /* ignore */ }
+    setCursorMode(R.isCursorMode(m) ? m : R.CURSOR_MODE_DEFAULT, false);
+  })();
+
+  ['toolbar', 'toolbar-handle'].forEach(function (id) {
+    $(id).addEventListener('mouseenter', function () {
+      tbHover = true;
+      clearTimer('tbHide');
+      if (id === 'toolbar-handle') tbShow();
+    });
+    $(id).addEventListener('mouseleave', function () {
+      tbHover = false;
+      tbScheduleHide();
+    });
+  });
+  // 鼠标离开窗口（比如移到别的程序）：mouseleave 不一定触发，补一次
+  document.addEventListener('mouseleave', function () {
+    if (tbHover) { tbHover = false; tbScheduleHide(); }
+  });
+
+  /** 收起状态下，鼠标停在窗口最顶部几像素（工具栏左右范围内）→ 展开 */
+  function tbCheckHotzone(e) {
+    if (st.phase !== 'streaming' || !tbCollapsed()) return;
+    var inZone = e.clientY >= 0 && e.clientY <= TB_HOTZONE_PX;
+    if (inZone) {
+      var r = $('toolbar').getBoundingClientRect();
+      var slack = 40;
+      inZone = e.clientX >= r.left - slack && e.clientX <= r.right + slack;
+    }
+    if (!inZone) { clearTimer('tbHotzone'); return; }
+    if (st.timers.tbHotzone) return;
+    setTimer('tbHotzone', function () {
+      if (st.phase !== 'streaming' || !tbCollapsed()) return;
+      tbShow();
+      tbScheduleHide(); // 鼠标没移进工具栏，1.5 秒后再收起
+    }, TB_HOTZONE_DWELL_MS);
+  }
+  window.addEventListener('mousemove', tbCheckHotzone, true);
+
   toolbar.addEventListener('click', function (e) {
     var menuBtn = e.target.closest('[data-menu]');
     if (menuBtn) {
       var item = menuBtn.parentElement;
       var wasOpen = item.classList.contains('open');
       closeMenus();
-      if (!wasOpen) item.classList.add('open');
+      if (!wasOpen) { item.classList.add('open'); clearTimer('tbHide'); }
       return;
     }
     var q = e.target.closest('[data-quality]');
@@ -929,6 +1496,31 @@
       setQuality(q.dataset.quality);
       sendCtrl({ t: 'quality', level: st.quality });
       toast('画质已切换为「' + R.QUALITY[st.quality].label + '」');
+      return;
+    }
+    var cm = e.target.closest('[data-cursor-mode]');
+    if (cm) {
+      closeMenus();
+      if (cm.disabled) return;
+      if (cm.dataset.cursorMode !== st.cursorMode) {
+        setCursorMode(cm.dataset.cursorMode, true);
+        toast(st.cursorMode === 'remote' ? '已改为只显示对方的指针' : '已改为显示本机指针');
+      }
+      return;
+    }
+    var rs = e.target.closest('[data-res]');
+    if (rs) {
+      closeMenus();
+      onResMenuClick(rs.dataset.res);
+      return;
+    }
+    var cl = e.target.closest('[data-clarity]');
+    if (cl) {
+      closeMenus();
+      if (cl.dataset.clarity !== st.clarity) {
+        setClarity(cl.dataset.clarity, true);
+        toast('传输清晰度已切换为「' + R.CLARITY[st.clarity].label + '」');
+      }
       return;
     }
     var d = e.target.closest('[data-display-id]');
@@ -971,10 +1563,14 @@
         disconnect();
         break;
       case 'collapse':
-        toolbar.classList.add('collapsed');
+        tbHide();
         break;
       case 'expand':
-        toolbar.classList.remove('collapsed');
+        tbShow();
+        break;
+      case 'pin':
+        tbSetPinned(!tbPinned);
+        toast(tbPinned ? '工具栏已固定，不再自动收起' : '已取消固定，工具栏会自动收起', 1500);
         break;
       default:
         break;
@@ -1224,6 +1820,7 @@
     setQuality('balanced');
     renderKeysMenu();
     renderDisplays();
+    renderResMenu();
     refreshSubmit();
 
     if (!ED) {
@@ -1241,6 +1838,7 @@
       if (s.peerId) st.peerId = String(s.peerId);
       if (s.peerName && !st.hostName) st.hostName = String(s.peerName);
       if (R.isQuality(s.defaultQuality)) setQuality(s.defaultQuality);
+      loadClarity();
       Array.prototype.forEach.call(document.querySelectorAll('.peer-id-text'), function (el) {
         el.textContent = R.formatId(st.peerId);
       });

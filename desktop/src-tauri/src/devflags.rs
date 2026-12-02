@@ -45,6 +45,19 @@ pub fn fake_loss() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// PPDESK_FAKE_PANIC=capture|encode|input|file：在对应工作线程里故意 panic 一次，验证出错只影响本会话、程序不退出
+pub fn fake_panic() -> ppdesk_host::FakePanic {
+    if !cfg!(feature = "dev-flags") {
+        return ppdesk_host::FakePanic::None;
+    }
+    ppdesk_host::FakePanic::parse(&std::env::var("PPDESK_FAKE_PANIC").unwrap_or_default())
+}
+
+/// PPDESK_FAKE_SCREEN_MODE=cursor：测试画面里画出光标（cur-caps inFrame:true）；默认不画，与真实抓屏一样经 cur 消息同步光标
+pub fn fake_cursor_in_frame() -> bool {
+    cfg!(feature = "dev-flags") && std::env::var("PPDESK_FAKE_SCREEN_MODE").map(|v| v == "cursor").unwrap_or(false)
+}
+
 /// PPDESK_DOWNLOAD_DIR：接收文件存到这里（测试用，不往用户的「下载」里写）
 pub fn download_dir() -> Option<PathBuf> {
     if !cfg!(feature = "dev-flags") {
@@ -76,6 +89,12 @@ pub fn describe() -> String {
     }
     if fake_loss() > 0.0 {
         v.push("FAKE_LOSS");
+    }
+    if fake_panic() != ppdesk_host::FakePanic::None {
+        v.push("FAKE_PANIC");
+    }
+    if fake_cursor_in_frame() {
+        v.push("FAKE_SCREEN_MODE");
     }
     if download_dir().is_some() {
         v.push("DOWNLOAD_DIR");

@@ -39,6 +39,8 @@ impl HostEnv for Env {
     }
 }
 
+static FAKE_PANIC_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Default)]
 pub struct HostManager {
     sessions: Mutex<HashMap<String, HostSession>>,
@@ -56,6 +58,13 @@ impl HostManager {
             fake_screens: crate::devflags::fake_screen_count(),
             fake_input: crate::devflags::fake_input(),
             fake_loss: crate::devflags::fake_loss(),
+            // 只在本进程的第一个会话里模拟出错，之后的连接应恢复正常（验证出错不影响后续会话）
+            fake_panic: if FAKE_PANIC_USED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                ppdesk_host::FakePanic::None
+            } else {
+                crate::devflags::fake_panic()
+            },
+            fake_cursor_in_frame: crate::devflags::fake_cursor_in_frame(),
             user_data: core.user_data().clone(),
         };
         let env = Arc::new(Env { core: core.clone() });

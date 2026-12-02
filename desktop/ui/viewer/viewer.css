@@ -45,6 +45,27 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 }
 #stage.original #video { flex: none; }
 body:not(.state-streaming) #video { visibility: hidden; }
+/* 对方的光标（左上角即热点）；对方自己移动鼠标时才显示，本地鼠标在操作时隐藏 */
+#remote-cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  pointer-events: none;
+  display: none;
+  will-change: transform;
+}
+#remote-cursor.show { display: block; }
+body:not(.state-streaming) #remote-cursor { display: none; }
+#remote-cursor svg {
+  display: block;
+  width: 16px;
+  height: 22px;
+  fill: #fff;
+  stroke: #000;
+  stroke-width: 1.3;
+  filter: drop-shadow(0 0 2px rgba(31, 111, 255, .9));
+}
 #stage::-webkit-scrollbar { width: 10px; height: 10px; }
 #stage::-webkit-scrollbar-thumb { background: rgba(255,255,255,.25); border-radius: 5px; }
 #stage::-webkit-scrollbar-corner { background: #000; }
@@ -117,7 +138,7 @@ body.state-ended #card-ended { display: block; }
   border-radius: 10px;
   background: #fff;
   font: 600 22px/48px "SF Mono", Menlo, Consolas, monospace;
-  letter-spacing: 6px;
+  letter-spacing: 1px;
   text-align: center;
   text-transform: none;
   outline: none;
@@ -170,21 +191,31 @@ body.state-streaming #toolbar-wrap { display: flex; }
   justify-content: center;
 }
 #toolbar-wrap.collapsed #toolbar { transform: translateY(-140%); opacity: 0; pointer-events: none; position: absolute; }
+/* 收起后只留顶部正中的小把手（48×14），其余区域不拦截发往远端的鼠标；
+   鼠标移到窗口最顶部几像素或悬停把手时自动展开（viewer.js 工具栏自动收起） */
 #toolbar-handle {
   display: none;
-  width: 56px;
-  height: 16px;
-  border: 0;
-  border-radius: 0 0 8px 8px;
-  background: rgba(28, 28, 32, .8);
+  width: 64px;
+  height: 18px;
+  border: 1px solid rgba(255,255,255,.28);
+  border-top: 0;
+  border-radius: 0 0 10px 10px;
+  background: rgba(28, 28, 32, .82);
+  box-shadow: 0 2px 8px rgba(0,0,0,.35);
   color: #fff;
   cursor: pointer;
   align-items: center;
   justify-content: center;
   padding: 0;
+  transition: background .15s;
 }
-#toolbar-handle:hover { background: #1f6fff; }
-#toolbar-handle svg { width: 14px; height: 14px; }
+#toolbar-handle:hover { background: #1f6fff; color: #fff; }
+#toolbar-handle svg { width: 16px; height: 16px; stroke-width: 2.6; }
+/* 收起按钮：带文字、浅底色，比普通图标按钮更醒目 */
+#btn-collapse { background: rgba(255,255,255,.10); box-shadow: inset 0 0 0 1px rgba(255,255,255,.18); margin-left: 2px; }
+#btn-collapse:hover { background: #1f6fff; box-shadow: none; }
+#btn-pin svg { transform: rotate(35deg); }
+#btn-pin.active svg { fill: currentColor; transform: none; }
 #toolbar-wrap.collapsed #toolbar-handle { display: flex; }
 
 .tb-peer { display: flex; align-items: center; gap: 6px; padding: 0 8px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; color: #d1d1d6; }
@@ -266,6 +297,18 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
 .menu-item.selected .check::before { content: "✓"; }
 .menu-item:disabled { opacity: .4; cursor: default; background: transparent; }
 .menu-title { padding: 6px 10px 4px; font-size: 11px; color: #8e8e93; }
+.menu-sep { height: 1px; margin: 5px 4px; background: rgba(255,255,255,.1); }
+/* 说明文字（不支持修改的原因等）：允许换行 */
+.menu-note { padding: 6px 10px 8px; color: #aeaeb2; font-size: 12px; line-height: 1.5; white-space: normal; max-width: 300px; }
+.menu-note.warn { color: #ffb340; }
+.cursor-menu .menu-note { max-width: 280px; }
+/* 分辨率菜单：档位多时可滚动 */
+.res-menu { min-width: 260px; max-height: calc(100vh - 64px); overflow-y: auto; overscroll-behavior: contain; }
+.res-menu::-webkit-scrollbar { width: 8px; }
+.res-menu::-webkit-scrollbar-thumb { background: rgba(255,255,255,.2); border-radius: 4px; }
+.menu-item small.tag-cur { color: #6ea2ff; }
+.menu-item small.tag-rec { color: #30d158; }
+.menu-item:hover small.tag-cur, .menu-item:hover small.tag-rec { color: #fff; }
 .menu-empty { padding: 8px 10px; color: #8e8e93; }
 
 /* ---------------------------------------------------------------- 提示条 / toast */
@@ -306,6 +349,8 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
   max-width: 70vw;
   animation: toast-in .18s ease;
 }
+/* 下拉菜单打开时提示条退到工具栏（含菜单）下面，不挡住正在看的菜单项 */
+body:has(.tb-item.open) #toasts { z-index: 29; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } }
 
 /* ---------------------------------------------------------------- 文件传输 */
@@ -356,3 +401,20 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
 }
 #drop-hint > div { padding: 14px 22px; border-radius: 12px; background: rgba(0,0,0,.55); }
 body.dragging #drop-hint { display: flex; }
+
+/* 窗口较窄时次要按钮只留图标（悬停有 title 提示），保证工具栏一行放下、「收起」按钮不被挤到第二行 */
+@media (max-width: 1440px) {
+  #btn-scale > span, #btn-file > span, #btn-clip > span:not(.switch), [data-menu="keys"] > span, [data-menu="cursor"] > span { display: none; }
+  #btn-scale, #btn-file, #btn-clip, [data-menu="keys"], [data-menu="cursor"] { padding: 0 7px; }
+}
+/* 加了「分辨率」按钮后工具栏更宽：1200 以下它也只留图标、设备名收窄，保证一行放下 */
+@media (max-width: 1200px) {
+  [data-menu="res"] > span { display: none; }
+  [data-menu="res"] { padding: 0 7px; }
+  .tb-peer { max-width: 130px; }
+}
+@media (max-width: 1100px) {
+  #tb-stats .path, #st-res { display: none; }
+  /* 加了「指针」按钮后：只留图标的下拉按钮再去掉小箭头，保证 1000 宽时仍一行放下 */
+  [data-menu="keys"] > .caret, [data-menu="cursor"] > .caret, [data-menu="res"] > .caret { display: none; }
+}

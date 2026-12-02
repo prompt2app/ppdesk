@@ -1,6 +1,6 @@
 # PP远程 PPDesk
 
-仓库地址：<https://github.com/prompt2app/ppdesk> · 许可证：[MIT](LICENSE)
+仓库地址：<https://github.com/prompt2app/ppdesk> · 许可证：[AGPL-3.0](LICENSE)
 
 跨平台（macOS / Windows）远程桌面协助工具，使用方式和常见的「设备 ID + 验证码」类远程软件一样：把本机 ID 和验证码告诉伙伴，伙伴输入后就能看到并操作你的电脑。名称、界面和图标都是原创的。
 
@@ -16,7 +16,7 @@
 | 验证方式 | 仅临时验证码 / 仅固定密码 / 两者都可；临时验证码 8 位，可设为每次远控结束后自动刷新 |
 | 安全 | 同一次连接最多试 5 次；同一设备 10 分钟内错 10 次锁 10 分钟；不论来自哪个设备，10 分钟内累计错 20 次暂停接受连接 10 分钟；固定密码区分大小写；可开启「需要本机确认」（30 秒不处理自动拒绝）；关闭「允许他人远程协助」立即断开所有被控会话 |
 | 远程控制 | 鼠标（移动/按键/滚轮）、键盘（含 ⌘/Ctrl 跨平台互换）、Ctrl+Alt+Del、Win/Cmd 等快捷键菜单 |
-| 画面 | 多显示器切换、流畅/均衡/高清三档画质、适应窗口/原始大小、全屏，实时显示延迟、码率、分辨率、帧率、连接类型（直连 / 中转 UDP·TCP·TLS）；弱网时被控端自动降码率、网络恢复后回升 |
+| 画面 | 多显示器切换、流畅/均衡/高清三档画质、修改对方屏幕分辨率（含「匹配本地窗口」，断开后自动恢复）与传输清晰度（自动/原画/1080p/720p）、适应窗口/原始大小、全屏，实时显示延迟、码率、分辨率、帧率、连接类型（直连 / 中转 UDP·TCP·TLS）；弱网时被控端自动降码率、网络恢复后回升 |
 | 剪贴板 | 双向文本同步（可关闭） |
 | 文件 | 拖进窗口或点「发送文件」，发到对方的「下载」目录，重名时自动加 (1) |
 | 被控端提示 | 屏幕顶部悬浮条显示谁在控制、时长，可随时断开 |
@@ -77,10 +77,12 @@ PPDESK_USER_DATA=/tmp/ed-b npx electron .
 | `PPDESK_SERVER` | 信令地址（优先于设置里的地址） |
 | `PPDESK_USER_DATA` | 指定数据目录，设置后不做单实例限制 |
 | `PPDESK_FAKE_SCREEN=1` | 不抓屏，改发 1280x720 的测试动画 |
+| `PPDESK_FAKE_SCREEN_MODE` | 假屏幕内容：`anim`（默认动画）/ `desktop`（静止桌面，只在操作时变化，光标不进画面）/ `desktop-cursor`（光标画进画面） |
 | `PPDESK_FAKE_INPUT=1` | 不注入键鼠，改写到 `<数据目录>/input-log.jsonl` |
 | `PPDESK_AUTO_ACCEPT=1` | 开启「需要本机确认」时自动同意（测试用） |
 | `PPDESK_SHOW_HOST=1` | 显示被控端的 host 窗口（调试） |
 | `PPDESK_DOWNLOAD_DIR` | 接收文件的保存目录（默认系统「下载」目录） |
+| `PPDESK_INPUT_UTILITY` | 输入注入放到独立子进程（utilityProcess）：`1` 强制启用、`0` 强制关闭；不设时 Windows 启用、mac 关闭。安装包里也有效 |
 
 `FAKE_*`、`AUTO_ACCEPT`、`SHOW_HOST`、`DOWNLOAD_DIR` 这几个测试开关只在开发运行（`npm start` / `npx electron .`）时生效，打包后的安装包会忽略。`PPDESK_SERVER` 在安装包里仍然有效，主界面「本机」页和设置里会标明「由环境变量锁定」。
 
@@ -205,4 +207,7 @@ npm run dist:win:zip  # dist/PPDesk-<版本>-win-x64.zip（免安装版，在 Ma
 
 ## 许可
 
-[MIT](LICENSE) © 2026 prompt2app
+[GNU AGPL-3.0-only](LICENSE) © 2026 prompt2app
+
+- 0.1.7 及以前发布的版本仍按当时的 MIT 许可；之后的版本按 AGPL-3.0-only 发布。
+- 修改本项目（包括 `server/` 信令服务器）后通过网络对外提供服务的，按 AGPL 第 13 条需要向使用者提供修改后的对应源码。

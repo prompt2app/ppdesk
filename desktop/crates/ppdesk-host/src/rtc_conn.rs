@@ -1,8 +1,8 @@
 //! webrtc-rs 连接的搭建（SPEC-RS §4.5）：只注册 H.264（PT 102，42e01f，packetization-mode=1），
-//! NACK / RTCP 报告默认拦截器 + 把 PLI/FIR 交给应用的拦截器；ICE 服务器只用 stun: 和 UDP 的 turn:
+//! NACK 响应（发送缓冲 [`NACK_BUFFER`] 包）、RTCP 报告、TWCC 拦截器 + 把 PLI/FIR 交给应用的拦截器；ICE 服务器只用 stun: 和 UDP 的 turn:
 //! （webrtc-rs 不支持 TURN over TCP/TLS）；本机所有网卡的 UDP 候选，mDNS 只查询（能解析浏览器的 .local 候选）。
 
-use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtc::interceptor::{Attribute, Interceptor, NackResponderBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket};
 use rtc::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
@@ -14,14 +14,18 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use webrtc::peer_connection::{
-    register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, SettingEngineBuilder,
+    configure_rtcp_reports, configure_simulcast_extension_headers, configure_twcc_receiver_only, MediaEngine, PeerConnection,
+    PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceServer, RTCPeerConnectionIceEvent,
+    RTCPeerConnectionState, SettingEngineBuilder,
 };
 
 pub const H264_PT: u8 = 102;
 pub const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 pub const MAX_ICE_SERVERS: usize = 16;
 pub const MAX_MESSAGE_SIZE: u32 = 256 * 1024;
+/// NACK 响应的发送缓冲（包数，须为 2 的幂）：默认 1024 包在 12Mbps 时不到 1 秒，大 IDR 之后的 NACK 可能已找不到包；
+/// 4096 包约 3 秒（SPEC-RS §18.6）
+pub const NACK_BUFFER: u16 = 4096;
 
 pub fn h264_codec() -> RTCRtpCodec {
     RTCRtpCodec {
@@ -138,6 +142,21 @@ impl Interceptor for KeyframeRequestInterceptor {
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
+/// 与 webrtc-rs 的 register_default_interceptors 相同，只是 NACK 响应缓冲加大到 [`NACK_BUFFER`]；
+/// 被控端只发不收视频，不需要 NACK 生成器
+fn interceptors(me: &mut MediaEngine) -> Result<Registry, String> {
+    for parameter in ["", "pli"] {
+        me.register_feedback(
+            rtc::rtp_transceiver::rtp_sender::RTCPFeedback { typ: "nack".into(), parameter: parameter.into() },
+            RtpCodecKind::Video,
+        );
+    }
+    let reg = Registry::new().with(Slot::NackResponder, NackResponderBuilder::new().with_size(NACK_BUFFER).build());
+    configure_simulcast_extension_headers(me).map_err(|e| format!("注册头扩展失败：{e}"))?;
+    let reg = configure_twcc_receiver_only(reg, me).map_err(|e| format!("注册 TWCC 失败：{e}"))?;
+    Ok(configure_rtcp_reports(reg))
+}
+
 /// 判断 RTCP 包列表里有没有关键帧请求
 pub fn has_keyframe_request(pkts: &[Box<dyn rtc::rtcp::Packet>]) -> bool {
     pkts.iter().any(|p| p.as_any().is::<PictureLossIndication>() || p.as_any().is::<FullIntraRequest>())
@@ -152,7 +171,7 @@ pub async fn build(ice: &Value, events: mpsc::UnboundedSender<PcEvent>) -> Resul
         rtc::rtp_transceiver::rtp_sender::RTCPFeedback { typ: "ccm".into(), parameter: "fir".into() },
         RtpCodecKind::Video,
     );
-    let reg = register_default_interceptors(Registry::new(), &mut me).map_err(|e| format!("注册拦截器失败：{e}"))?;
+    let reg = interceptors(&mut me)?;
     let reg = reg.with(Slot::from(14_000), KeyframeRequestInterceptor::default());
     let servers = ice_servers(ice);
     let cfg = RTCConfigurationBuilder::new().with_ice_servers(servers).build();

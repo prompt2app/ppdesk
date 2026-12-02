@@ -5,11 +5,13 @@ const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { app, BrowserWindow, dialog, screen } = require('electron');
+const { fileURLToPath } = require('url');
+const { app, BrowserWindow, dialog, screen, powerSaveBlocker } = require('electron');
 const input = require('./input');
 const auth = require('./auth');
 const devflags = require('./devflags');
 const { sanitizeFileName } = require('./filename');
+const { createPowerBlock } = require('./power-block');
 
 const RENDERER_DIR = path.join(__dirname, '..', 'renderer');
 const PRELOAD_DIR = path.join(__dirname, '..', 'preload');
@@ -44,8 +46,21 @@ const RESERVED_KINDS = new Set(['challenge', 'auth', 'auth-result']);
 const VIEWER_KINDS = new Set(['answer', 'ice', 'hangup']);
 const HOST_KINDS = new Set(['offer', 'ice', 'hangup']);
 
-const OVERLAY_W = 560;
-const OVERLAY_H = 48;
+// 被控端悬浮条：平时缩成屏幕顶部正中的小标签（窗口真的缩小，不挡本机点击），
+// 鼠标移上去展开成完整条（含断开按钮），离开 2 秒后缩回；可拖到屏幕左/右边缘贴边。
+const OVERLAY_W = 560; // 完整条量不出宽度时的兜底宽度
+const OVERLAY_MIN_W = 240;
+const OVERLAY_MAX_W = 760;
+const OVERLAY_H = 46; // 完整条 38 + 上下各 4 留白
+const OVERLAY_MINI_W = 132;
+const OVERLAY_MINI_W_MULTI = 156; // 多个会话时多一个数量角标
+const OVERLAY_MINI_H = 28;
+const OVERLAY_TOP_GAP = 4;
+const OVERLAY_POLL_MS = 120; // 轮询鼠标位置（窗口小且透明，靠渲染进程 hover 不可靠，也省去额外 IPC）
+const OVERLAY_LEAVE_MS = 2000;
+const OVERLAY_INTRO_MS = 3000; // 刚开始被控时先完整显示 3 秒，让本机用户看清是谁在控制
+const OVERLAY_SNAP_PX = 40; // 拖到离屏幕左/右边缘这么近就贴边
+const OVERLAY_MOVE_SETTLE_MS = 400; // 拖动停下这么久才算拖完（mac 的 moved 在拖动中会连续触发）
 
 function fmtId(id) {
   return id ? String(id).replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3') : '';
@@ -55,6 +70,21 @@ function isPlainObject(v) {
 }
 function strOr(v, max, def = '') {
   return typeof v === 'string' ? v.slice(0, max) : def;
+}
+/** 是否本应用自己的 host 页面（file:// .../renderer/host/host.html），交付输入通道前校验 */
+function isHostPage(url) {
+  if (typeof url !== 'string' || !url.startsWith('file:')) return false;
+  try {
+    let p = path.resolve(fileURLToPath(url));
+    let want = path.resolve(RENDERER_DIR, 'host', 'host.html');
+    if (process.platform === 'win32') {
+      p = p.toLowerCase();
+      want = want.toLowerCase();
+    }
+    return p === want;
+  } catch (_) {
+    return false;
+  }
 }
 function validPeerPlatform(p) {
   return p === 'mac' || p === 'win' || p === 'linux' ? p : '';
@@ -109,7 +139,12 @@ class SessionManager extends EventEmitter {
     this.presence = Object.create(null); // id -> boolean
     this.presenceWaiters = [];
     this.overlay = null;
+    this._ov = null; // 悬浮条形态（展开/小标签、位置锚点、轮询定时器）
     this.presenceTimer = setInterval(() => this.pollPresence(), PRESENCE_INTERVAL_MS);
+    // 被控期间阻止系统睡眠 / 熄屏（会话状态每次变化时在 _changed 里更新）
+    this.power = createPowerBlock(powerSaveBlocker, (...a) => this.log(...a));
+    // 被控端分辨率管理（resolution.js）；会话结束时恢复它改过的分辨率
+    this.resolution = opts.resolution || null;
   }
 
   // =================== 公共：状态 ===================
@@ -131,6 +166,7 @@ class SessionManager extends EventEmitter {
   }
 
   _changed() {
+    this.power.update(this._hostCount(['active']) > 0);
     this.emit('change');
   }
 
@@ -856,7 +892,7 @@ class SessionManager extends EventEmitter {
       skipTaskbar: !SHOW_HOST,
       webPreferences: baseWebPreferences('host-preload.js', {
         backgroundThrottling: false,
-        additionalArguments: devflags.FAKE_SCREEN ? ['--ppdesk-fake-screen'] : [],
+        additionalArguments: devflags.FAKE_SCREEN ? ['--ppdesk-fake-screen', '--ppdesk-fake-screen-mode=' + devflags.FAKE_SCREEN_MODE] : [],
       }),
     });
     h.win = win;
@@ -866,6 +902,13 @@ class SessionManager extends EventEmitter {
     require('./filelog').attachWebContents(wc, 'host');
     wc.on('did-start-loading', () => {
       h.subscribed = false;
+    });
+    // 页面（重新）加载完成：交付直连输入注入子进程的 MessagePort（Windows 默认启用，见 input-utility.js）。
+    // 只交给本会话自己的 host 页面，且会话必须仍是已认证的 active 状态。
+    wc.on('did-finish-load', () => {
+      const valid = () => h.state === 'active' && h.win === win && !win.isDestroyed() && isHostPage(wc.getURL());
+      if (!valid()) return;
+      input.attachHost(h.connId, wc, h.peerPlatform, valid);
     });
     wc.on('render-process-gone', () => this._endHost(h, 'host-crashed', true));
     win.on('closed', () => {
@@ -917,6 +960,9 @@ class SessionManager extends EventEmitter {
     if (h.confirmAbort) h.confirmAbort();
     if (sendBye) this._sendBye(h.connId, reason);
     input.endSession(h.connId);
+    if (this.resolution) {
+      this.resolution.release(h.connId, '会话结束：' + reason).catch((e) => this.log('恢复分辨率失败', e.message));
+    }
     for (const id of Array.from(h.files.keys())) this.hostSaveFileAbort(h, id);
     if (h.win && !h.win.isDestroyed()) {
       this.wcRoles.delete(h.win.webContents.id);
@@ -972,7 +1018,7 @@ class SessionManager extends EventEmitter {
       connId: h.connId,
       displayId: evt.displayId,
       // 快捷键菜单的组合键按对方（被控端）系统编写，viewer 以 fromPlatform 标明，优先采用以免再做 Meta/Control 互换
-      fromPlatform: evt.t === 'combo' ? evt.fromPlatform || h.peerPlatform : h.peerPlatform || evt.fromPlatform,
+      fromPlatform: input.pickFromPlatform(evt, h.peerPlatform),
       toast: (msg) => this._deliverHost(h, { kind: 'toast', msg }),
     });
   }
@@ -984,13 +1030,51 @@ class SessionManager extends EventEmitter {
     this._updateOverlay();
     if (first && process.platform === 'win32') {
       // UIPI：普通权限进程无法操作管理员窗口和 UAC 安全桌面，注入会被系统静默丢弃
+      // 每个控制端只提示一次（之前每次连接都弹，太吵）；记在配置 uacHintPeers 里，最多记 50 个
+      const shown = (this.store && typeof this.store.get === 'function' && this.store.get('uacHintPeers')) || [];
       const admin = isWindowsAdmin();
-      if (!admin) {
+      if (!admin && h.peerId && !shown.includes(h.peerId)) {
+        try { this.store.set({ uacHintPeers: [h.peerId].concat(shown).slice(0, 50) }); } catch (_) { /* ignore */ }
         this._deliverHost(h, {
           kind: 'toast',
           msg: '提示：对方电脑弹出 UAC 授权框或前台是管理员程序时，无法远程操作（画面也可能暂停）。请让对方手动处理，或以管理员身份运行PP远程。',
         });
       }
+    }
+  }
+
+  // ---- 分辨率 ----
+
+  hostResList(h, displayId) {
+    if (h.state !== 'active' || !this.resolution) return { supported: false, reason: 'unsupported' };
+    return this.resolution.list(displayId).catch((e) => {
+      this.log('读取分辨率失败', e.message);
+      return { supported: false, reason: 'error', msg: String(e.message || '').slice(0, 200) };
+    });
+  }
+
+  hostResSet(h, displayId, w, hh) {
+    if (h.state !== 'active' || !this.resolution) return { ok: false, w, h: hh, reason: 'unsupported' };
+    return this.resolution.set(h.connId, displayId, w, hh).then((r) => {
+      // 改的过程中会话结束了（排队等 PowerShell 期间对方断开）：立即恢复
+      if (h.state !== 'active') this.resolution.release(h.connId, '会话已结束').catch(() => {});
+      return r;
+    }, (e) => {
+      this.log('修改分辨率失败', e.message);
+      return { ok: false, w, h: hh, reason: 'failed', msg: String(e.message || '').slice(0, 200) };
+    });
+  }
+
+  hostResReset(h, displayId) {
+    if (h.state !== 'active' || !this.resolution) return { ok: false, reason: 'unsupported' };
+    return this.resolution.reset(displayId).catch((e) => ({ ok: false, reason: 'failed', msg: String(e.message || '').slice(0, 200) }));
+  }
+
+  /** 显示器分辨率 / 缩放 / 增减变化：通知所有被控会话（host 去抖后检查尺寸，变了才重新抓屏） */
+  notifyDisplaysChanged(why) {
+    input.displaysChanged();
+    for (const h of this.hosts.values()) {
+      if (h.state === 'active' && h.win) this._deliverHost(h, { kind: 'displays-changed', why: String(why || '') });
     }
   }
 
@@ -1117,19 +1201,34 @@ class SessionManager extends EventEmitter {
         }
         this.overlay.destroy();
       }
+      this._ovStop();
       this.overlay = null;
       return;
     }
     if (this.overlay && !this.overlay.isDestroyed()) {
       this.overlay.webContents.send('overlay:sessions', list);
+      // 会话数量变了：小标签宽度、完整条宽度都可能要变（等渲染进程重绘后再量）
+      if (this._ov && this._ov.count !== list.length) {
+        this._ov.count = list.length;
+        setTimeout(() => this._ovApply(this._ov && this._ov.expanded), 60);
+      }
       return;
     }
     const wa = screen.getPrimaryDisplay().workArea;
+    const ov = {
+      expanded: true,
+      fullW: OVERLAY_W,
+      count: list.length,
+      anchor: { cx: wa.x + wa.width / 2, y: wa.y + OVERLAY_TOP_GAP, side: 'center' },
+      leaveAt: Date.now() + OVERLAY_INTRO_MS - OVERLAY_LEAVE_MS,
+      busy: false,
+      lastSet: null,
+      poll: null,
+      moveTimer: null,
+    };
+    const first = this._ovBounds(ov, true);
     const win = new BrowserWindow({
-      width: OVERLAY_W,
-      height: OVERLAY_H,
-      x: Math.round(wa.x + (wa.width - OVERLAY_W) / 2),
-      y: wa.y + 8,
+      ...first,
       frame: false,
       transparent: true,
       resizable: false,
@@ -1143,7 +1242,10 @@ class SessionManager extends EventEmitter {
       title: 'PP远程',
       webPreferences: baseWebPreferences('overlay-preload.js'),
     });
+    this._ovStop();
     this.overlay = win;
+    this._ov = ov;
+    ov.lastSet = first;
     const wcId = win.webContents.id;
     this.wcRoles.set(wcId, { role: 'overlay', sess: null });
     win.setAlwaysOnTop(true, 'screen-saver');
@@ -1154,13 +1256,137 @@ class SessionManager extends EventEmitter {
       if (!win.isDestroyed()) win.showInactive();
     });
     win.webContents.on('did-finish-load', () => {
-      if (!win.isDestroyed()) win.webContents.send('overlay:sessions', this.getOverlaySessions());
+      if (win.isDestroyed()) return;
+      win.webContents.send('overlay:sessions', this.getOverlaySessions());
+      // 按实际内容量一次完整条宽度
+      setTimeout(() => { if (this.overlay === win && this._ov === ov && ov.expanded) this._ovApply(true); }, 60);
+    });
+    win.on('move', () => {
+      if (this._ov !== ov) return;
+      clearTimeout(ov.moveTimer);
+      ov.moveTimer = setTimeout(() => this._ovOnMoved(win, ov), OVERLAY_MOVE_SETTLE_MS);
     });
     win.on('closed', () => {
       this.wcRoles.delete(wcId);
-      if (this.overlay === win) this.overlay = null;
+      if (this.overlay === win) {
+        this.overlay = null;
+        this._ovStop();
+      }
     });
+    ov.poll = setInterval(() => this._ovTick(win, ov), OVERLAY_POLL_MS);
     win.loadFile(path.join(RENDERER_DIR, 'overlay', 'overlay.html'));
+  }
+
+  _ovStop() {
+    const ov = this._ov;
+    if (!ov) return;
+    clearInterval(ov.poll);
+    clearTimeout(ov.moveTimer);
+    this._ov = null;
+  }
+
+  /** 按锚点算悬浮条窗口位置：贴左/右边时靠边，否则以锚点为中心；保证在所在屏幕工作区内 */
+  _ovBounds(ov, expanded) {
+    const a = ov.anchor;
+    let wa;
+    try {
+      wa = screen.getDisplayNearestPoint({ x: Math.round(a.cx), y: Math.round(a.y) }).workArea;
+    } catch (_) {
+      wa = screen.getPrimaryDisplay().workArea;
+    }
+    const miniW = ov.count > 1 ? OVERLAY_MINI_W_MULTI : OVERLAY_MINI_W;
+    const width = expanded ? Math.max(OVERLAY_MIN_W, Math.min(ov.fullW, OVERLAY_MAX_W, wa.width)) : miniW;
+    const height = expanded ? OVERLAY_H : OVERLAY_MINI_H;
+    let x;
+    if (a.side === 'left') x = wa.x;
+    else if (a.side === 'right') x = wa.x + wa.width - width;
+    else x = Math.round(a.cx - width / 2);
+    x = Math.max(wa.x, Math.min(x, wa.x + wa.width - width));
+    const y = Math.max(wa.y, Math.min(Math.round(a.y), wa.y + wa.height - height));
+    return { x, y, width, height };
+  }
+
+  /** 切换/刷新悬浮条形态：展开前先量完整条的宽度，再 setBounds */
+  async _ovApply(expanded) {
+    const win = this.overlay;
+    const ov = this._ov;
+    if (!win || win.isDestroyed() || !ov) return;
+    ov.busy = true;
+    try {
+      if (expanded) {
+        const w = await Promise.race([
+          win.webContents.executeJavaScript('window.__ppOverlayMeasure ? window.__ppOverlayMeasure() : 0', false),
+          new Promise((r) => setTimeout(() => r(0), 500)),
+        ]).catch(() => 0);
+        if (Number(w) > 0) ov.fullW = Math.ceil(Number(w)) + OVERLAY_TOP_GAP * 2 + 2;
+      }
+      if (win.isDestroyed() || this._ov !== ov) return;
+      ov.expanded = !!expanded;
+      const b = this._ovBounds(ov, ov.expanded);
+      ov.lastSet = b;
+      win.setBounds(b);
+      // 个别平台上不可调整大小的窗口 setBounds 改不了尺寸：临时放开再改一次
+      const got = win.getBounds();
+      if (got.width !== b.width || got.height !== b.height) {
+        try {
+          win.setResizable(true);
+          win.setBounds(b);
+        } finally {
+          win.setResizable(false);
+        }
+      }
+    } catch (e) {
+      this.log('悬浮条调整大小失败', e && e.message);
+    } finally {
+      ov.busy = false;
+    }
+  }
+
+  /** 每 120ms：鼠标在悬浮条上 → 展开；展开后鼠标离开 2 秒 → 缩回小标签 */
+  _ovTick(win, ov) {
+    if (this._ov !== ov || win.isDestroyed()) return;
+    if (ov.busy) return;
+    let p;
+    try {
+      p = screen.getCursorScreenPoint();
+    } catch (_) {
+      return;
+    }
+    const b = win.getBounds();
+    const inside = p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
+    if (inside) {
+      ov.leaveAt = 0;
+      if (!ov.expanded) this._ovApply(true);
+      return;
+    }
+    if (!ov.expanded) return;
+    const now = Date.now();
+    if (!ov.leaveAt) ov.leaveAt = now;
+    else if (now - ov.leaveAt >= OVERLAY_LEAVE_MS) {
+      ov.leaveAt = 0;
+      this._ovApply(false);
+    }
+  }
+
+  /** 用户拖动悬浮条停下后：记下新位置；离左/右边缘很近就贴边 */
+  _ovOnMoved(win, ov) {
+    if (this._ov !== ov || win.isDestroyed()) return;
+    const b = win.getBounds();
+    const last = ov.lastSet;
+    if (last && b.x === last.x && b.y === last.y) return; // 我们自己 setBounds 引起的
+    let wa;
+    try {
+      wa = screen.getDisplayMatching(b).workArea;
+    } catch (_) {
+      return;
+    }
+    let side = 'center';
+    if (b.x - wa.x <= OVERLAY_SNAP_PX) side = 'left';
+    else if (wa.x + wa.width - (b.x + b.width) <= OVERLAY_SNAP_PX) side = 'right';
+    ov.anchor = { cx: b.x + b.width / 2, y: b.y, side };
+    const nb = this._ovBounds(ov, ov.expanded);
+    ov.lastSet = nb;
+    if (nb.x !== b.x || nb.y !== b.y || nb.width !== b.width || nb.height !== b.height) win.setBounds(nb);
   }
 
   // =================== 路由 ===================

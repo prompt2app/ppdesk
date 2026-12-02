@@ -184,7 +184,7 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn update_tray(app: &AppHandle, st: &Value) {
     let Some(t) = app.try_state::<Mutex<TrayItems>>() else { return };
-    let t = t.lock().unwrap();
+    let t = t.lock().unwrap_or_else(|p| p.into_inner());
     let id = st["deviceId"].as_str().map(fmt_id).unwrap_or_else(|| "未连接".into());
     let _ = t.id.set_text(format!("本机 ID：{id}（点击复制）"));
     let _ = t.allow.set_checked(st["allowRemote"].as_bool().unwrap_or(false));

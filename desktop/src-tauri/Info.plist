@@ -8,5 +8,7 @@
   <string>PP远程需要控制键盘和鼠标，伙伴才能远程操作本机。</string>
   <key>NSAccessibilityUsageDescription</key>
   <string>PP远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>PP远程需要访问本地网络，和同一局域网里的电脑直接连接，画面更流畅、延迟更低；不允许时只能经服务器中转。</string>
 </dict>
 </plist>

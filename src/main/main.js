@@ -13,6 +13,7 @@ const {
   systemPreferences,
   desktopCapturer,
   safeStorage,
+  dialog,
 } = require('electron');
 
 // ---------- userData 覆盖与单实例锁（必须在 ready 之前） ----------
@@ -21,6 +22,26 @@ if (USER_DATA_OVERRIDE) {
   app.setPath('userData', path.resolve(USER_DATA_OVERRIDE));
 }
 app.enableSandbox();
+// WebRTC 默认把本机局域网地址藏成 xxx.local（mDNS），对方得靠组播解析才能直连：
+// Windows 防火墙、代理软件、macOS「本地网络」权限任一拦了组播都会解析失败、只能走中转。
+// 只有通过验证码认证后才交换候选地址，直接用真实局域网地址更稳（也便于日志判断双方是否在同一网段）。
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+// 加固：被控时抓屏/发画面的窗口是隐藏的，主窗口最小化或被遮挡时，Chromium 可能把渲染进程当成后台降优先级、
+// 冻结被遮挡窗口、节流定时器；窗口自身的 backgroundThrottling:false 管不到这几层，这里一并关掉。
+// 注意：0.1.7「远程点最小化后被控端卡死」的真正原因不是这个，而是主进程 UI 线程卡在 Windows 模态循环里、
+// 注入不了鼠标抬起（已把输入注入移到 utilityProcess，见 input-utility.js、docs/field-notes.md）。
+// e2e 测不出来：Playwright 启动 Electron 时默认就带了这几个开关。
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+// 远程控制要「跟手」，宁可弱网时偶尔卡一下，也不要一直多等（见 docs/field-notes.md「画面与延迟」）：
+// - 接收端：WebRTC 抖动缓冲在接连有帧靠重传补齐后，会把约一个 RTT（最多 200ms）加进缓冲，60 秒没重传才撤掉，
+//   实测鼠标到画面的延迟因此多出一个 RTT。nack_limit 设得够大（计数最多到 3），这一项就不再生效。
+// - 发送端：RTP 带 playout-delay 扩展 min=0,max=0，接收端走低延迟渲染（帧解码完立即显示，不按时间戳排期）。
+// 命令行已经带了 --force-fieldtrials 时（测试对比用）不覆盖。
+if (!app.commandLine.hasSwitch('force-fieldtrials')) {
+  app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-JitterEstimatorConfig/nack_limit:1000/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
+}
 // 必须与 package.json 的 build.appId 一致，否则任务栏固定图标与运行中的窗口会分成两个、系统通知也不显示
 if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.ppdesk');
 
@@ -32,16 +53,101 @@ if (!USER_DATA_OVERRIDE && !app.requestSingleInstanceLock()) {
 const { Store, QUALITIES, VERIFY_MODES } = require('./store');
 const { Signaling } = require('./signaling');
 const { SessionManager, RENDERER_DIR, PRELOAD_DIR } = require('./session-manager');
-const { getDisplays, isFakeScreen } = require('./displays');
+const { getDisplays, isFakeScreen, cursorOnDisplay } = require('./displays');
 const { createTray } = require('./tray');
+const cursorShape = require('./cursor-shape');
 const devflags = require('./devflags');
+const resolution = require('./resolution');
+const { createProvider: createResolutionProvider } = require('./resolution-providers');
 
 const PLATFORM = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
 const IS_MAC = process.platform === 'darwin';
 const MAX_CLIP = 4 * 1024 * 1024;
+const CLIP_SLOW_MS = 1000;          // 读一次剪贴板超过 1s 算卡住
+const CLIP_PAUSE_BASE = 30000;      // 卡住后暂停同步 30s，连续卡住逐次加长
+const CLIP_PAUSE_MAX = 5 * 60000;
+let clipPauseUntil = 0;
+let clipSlowCount = 0;
 
 function log(...args) {
   console.log(`[main ${new Date().toISOString()}]`, ...args);
+}
+
+/**
+ * macOS「本地网络」隐私权限探测：向本机所在网段的 .1（通常是路由器）发起一次 TCP 连接。
+ * 被系统拦截时立刻（几毫秒内）返回 EHOSTUNREACH；放行时会连上、被拒绝或超时。
+ * 顺带在启动时就触发系统的授权询问，而不是等到第一次远程连接时才弹。
+ * @returns {Promise<{state: 'allowed'|'denied'|'unknown', detail: string}>}
+ */
+function probeLocalNetwork() {
+  return new Promise((resolve) => {
+    let target = null;
+    try {
+      const nets = require('os').networkInterfaces();
+      for (const name of Object.keys(nets)) {
+        for (const a of nets[name] || []) {
+          if (a.internal || a.family !== 'IPv4') continue;
+          const p = a.address.split('.').map(Number);
+          const lan = p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168);
+          if (!lan) continue;
+          target = `${p[0]}.${p[1]}.${p[2]}.${p[3] === 1 ? 254 : 1}`;
+          break;
+        }
+        if (target) break;
+      }
+    } catch (_) { /* ignore */ }
+    if (!target) { resolve({ state: 'unknown', detail: '没有局域网地址' }); return; }
+    const t0 = Date.now();
+    const sock = require('net').connect({ host: target, port: 80 });
+    const done = (state, detail) => { sock.destroy(); clearTimeout(timer); resolve({ state, detail: `${detail}，${Date.now() - t0}ms` }); };
+    const timer = setTimeout(() => done('allowed', '超时（未被拦截）'), 3000);
+    sock.on('connect', () => done('allowed', '已连通'));
+    sock.on('error', (e) => {
+      if (e.code === 'EHOSTUNREACH' && Date.now() - t0 < 300) done('denied', e.code);
+      else done(e.code === 'EHOSTUNREACH' ? 'unknown' : 'allowed', e.code || 'error');
+    });
+  });
+}
+
+/**
+ * 本地网络权限被拒时弹窗引导：macOS 不允许应用自己打开这个开关，只能把用户带到对应设置页。
+ * 「不再提醒」记在配置里（localNetworkPromptOff）；每次启动最多弹一次。
+ */
+async function promptLocalNetwork() {
+  try {
+    if (store && store.get && store.get('localNetworkPromptOff')) return;
+    const r = await dialog.showMessageBox({
+      type: 'warning',
+      title: 'PP远程',
+      message: '请允许 PP远程 访问「本地网络」',
+      detail: '没有这个权限时，和同一局域网里的电脑也只能经服务器中转，画面会卡、延迟高。\n\n点「去打开」后，在「本地网络」列表里把 PP远程 的开关打开，然后重新打开 PP远程。',
+      buttons: ['去打开', '以后再说', '不再提醒'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (r.response === 0) await openPermissionSettings('localNetwork');
+    else if (r.response === 2 && store && store.set) store.set({ localNetworkPromptOff: true });
+  } catch (e) { log('[网络] 本地网络提示失败', e && e.message); }
+}
+
+/** 本机网卡摘要（只记网段，不记完整地址），排查「局域网连不上」用：en0=192.168.1.* utun4=198.18.0.*(代理) */
+function networkSummary() {
+  try {
+    const out = [];
+    const nets = require('os').networkInterfaces();
+    for (const name of Object.keys(nets)) {
+      for (const a of nets[name] || []) {
+        if (a.internal || a.family !== 'IPv4') continue;
+        const p = a.address.split('.');
+        const proxy = p[0] === '198' && (p[1] === '18' || p[1] === '19') ? '(代理)' : '';
+        out.push(`${name}=${p.slice(0, 3).join('.')}.*${proxy}`);
+      }
+    }
+    return out.join(' ') || '无';
+  } catch (_) {
+    return '?';
+  }
 }
 
 let store = null;
@@ -50,6 +156,8 @@ let sm = null;
 let mainWindow = null;
 let tray = null;
 let quitting = false;
+let resMgr = null;          // 被控端分辨率（修改 / 会话结束恢复）
+let resQuitDone = false;    // 退出前已等分辨率恢复完
 
 // ---------- 状态 ----------
 function effectiveServerUrl() {
@@ -228,6 +336,20 @@ function applyLoginItem(enabled) {
   }
 }
 
+// ---------- Windows 远程桌面 ----------
+async function rdpToConsole() {
+  const rdp = require('./rdp');
+  const r = await rdp.switchToConsole();
+  log('[rdp] 切回本机显示器', JSON.stringify(r));
+  if (r.ok) return;
+  const msg = {
+    'not-rdp': '当前不是通过远程桌面登录的，不需要切换。直接关闭远程桌面窗口即可。',
+    cancelled: '没有获得管理员权限，未切换。',
+    unknown: '无法识别当前会话，未切换。',
+  }[r.reason] || '切换失败。';
+  dialog.showMessageBox({ type: 'info', title: 'PP远程', message: '断开远程桌面（保持可被远控）', detail: msg }).catch(() => {});
+}
+
 // ---------- 权限 ----------
 async function checkPermissions() {
   if (!IS_MAC) {
@@ -257,6 +379,8 @@ async function openPermissionSettings(kind) {
       systemPreferences.isTrustedAccessibilityClient(true); // 触发系统授权提示，并把应用加入列表
     } catch (_) { /* ignore */ }
     await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+  } else if (kind === 'localNetwork') {
+    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork');
   } else {
     try {
       // 调用一次截屏接口，让系统把本应用加入「屏幕录制」列表
@@ -352,49 +476,8 @@ function toBuffer(data) {
   return null;
 }
 
-/** 校验并规整 host 传来的输入事件 */
-function sanitizeInput(evt) {
-  if (!evt || typeof evt !== 'object' || typeof evt.t !== 'string') return null;
-  const out = { t: evt.t };
-  if (evt.displayId !== undefined && evt.displayId !== null) {
-    if (isStr(evt.displayId, 64)) out.displayId = evt.displayId;
-    else if (isNum(evt.displayId)) out.displayId = String(evt.displayId);
-  }
-  if (isStr(evt.fromPlatform, 16)) out.fromPlatform = evt.fromPlatform;
-  switch (evt.t) {
-    case 'mm':
-      if (!isNum(evt.x) || !isNum(evt.y)) return null;
-      out.x = Math.min(Math.max(evt.x, 0), 1);
-      out.y = Math.min(Math.max(evt.y, 0), 1);
-      return out;
-    case 'md':
-    case 'mu':
-      if (evt.b !== 0 && evt.b !== 1 && evt.b !== 2) return null;
-      out.b = evt.b;
-      if (evt.t === 'md' && (evt.n === 2 || evt.n === 3)) out.n = evt.n;
-      return out;
-    case 'wh':
-      if (!isNum(evt.dx) || !isNum(evt.dy)) return null;
-      out.dx = Math.max(-10000, Math.min(10000, evt.dx));
-      out.dy = Math.max(-10000, Math.min(10000, evt.dy));
-      return out;
-    case 'kd':
-    case 'ku':
-      if (!isStr(evt.code, 64) || !evt.code) return null;
-      out.code = evt.code;
-      out.key = isStr(evt.key, 64) ? evt.key : '';
-      return out;
-    case 'combo':
-      if (!Array.isArray(evt.keys) || !evt.keys.length || evt.keys.length > 8) return null;
-      if (!evt.keys.every((k) => isStr(k, 64) && k)) return null;
-      out.keys = evt.keys.slice();
-      return out;
-    case 'release-all':
-      return out;
-    default:
-      return null;
-  }
-}
+// 输入事件校验与注入子进程共用一份（input-core.js），两条注入通路都在注入前校验
+const { sanitizeInput } = require('./input-core');
 
 // ---------- IPC 注册 ----------
 function registerIpc() {
@@ -521,7 +604,7 @@ function registerIpc() {
   handle('app:checkPermissions', ['app'], () => checkPermissions());
 
   handle('app:openPermissionSettings', ['app'], (r, e, kind) => {
-    assert(kind === 'screen' || kind === 'accessibility');
+    assert(kind === 'screen' || kind === 'accessibility' || kind === 'localNetwork');
     return openPermissionSettings(kind);
   });
 
@@ -541,7 +624,23 @@ function registerIpc() {
   });
 
   handle('clip:read', ['viewer', 'host'], () => {
+    // 读剪贴板是同步调用，会卡住整个主进程（信令、认证、其它会话都停）。
+    // Windows 远程桌面开着剪贴板重定向时，剪贴板内容由 rdpclip 延迟提供，远程桌面客户端不响应时一次读取能卡几十秒；
+    // 读得慢就暂停同步一段时间，避免每秒卡一次。
+    // 暂停期间返回 null（不是 ''）：渲染进程据此区分「暂时读不到」和「剪贴板是空的」，
+    // 被控端不会把暂停结束后读到的、本机原有的剪贴板内容当成新复制的发给对方。
+    const now = Date.now();
+    if (now < clipPauseUntil) return null;
     const t = clipboard.readText();
+    const cost = Date.now() - now;
+    if (cost > CLIP_SLOW_MS) {
+      clipSlowCount++;
+      const pause = Math.min(CLIP_PAUSE_MAX, CLIP_PAUSE_BASE * clipSlowCount);
+      clipPauseUntil = Date.now() + pause;
+      log(`[clipboard] 读取剪贴板用了 ${cost}ms（可能是远程桌面剪贴板重定向卡住），暂停剪贴板同步 ${Math.round(pause / 1000)}s`);
+    } else if (clipSlowCount && cost < 100) {
+      clipSlowCount = 0;
+    }
     return t.length > MAX_CLIP ? '' : t;
   });
 
@@ -600,7 +699,10 @@ function registerIpc() {
   handle('host:getSession', ['host'], (r) => sm.hostGetSession(r.sess));
 
   handle('host:getDisplays', ['host'], async () => {
+    const t0 = Date.now();
     const list = await getDisplays();
+    const cost = Date.now() - t0;
+    if (cost > 1500) log(`[displays] 枚举显示器用了 ${cost}ms`);
     return list.map((d) => ({
       id: d.id,
       name: d.name,
@@ -610,6 +712,32 @@ function registerIpc() {
       sourceId: d.sourceId,
       scaleFactor: d.scaleFactor,
     }));
+  });
+
+  // 本机光标位置（0..1）和形状（shape：'arrow' / 'text' / 'hand' / …，取不到时没有这个字段）
+  handle('host:cursor', ['host'], (r, e, displayId) => {
+    if (!isStr(displayId, 64)) return null;
+    const p = cursorOnDisplay(displayId);
+    if (!p) return null;
+    const shape = cursorShape.get();
+    if (shape) p.shape = shape;
+    return p;
+  });
+
+  // 分辨率：displayId 为当前显示器 id；w/h 为要改成的分辨率（必须在 resList 列出的档里）
+  handle('host:resList', ['host'], (r, e, displayId) => {
+    assert(isStr(displayId, 64));
+    return sm.hostResList(r.sess, displayId);
+  });
+
+  handle('host:resSet', ['host'], (r, e, displayId, w, h) => {
+    assert(isStr(displayId, 64) && Number.isInteger(w) && Number.isInteger(h) && w >= 320 && h >= 200 && w <= 16384 && h <= 16384);
+    return sm.hostResSet(r.sess, displayId, w, h);
+  });
+
+  handle('host:resReset', ['host'], (r, e, displayId) => {
+    assert(isStr(displayId, 64));
+    return sm.hostResReset(r.sess, displayId);
   });
 
   on('host:input', ['host'], (r, e, evt) => {
@@ -712,15 +840,29 @@ app.on('window-all-closed', () => {
   // 常驻托盘，不退出
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (e) => {
   quitting = true;
   if (sm) sm.endAll('app-quit', true);
+  // 被控期间改过对方（本机）分辨率：等恢复完再退出（最多 12 秒；恢复不了的下次启动再恢复）
+  if (resMgr && !resQuitDone && resMgr.pending()) {
+    e.preventDefault();
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      resQuitDone = true;
+      app.quit();
+    };
+    setTimeout(done, 12000);
+    resMgr.restoreAll('程序退出').catch((err) => log('[分辨率] 退出前恢复失败', err.message)).finally(done);
+  }
 });
 
 app.on('will-quit', () => {
   if (sm) sm.destroy();
   if (signaling) signaling.stop();
   if (tray) tray.destroy();
+  cursorShape.stop();
 });
 
 app.whenReady().then(() => {
@@ -730,6 +872,19 @@ app.whenReady().then(() => {
     log: (...a) => log('[store]', ...a),
   });
   log('userData:', app.getPath('userData'), isFakeScreen() ? '(FAKE_SCREEN)' : '');
+  log('版本', app.getVersion(), process.platform, process.arch, app.isPackaged ? '安装版' : '开发版', '网卡', networkSummary());
+  if (IS_MAC) {
+    setTimeout(() => {
+      probeLocalNetwork().then((r) => {
+        if (r.state === 'denied') {
+          log(`[网络] 本地网络权限：被 macOS 拦截（${r.detail}），局域网内只能走中转。请在「系统设置 › 隐私与安全性 › 本地网络」里打开 PP远程`);
+          promptLocalNetwork();
+        } else {
+          log(`[网络] 本地网络权限：${r.state === 'allowed' ? '正常' : '未知'}（${r.detail}）`);
+        }
+      });
+    }, 2000);
+  }
 
   signaling = new Signaling({
     getUrl: effectiveServerUrl,
@@ -743,7 +898,25 @@ app.whenReady().then(() => {
     log: (...a) => log('[signaling]', ...a),
   });
 
-  sm = new SessionManager({ store, signaling, log: (...a) => log('[session]', ...a) });
+  const resLog = (...a) => log(...a);
+  resMgr = resolution.createResolutionManager({
+    provider: createResolutionProvider({ dir: app.getPath('userData'), fakeResolution: devflags.FAKE_RESOLUTION, fakeScreen: isFakeScreen() }),
+    store: resolution.createRestoreStore(path.join(app.getPath('userData'), resolution.RESTORE_FILE)),
+    log: resLog,
+    onChanged: () => { if (sm) sm.notifyDisplaysChanged('分辨率已修改'); },
+  });
+  // 上次被控时改过分辨率、没来得及恢复（崩溃、被强制结束）：先恢复
+  if (resMgr.pending()) {
+    log('[分辨率] 发现上次没恢复的分辨率，正在恢复');
+    resMgr.restoreAll('启动时恢复上次残留').catch((e) => log('[分辨率] 启动时恢复失败', e.message));
+  }
+
+  sm = new SessionManager({ store, signaling, resolution: resMgr, log: (...a) => log('[session]', ...a) });
+  // 显示器分辨率 / 缩放 / 增减变化：通知被控会话重新抓屏（尺寸变了才重建采集）
+  const { screen: electronScreen } = require('electron');
+  for (const ev of ['display-metrics-changed', 'display-added', 'display-removed']) {
+    electronScreen.on(ev, () => sm.notifyDisplaysChanged(ev));
+  }
 
   signaling.on('registered', ({ deviceId, deviceKey }) => {
     if (deviceId !== store.get('deviceId') || deviceKey !== store.get('deviceKey')) {
@@ -785,6 +958,7 @@ app.whenReady().then(() => {
       showMain,
       setAllowRemote: (v) => setAllowRemote(!!v),
       quit: quitApp,
+      rdpToConsole,
     });
     tray.update(buildState());
   } catch (e) {
