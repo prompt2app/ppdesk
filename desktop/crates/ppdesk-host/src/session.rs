@@ -426,6 +426,12 @@ impl Session {
             log::error!("[host] 视频管线失败 {e}");
             return self.close("host-error");
         }
+        if let Some(e) = self.video.capture_ended() {
+            // 与 host.js watchTrack 相同：采集停止（显示器拔掉、用户在菜单栏停止共享、撤销权限）就结束会话，不留一个定格画面
+            log::warn!("[host] 采集已停止 {e}");
+            self.toast("被控端屏幕采集已停止").await;
+            return self.close("capture-ended");
+        }
         if self.connect_deadline.is_some_and(|d| now >= d) && !self.connected {
             return self.close("ice-timeout");
         }

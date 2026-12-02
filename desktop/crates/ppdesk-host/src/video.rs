@@ -112,6 +112,11 @@ impl VideoPipeline {
         }
     }
 
+    /// 抓屏被系统意外停止（对应 host.js 采集轨道 onended）
+    pub fn capture_ended(&self) -> Option<String> {
+        self.capture.as_ref().and_then(|c| c.ended())
+    }
+
     /// 编码器无法创建等致命错误
     pub fn error(&self) -> Option<String> {
         self.shared.error.lock().ok().and_then(|e| e.clone())

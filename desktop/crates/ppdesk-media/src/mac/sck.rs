@@ -5,6 +5,8 @@
 use super::PixelBuffer;
 use crate::{scaled_size, CaptureParams, CaptureStream, DisplayInfo, Frame, FrameData, FrameSink};
 use screencapturekit::prelude::*;
+use screencapturekit::stream::delegate_trait::SCStreamDelegateTrait;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 struct Output {
@@ -26,9 +28,20 @@ impl SCStreamOutputTrait for Output {
     }
 }
 
+/// SCK 意外停止（显示器拔掉、用户在菜单栏「停止共享」、撤销屏幕录制权限）时记下原因；主动 stop_capture 不回调
+struct StopWatcher(Arc<Mutex<Option<String>>>);
+
+impl SCStreamDelegateTrait for StopWatcher {
+    fn did_stop_with_error(&self, error: SCError) {
+        log::warn!("[capture] SCK 抓屏被系统停止 {error}");
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.to_string());
+    }
+}
+
 pub struct SckStream {
     stream: SCStream,
     size: (u32, u32),
+    ended: Arc<Mutex<Option<String>>>,
 }
 
 // SAFETY: SCStream 只在创建线程之外调用 stop_capture（SCK 本身线程安全，回调在它自己的队列上）
@@ -39,6 +52,10 @@ unsafe impl Sync for SckStream {}
 impl CaptureStream for SckStream {
     fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    fn ended(&self) -> Option<String> {
+        self.ended.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -75,9 +92,11 @@ pub fn start(display: &DisplayInfo, params: CaptureParams, sink: FrameSink) -> R
         Ok(c) => cfg = c,
         Err(e) => log::warn!("[capture] 设置色彩矩阵失败 {e:?}"),
     }
-    let mut stream = SCStream::new(&filter, &cfg).map_err(|e| format!("创建 SCStream 失败：{e:?}"))?;
+    let ended = Arc::new(Mutex::new(None));
+    let mut stream =
+        SCStream::new_with_delegate(&filter, &cfg, StopWatcher(ended.clone())).map_err(|e| format!("创建 SCStream 失败：{e:?}"))?;
     stream.add_output_handler(Output { sink }, SCStreamOutputType::Screen).map_err(|e| format!("注册 SCK 输出失败：{e:?}"))?;
     stream.start_capture().map_err(|e| format!("开始抓屏失败：{e:?}"))?;
     log::info!("[capture] SCK 抓屏 显示器 {} {}x{} → {w}x{h} @{}fps", display.id, display.width, display.height, params.fps);
-    Ok(Box::new(SckStream { stream, size: (w, h) }))
+    Ok(Box::new(SckStream { stream, size: (w, h), ended }))
 }

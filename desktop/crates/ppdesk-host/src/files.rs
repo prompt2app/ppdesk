@@ -291,7 +291,10 @@ impl FileRx {
         }
         if data.len() > MAX_CHUNK || c.received + data.len() as u64 > c.size {
             c.failed = Some(ERR_TOO_LONG.into());
+            // 攒着没交给写盘线程的数据不会再有 Written 回报：从待写计数里扣掉，否则之后的文件可能一直停在 file-pause
+            self.inflight = self.inflight.saturating_sub(c.batch.len());
             c.batch.clear();
+            self.check_pressure();
             return;
         }
         c.received += data.len() as u64;
@@ -434,6 +437,15 @@ mod tests {
         rx.on_text(&json!({"t":"file-end","id":"f2"}));
         let out = run(&mut rx, &results, 1);
         assert_eq!(out.iter().find(|m| m["t"] == "file-done").unwrap()["error"], ERR_TOO_LONG);
+
+        // 已攒了一批（还没交给写盘线程）之后才超长：待写计数要归零，否则之后的文件会卡在 file-pause
+        rx.on_text(&json!({"t":"file-start","id":"f2b","name":"x2.bin","size": 100_000}));
+        rx.on_binary(&[0u8; 64 * 1024]);
+        rx.on_binary(&[0u8; 64 * 1024]);
+        rx.on_text(&json!({"t":"file-end","id":"f2b"}));
+        let out = run(&mut rx, &results, 1);
+        assert_eq!(out.iter().find(|m| m["t"] == "file-done").unwrap()["error"], ERR_TOO_LONG);
+        assert_eq!(rx.inflight, 0, "失败文件攒着的数据应从待写计数里扣掉");
 
         // 不完整
         rx.on_text(&json!({"t":"file-start","id":"f3","name":"y.bin","size": 10}));

@@ -75,6 +75,11 @@ pub struct CaptureParams {
 pub trait CaptureStream: Send + Sync {
     /// 实际输出的像素尺寸
     fn size(&self) -> (u32, u32);
+    /// 抓屏被系统意外停止（显示器拔掉、用户在菜单栏停止共享、撤销屏幕录制权限等）时返回原因；
+    /// 对应 Electron 版采集轨道的 onended。主动 drop 停止不算
+    fn ended(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 编码输出（Annex-B，IDR 前已带 SPS/PPS）
