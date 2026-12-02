@@ -1,7 +1,7 @@
 //! 互通测试钩子（SPEC-RS §12.2）：只在 `dev-flags` 构建且设置了 `PPDESK_E2E_DIR` 时启用，正式安装包里 [`dir`] 恒为 None。
 //!
 //! - `<dir>/cmd.jsonl`：测试脚本追加 `{"id":1,"window":"main"|"viewer"|<label>,"js":"<async 函数体>"}`，
-//!   这里每 100ms 读一次新行，在对应窗口里执行（`"viewer"` 指最近打开的控制端窗口），
+//!   这里每 100ms 读一次新行，在对应窗口里执行（`"viewer"` 指最近打开的控制端窗口；带 `"focus":true` 时先把窗口提到前台），
 //!   结果经 `e2e_result` 命令追加到 `<dir>/result.jsonl`：`{"id":1,"ok":true,"value":...}` / `{"id":1,"ok":false,"error":"..."}`。
 //! - 剪贴板打桩：读 `<dir>/clipboard.txt`（不存在为空），写追加到 `<dir>/clipboard-writes.jsonl`，
 //!   测试不碰用户真实的系统剪贴板。
@@ -96,6 +96,11 @@ fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
         append_line("result.jsonl", &json!({"id": id, "ok": false, "error": format!("窗口不存在：{target}")}));
         return;
     };
+    if cmd["focus"] == json!(true) {
+        // WKWebView 窗口被遮挡时 requestAnimationFrame 会暂停（viewer 的鼠标移动、滚轮靠它合并发送），测试前先把窗口提到前台
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
     let js = cmd["js"].as_str().unwrap_or("");
     let script = format!(
         "(async()=>{{let r;try{{const v=await(async()=>{{{js}\n}})();r={{id:{id},ok:true,value:v===undefined?null:v}};}}catch(e){{r={{id:{id},ok:false,error:String(e&&e.stack||e)}};}}window.__TAURI__.core.invoke('e2e_result',{{r}});}})();"

@@ -150,9 +150,9 @@ function rustState() {
 
 let cmdId = 0;
 /** 在 Rust 版某个窗口里执行 async 函数体，返回其返回值（JSON） */
-async function rsEval(win, js, timeout = 10000) {
+async function rsEval(win, js, timeout = 10000, focus = false) {
   const id = ++cmdId;
-  fs.appendFileSync(path.join(RS_E2E, 'cmd.jsonl'), JSON.stringify({ id, window: win, js }) + '\n');
+  fs.appendFileSync(path.join(RS_E2E, 'cmd.jsonl'), JSON.stringify({ id, window: win, js, focus }) + '\n');
   const r = await waitFor(() => readLines(path.join(RS_E2E, 'result.jsonl')).find((x) => x && x.id === id), `rsEval#${id} 在 ${win} 执行`, timeout, 50);
   if (!r.ok) throw new Error(`rsEval#${id}（${win}）失败：${r.error}`);
   return r.value;
@@ -224,6 +224,8 @@ async function main() {
 
   stepLog('在画面上移动、点击、右键、滚轮、双击、按键：被控端 input-log 收到对应事件');
   const before = inputLog().length;
+  // 窗口被遮挡时 WKWebView 暂停 requestAnimationFrame（mm / wh 靠它发送），先提到前台并确认 rAF 在跑
+  await rsEval('viewer', `await new Promise((ok, no) => { requestAnimationFrame(ok); setTimeout(() => no(new Error('requestAnimationFrame 未触发（窗口被遮挡？）')), 3000); });`, 10000, true);
   await rsEval('viewer', `
     const v = document.getElementById('video');
     const r = v.getBoundingClientRect();
@@ -349,6 +351,14 @@ async function main() {
   await ov.click('#disconnect');
   await rsWait('viewer', `/对方已结束远程控制/.test(document.getElementById('card-ended').textContent || '')`, '控制端显示「对方已结束远程控制」', 10000);
   await waitFor(() => (rustState().activeSessions || []).length === 0, 'Rust 控制端没有活动会话', 5000);
+
+  stepLog('页面不能导航到外部网址、不能 window.open（与 Electron 版 setupSecurity 相同）');
+  await rsEval('main', `window.open('https://example.invalid/x', '_blank'); location.href = 'https://example.invalid/y';`);
+  await sleep(800);
+  const where = await rsEval('main', `return location.href;`);
+  assert(/\/app\/index\.html/.test(where) && !where.includes('example.invalid'), '主窗口应仍在本应用页面：' + where);
+  const rsLog = fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8');
+  assert(/已阻止页面导航到 https:\/\/example\.invalid/.test(rsLog), '日志应记录阻止导航');
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

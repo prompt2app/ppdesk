@@ -23,13 +23,35 @@ fn boot_script(kind: &str) -> String {
     format!("Object.defineProperty(window,'__PPDESK_BOOT__',{{value:Object.freeze({boot}),writable:false,configurable:false}});")
 }
 
-/// WebView 自己的数据目录放 <userData>/webview/，不和 Electron 的 Chromium 数据混在一起（Windows WebView2 用）
+/// 本应用自己的页面：mac/Linux `tauri://localhost/...`，Windows `http(s)://tauri.localhost/...`
+pub fn is_app_url(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        _ => false,
+    }
+}
+
+/// 所有窗口共用：WebView 数据目录放 <userData>/webview/（不和 Electron 的 Chromium 数据混在一起，Windows WebView2 用）；
+/// 与 Electron 版 setupSecurity 相同，只允许在本应用页面之间导航（含「重新连接」的自我刷新），禁止 window.open 开新窗口，
+/// 防止页面被带到外部网址后继续拿着 window.__TAURI__ 调本地命令。外部链接一律走 app_open_external（系统浏览器）。
 fn with_data_dir<'a>(
     b: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
     app: &AppHandle,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     let dir = app.state::<Core>().user_data().join("webview");
     b.data_directory(dir)
+        .on_navigation(|url| {
+            let ok = is_app_url(url);
+            if !ok {
+                log::warn!("[main] 已阻止页面导航到 {}://{}", url.scheme(), url.host_str().unwrap_or(""));
+            }
+            ok
+        })
+        .on_new_window(|url, _| {
+            log::warn!("[main] 已阻止打开新窗口 {}://{}", url.scheme(), url.host_str().unwrap_or(""));
+            tauri::webview::NewWindowResponse::Deny
+        })
 }
 
 pub fn create_main_window(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> {
@@ -344,5 +366,24 @@ pub fn on_window_event(window: &Window, ev: &WindowEvent) {
             let _ = app.emit_to(label.as_str(), "viewer:focus", *f);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_app_url;
+
+    #[test]
+    fn app_url_rules() {
+        let ok = |u: &str| is_app_url(&tauri::Url::parse(u).unwrap());
+        assert!(ok("tauri://localhost/viewer/viewer.html"));
+        assert!(ok("http://tauri.localhost/app/index.html"));
+        assert!(ok("https://tauri.localhost/app/index.html"));
+        assert!(!ok("https://desk.prompt2app.dev/"));
+        assert!(!ok("http://localhost:8877/"));
+        assert!(!ok("https://tauri.localhost.evil.com/"));
+        assert!(!ok("file:///etc/passwd"));
+        assert!(!ok("about:blank"));
+        assert!(!ok("javascript:alert(1)"));
     }
 }
