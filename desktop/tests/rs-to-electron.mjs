@@ -269,7 +269,9 @@ async function main() {
     return ok ? all : null;
   }, 'input-log 出现 mm/md/mu/wh/kd/ku/双击', 10000);
   const lastMm = evts.filter((e) => e.t === 'mm').pop();
-  assert(lastMm.px === 640 && lastMm.py === 360, `中心点应换算为 640,360：${JSON.stringify(lastMm)}`);
+  // 窗口在小屏幕上被缩放时，画面中心落在非整数 CSS 像素上，允许 ±1 像素的取整误差
+  assert(Math.abs(lastMm.x - 0.5) < 0.02 && Math.abs(lastMm.y - 0.5) < 0.02, `中心点应约为 0.5：${JSON.stringify(lastMm)}`);
+  assert(Math.abs(lastMm.px - 640) <= 1 && Math.abs(lastMm.py - 360) <= 1, `像素坐标应约为 640,360：${JSON.stringify(lastMm)}`);
   assert(evts.find((e) => e.t === 'kd' && e.code === 'KeyA').mapped === 'A', 'KeyA 应映射为 Key.A');
   log(`  输入事件 ${evts.length} 条，最后一次移动 → (${lastMm.px},${lastMm.py})`);
 
