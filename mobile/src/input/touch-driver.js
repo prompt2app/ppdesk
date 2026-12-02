@@ -12,6 +12,8 @@
 //   touchpad（触控板，默认）：单指滑动移动指针（相对移动，带加速）、单击 = 左键、双击 = 双击、双指单击 = 右键、
 //     双指上下 / 左右滑 = 滚轮、长按后拖动 = 按住左键拖动；指针位置由本地维护，画面放大时视图跟着指针走。
 //   direct（直接点按）：点哪就是点哪；单指拖动 = 按住左键拖动；长按 = 右键；双指单击 = 右键；双指滑 = 滚轮。
+//     画面放大时双指拖动先平移画面：一次拖动开始时画面还能往手指方向移动就整次都是平移，已经到边了才是滚轮
+//     （小米 / OPPO / vivo / 华为等默认「三指下滑截屏」，三指平移在这些手机上用不了，直接点按模式又没有指针带着画面走）。
 // 两种模式通用：双指捏合 = 缩放画面（同时可平移），三指滑动 = 平移画面，三指单击 = 显示 / 隐藏工具栏。
 'use strict';
 
@@ -44,6 +46,8 @@ function createTouchDriver(opts) {
   let pointer = { x: 0.5, y: 0.5 }; // 远端坐标（0..1）
   let held = null; // 当前按着的鼠标键（0 / 2），只会有一个
   let scrolling = false;
+  let scrollKind = null; // 本次双指拖动：'wheel' 滚轮 | 'pan' 平移画面 | null 还没定（直接点按 + 已放大时由第一次移动决定）
+  let scrollFrom = null; // 双指拖动开始的位置（舞台像素）
   let lastLocalMove = 0; // 本地最后一次移动指针的时刻（与对方光标同步用）
   let ignoreUntilUp = false;
 
@@ -85,6 +89,16 @@ function createTouchDriver(opts) {
       out.push(at(pointer.x, pointer.y), { t: 'mu', b: held });
       held = null;
     }
+  }
+
+  /** 直接点按：滚轮作用在指针所在的窗口，先把指针移到两指按下时的中点 */
+  function wheelPointer(out, now) {
+    if (mode !== 'direct' || !scrollFrom) return;
+    const p = remoteAt(scrollFrom.x, scrollFrom.y);
+    if (!p) return;
+    setPointer(p, now);
+    out.events.push(at(p.x, p.y));
+    out.pointer = true;
   }
 
   /** 触控板：相对移动指针 */
@@ -135,23 +149,35 @@ function createTouchDriver(opts) {
 
       case 'scroll-start':
         scrolling = true;
-        if (mode === 'direct') {
-          // 滚轮作用在指针所在的窗口：先把指针移到两指中点
-          const p = remoteAt(a.x, a.y);
-          if (p) {
-            setPointer(p, now);
-            ev.push(at(p.x, p.y));
-            out.pointer = true;
-          }
-        }
+        scrollFrom = { x: a.x, y: a.y };
+        scrollKind = mode === 'direct' && view.s > 1.0001 ? null : 'wheel';
+        if (scrollKind === 'wheel') wheelPointer(out, now);
         return out;
-      case 'scroll':
+      case 'scroll': {
         if (!scrolling) return out;
+        if (scrollKind === null) {
+          // 直接点按 + 已放大：画面还能顺着手指主方向移动 → 这次拖动是平移；已经到边 → 滚轮
+          const nv = k && k.vw ? V.panBy(view, a.dx, a.dy, k.W, k.H, k.vw, k.vh) : view;
+          const vertical = Math.abs(a.dy) >= Math.abs(a.dx);
+          const moves = vertical ? nv.ty !== view.ty : nv.tx !== view.tx;
+          scrollKind = moves ? 'pan' : 'wheel';
+          if (scrollKind === 'wheel') wheelPointer(out, now);
+        }
+        if (scrollKind === 'pan') {
+          if (!k || !k.vw) return out;
+          const nv = V.panBy(view, a.dx, a.dy, k.W, k.H, k.vw, k.vh);
+          out.view = nv.tx !== view.tx || nv.ty !== view.ty;
+          view = nv;
+          return out;
+        }
         // 手指往上推（dy < 0）= 内容往上走 = 向下滚（与手机上滑动网页一致）
         ev.push({ t: 'wh', dx: -a.dx * SCROLL_GAIN, dy: -a.dy * SCROLL_GAIN });
         return out;
+      }
       case 'scroll-end':
         scrolling = false;
+        scrollKind = null;
+        scrollFrom = null;
         return out;
 
       case 'two-tap': {
@@ -287,6 +313,8 @@ function createTouchDriver(opts) {
       release(ev);
       return ev;
     },
+    /** 当前双指拖动是滚轮还是平移画面（测试用） */
+    scrollKind: () => scrollKind,
     getMode: () => mode,
     setMode(m) {
       mode = m === 'direct' ? 'direct' : 'touchpad';

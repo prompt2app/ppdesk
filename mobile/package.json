@@ -15,7 +15,8 @@
     "test:security": "node test/security/run.mjs",
     "e2e": "node test/e2e/run.mjs",
     "android:debug": "node scripts/sync.mjs && cd android && ./gradlew assembleDebug",
-    "android:dev": "node scripts/sync.mjs --dev && cd android && ./gradlew assembleDebug"
+    "android:dev": "node scripts/sync.mjs --dev && cd android && ./gradlew assembleDebug",
+    "android:release": "node scripts/sync.mjs && cd android && ./gradlew bundleRelease assembleRelease"
   },
   "dependencies": {
     "@capacitor/android": "^9.0.0",

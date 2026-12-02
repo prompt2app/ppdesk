@@ -30,6 +30,35 @@ android {
     }
 }
 
+// 发版检查：联调同步（node scripts/sync.mjs --dev）写进安卓工程的东西不能进正式包——
+// WebView 远程调试（能用 chrome://inspect 读到内存里的会话密钥 / 验证码）、明文 ws:// 与混合内容、默认连 10.0.2.2 的联调页面。
+// 这些文件都在 .gitignore 里，git status 看不出来，所以打 release 前在这里拦住。正式打包请用 npm run android:release。
+def checkReleaseWebAssets = tasks.register('checkReleaseWebAssets') {
+    def mainDir = file('src/main')
+    doLast {
+        def bad = []
+        def cfgFile = new File(mainDir, 'assets/capacitor.config.json')
+        if (!cfgFile.exists()) {
+            bad << '缺少 assets/capacitor.config.json（没有运行过 npm run sync）'
+        } else {
+            def cfg = new groovy.json.JsonSlurper().parse(cfgFile)
+            if (cfg.android?.webContentsDebuggingEnabled == true) bad << 'capacitor.config.json: android.webContentsDebuggingEnabled = true'
+            if (cfg.android?.allowMixedContent == true) bad << 'capacitor.config.json: android.allowMixedContent = true'
+            if (cfg.server?.cleartext == true) bad << 'capacitor.config.json: server.cleartext = true'
+            if (cfg.server?.url) bad << 'capacitor.config.json: server.url = ' + cfg.server.url
+        }
+        if (new File(mainDir, 'assets/public/ppdesk-dev-build.txt').exists()) bad << 'assets/public 是联调构建（默认信令服务器不是正式服务器）'
+        if (!new File(mainDir, 'assets/public/index.html').exists()) bad << '缺少 assets/public/index.html（没有运行过 npm run sync）'
+        def nsc = new File(mainDir, 'res/xml/network_security_config.xml')
+        if (nsc.exists() && nsc.text =~ /cleartextTrafficPermitted\s*=\s*"true"/) bad << 'res/xml/network_security_config.xml 允许明文流量'
+        if (new File(mainDir, 'AndroidManifest.xml').text =~ /usesCleartextTraffic\s*=\s*"true"/) bad << 'AndroidManifest.xml 允许明文流量'
+        if (!bad.isEmpty()) {
+            throw new GradleException('正式包不能带联调配置，请先运行 npm run sync（不带 --dev），或直接用 npm run android:release：\n  ' + bad.join('\n  '))
+        }
+    }
+}
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach { dependsOn checkReleaseWebAssets }
+
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"

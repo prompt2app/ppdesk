@@ -5,7 +5,8 @@
 //                                本地联调：允许页面连 ws://10.0.2.2:端口（模拟器访问本机的测试信令服务器）、可用 chrome://inspect 调试。
 //                                --server（或环境变量 PPDESK_DEV_SERVER）把新装 App 的默认信令服务器设成本机测试服务器，
 //                                不带就仍是正式服务器（可在设置里改）。正式构建（不带 --dev）忽略这两个参数。
-//                                只改这次同步写进安卓工程的配置，capacitor.config.json 本身不变；正式打包前再跑一次不带 --dev 的同步即可还原。
+//                                只改这次同步写进安卓工程的配置，capacitor.config.json 本身不变；正式打包前再跑一次不带 --dev 的同步即可还原
+//                                （npm run android:release 会先做正式同步；联调配置还在时 gradle 的 release 构建直接失败，见 app/build.gradle）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -18,7 +19,7 @@ const devServer = dev ? (serverArg ? serverArg.slice('--server='.length) : proce
 if (!dev && (serverArg || process.env.PPDESK_DEV_SERVER)) console.log('[sync] 正式配置：忽略 --server / PPDESK_DEV_SERVER');
 const CONFIG = path.join(MOBILE, 'capacitor.config.json');
 
-await build({ devServer });
+await build({ devServer, dev });
 const original = fs.readFileSync(CONFIG, 'utf8');
 try {
   if (dev) {

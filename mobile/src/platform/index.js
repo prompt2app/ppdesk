@@ -81,11 +81,14 @@ export function createPlatform() {
       const r = await safe(PPDeskNative.requestLocalNetwork());
       return !r || r.granted !== false;
     },
-    /** 远程画面全屏：隐藏状态栏 / 导航栏 */
+    /**
+     * 远程画面全屏：隐藏状态栏 / 导航栏；左右边缘不触发系统返回手势、系统栏只临时滑出（PPDeskNative.setRemoteMode）。
+     * 以后做 iOS：iOS 没有边缘返回手势冲突（WKWebView 默认不开），只需隐藏状态栏。
+     */
     immersive(on) {
       if (!native) return Promise.resolve();
       safe(PPDeskNative.setWindowColor({ color: on ? '#000000' : HOME_BG }));
-      return safe(on ? SystemBars.hide() : SystemBars.show());
+      return safe(on ? SystemBars.hide() : SystemBars.show()).then(() => safe(PPDeskNative.setRemoteMode({ on: !!on })));
     },
     /** 启动时：系统栏区域的底色与主界面背景一致 */
     initWindow() {

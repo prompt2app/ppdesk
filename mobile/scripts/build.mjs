@@ -32,16 +32,70 @@ function mustReplace(text, from, to, what) {
   return text.replace(from, to);
 }
 
+// 手机外壳（mobile-viewer.js）运行时依赖的共享页面结构：桌面端改名 / 改结构而这里没跟上时，手机上只会静默失效
+// （画质 / 显示器点了没反应、组合键菜单是空的……），桌面端 e2e 也测不出来，所以构建时逐条核对。
+// [说明, 'html' | 'js', 必须出现的文本]
+const VIEWER_CONTRACT = [
+  ['画质菜单：流畅', 'html', 'data-quality="smooth"'],
+  ['画质菜单：均衡', 'html', 'data-quality="balanced"'],
+  ['画质菜单：高清', 'html', 'data-quality="hd"'],
+  ['剪贴板同步按钮', 'html', 'id="btn-clip" data-action="clip"'],
+  ['断开按钮', 'html', 'id="btn-disconnect" data-action="disconnect"'],
+  ['网络状态（.tb-peer.warn）', 'html', 'class="tb-peer"'],
+  ['网络不佳时加 warn', 'js', "classList.add('warn')"],
+  ['验证码错误时加 invalid', 'js', "classList.toggle('invalid'"],
+  ['显示器菜单项 [data-display-id]', 'js', 'dataset.displayId = '],
+  ['显示器菜单点击', 'js', "closest('[data-display-id]')"],
+  ['组合键菜单项 #keys-list [data-combo]', 'js', 'dataset.combo = '],
+  ['组合键菜单点击', 'js', "closest('[data-combo]')"],
+  ['可插拔点 EDViewer', 'js', 'window.EDViewer = Object.freeze({'],
+  ['EDViewer.input', 'js', 'input: hookInput'],
+  ['EDViewer.sendClip', 'js', 'sendClip: function'],
+  ['EDViewer.background', 'js', 'background: function'],
+  ['EDViewer.setKeyFilter', 'js', 'setKeyFilter: function'],
+  ["EDViewer.on('phase')", 'js', "notifyHooks('phase')"],
+  ["EDViewer.on('cursor')", 'js', "notifyHooks('cursor')"],
+  ["EDViewer.on('displays')", 'js', "notifyHooks('displays')"],
+  ["EDViewer.on('released')", 'js', "notifyHooks('released')"],
+  ["EDViewer.on('key-up')", 'js', "notifyHooks('key-up')"],
+];
+
+/** 核对共享 viewer 页面的结构（VIEWER_CONTRACT + mobile-viewer.js 里用到的每个非 m- 开头的元素 id） */
+export function checkViewerContract() {
+  const html = fs.readFileSync(path.join(DESKTOP, 'viewer', 'viewer.html'), 'utf8');
+  const js = fs.readFileSync(path.join(DESKTOP, 'viewer', 'viewer.js'), 'utf8');
+  const mv = fs.readFileSync(path.join(SRC, 'viewer', 'mobile-viewer.js'), 'utf8');
+  const problems = [];
+  for (const [what, where, text] of VIEWER_CONTRACT) {
+    if (!(where === 'html' ? html : js).includes(text)) problems.push(`${what}：viewer.${where} 里找不到「${text}」`);
+  }
+  const ids = new Set();
+  for (const m of mv.matchAll(/\$\('([\w-]+)'\)/g)) ids.add(m[1]);
+  for (const m of mv.matchAll(/querySelector(?:All)?\('#([\w-]+)/g)) ids.add(m[1]);
+  for (const m of mv.matchAll(/click: '#([\w-]+)/g)) ids.add(m[1]);
+  for (const id of ids) {
+    if (id.startsWith('m-')) continue; // 手机外壳自己的元素
+    if (!html.includes(`id="${id}"`)) problems.push(`mobile-viewer.js 用到的 #${id} 在 viewer.html 里没有`);
+  }
+  return { problems, checked: VIEWER_CONTRACT.length + ids.size };
+}
+
 /**
  * @param {{devServer?: string}} [opts] devServer：本地联调构建的默认信令服务器（如 ws://10.0.2.2:8878），只能由 sync.mjs --dev 传入；
  *   正式构建不传，默认服务器是 wss://desk.prompt2app.dev
  */
 export async function build(opts = {}) {
   const devServer = opts.devServer || '';
+  const dev = !!opts.dev || !!devServer;
   if (devServer && !/^wss?:\/\/[^\s/?#]+(\/[^\s]*)?$/i.test(devServer)) throw new Error('构建失败：--server 地址不合法：' + devServer);
   const i18n = checkI18n();
   if (i18n.problems.length) throw new Error('构建失败：三语文案缺失 ' + i18n.problems.length + ' 处：\n  ' + i18n.problems.join('\n  '));
-  console.log(`[build] 三语文案齐全：${i18n.keys} 个 key，0 缺失`);
+  console.log(`[build] 三语文案齐全：${i18n.keys} 个 key；共享远程画面页 ${i18n.viewerTexts} 条中文都有译文`);
+  const contract = checkViewerContract();
+  if (contract.problems.length) {
+    throw new Error('构建失败：共享远程画面页的结构与手机外壳对不上 ' + contract.problems.length + ' 处（桌面端改了 viewer.html / viewer.js？请同步修改 mobile/src/viewer/mobile-viewer.js 与本文件 VIEWER_CONTRACT）：\n  ' + contract.problems.join('\n  '));
+  }
+  console.log(`[build] 共享远程画面页结构核对通过（${contract.checked} 项）`);
   fs.rmSync(WWW, { recursive: true, force: true });
   fs.mkdirSync(path.join(WWW, 'js'), { recursive: true });
 
@@ -75,10 +129,12 @@ export async function build(opts = {}) {
   });
   copy(path.join(SRC, 'viewer', 'bridge.js'), path.join(WWW, 'viewer', 'bridge.js'));
 
-  // 3. 共享的控制端页面：桌面端 viewer.html / viewer.css / viewer.js / rtc-common.js 原样拷贝，
-  //    只在 viewer.html 里插入手机端的「preload」（bridge.js，提供 window.ppdesk）、手机样式与触控/键盘脚本
-  copy(path.join(DESKTOP, 'common', 'rtc-common.js'), path.join(WWW, 'common', 'rtc-common.js'));
-  copy(path.join(DESKTOP, 'viewer', 'viewer.js'), path.join(WWW, 'viewer', 'viewer.js'));
+  // 3. 共享的控制端页面：桌面端 viewer.html / viewer.css / viewer.js / rtc-common.js 原样打包，
+  //    只在 viewer.html 里插入手机端的「preload」（bridge.js，提供 window.ppdesk）、手机样式与触控/键盘脚本。
+  //    桌面端是 Electron 自带的新 Chromium，手机上是系统 WebView（minWebViewVersion 100，见 capacitor.config.json）：
+  //    脚本按 chrome100 语法降级（不改逻辑、不打包、不压缩），桌面端用了新语法也不会在旧 WebView 上白屏
+  await transformScript(path.join(DESKTOP, 'common', 'rtc-common.js'), path.join(WWW, 'common', 'rtc-common.js'));
+  await transformScript(path.join(DESKTOP, 'viewer', 'viewer.js'), path.join(WWW, 'viewer', 'viewer.js'));
   copy(path.join(DESKTOP, 'viewer', 'viewer.css'), path.join(WWW, 'viewer', 'viewer.css'));
   copy(path.join(SRC, 'viewer', 'mobile-viewer.css'), path.join(WWW, 'viewer', 'mobile-viewer.css'));
   let html = fs.readFileSync(path.join(DESKTOP, 'viewer', 'viewer.html'), 'utf8');
@@ -93,8 +149,8 @@ export async function build(opts = {}) {
   html = mustReplace(html, '<body class="state-connecting">', '<body class="state-connecting mobile">', what);
   write(path.join(WWW, 'viewer', 'viewer.html'), html);
 
-  // 4. 主界面
-  for (const f of ['index.html', 'app.css']) copy(path.join(SRC, 'app', f), path.join(WWW, f));
+  // 4. 主界面（error.html：系统 WebView 低于 minWebViewVersion 时 Capacitor 显示的页面，即 server.errorPath）
+  for (const f of ['index.html', 'app.css', 'error.html']) copy(path.join(SRC, 'app', f), path.join(WWW, f));
   copy(path.join(ROOT, 'src', 'renderer', 'assets', 'logo.svg'), path.join(WWW, 'assets', 'logo.svg'));
   for (const p of ['mac', 'win', 'linux']) copy(path.join(DESKTOP, 'assets', `platform-${p}.svg`), path.join(WWW, 'assets', `platform-${p}.svg`));
 
@@ -102,8 +158,17 @@ export async function build(opts = {}) {
   copy(path.join(ROOT, 'LICENSE'), path.join(WWW, 'LICENSE.txt'));
   write(path.join(WWW, 'THIRD_PARTY_NOTICES.txt'), thirdPartyNotices());
 
+  // 联调构建标记：安卓 release 构建检查到它就失败（app/build.gradle checkReleaseWebAssets）
+  if (dev) write(path.join(WWW, 'ppdesk-dev-build.txt'), `本地联调构建，不能发布。默认信令服务器：${devServer || '（正式服务器）'}\n`);
+
   const n = countFiles(WWW);
   console.log(`[build] www/ 已生成（${n} 个文件）`);
+}
+
+async function transformScript(from, to) {
+  const code = fs.readFileSync(from, 'utf8');
+  const r = await esbuild.transform(code, { loader: 'js', target: 'chrome100', sourcefile: rel(from), legalComments: 'inline', logLevel: 'warning' });
+  write(to, r.code);
 }
 
 function countFiles(dir) {

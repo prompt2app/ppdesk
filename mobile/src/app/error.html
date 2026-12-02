@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- PP远程 手机端：系统 WebView 版本过低（低于 capacitor.config.json 的 android.minWebViewVersion）或页面加载失败时显示（server.errorPath）。
+     只用最基础的 HTML / CSS / ES5，旧 WebView 也能显示。 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <title>PP远程</title>
+  <style>
+    body { margin: 0; padding: 48px 24px; font: 16px/1.6 -apple-system, Roboto, "Noto Sans CJK SC", sans-serif; color: #1d1d1f; background: #f5f5f7; }
+    h1 { font-size: 20px; margin: 0 0 12px; }
+    p { margin: 0 0 12px; color: #48484a; }
+    .ver { font-size: 13px; color: #8e8e93; }
+    a { color: #1f6fff; }
+  </style>
+</head>
+<body>
+  <h1 id="title"></h1>
+  <p id="body"></p>
+  <p><a id="link" href="https://play.google.com/store/apps/details?id=com.google.android.webview"></a></p>
+  <p class="ver" id="ver"></p>
+  <script>
+    (function () {
+      var MIN = 100;
+      var m = /Chrome\/(\d+)/.exec(navigator.userAgent || '');
+      var ver = m ? parseInt(m[1], 10) : 0;
+      var old = ver > 0 && ver < MIN;
+      var lang = String(navigator.language || 'zh').toLowerCase();
+      lang = lang.indexOf('ja') === 0 ? 'ja' : lang.indexOf('zh') === 0 ? 'zh' : 'en';
+      var T = {
+        zh: old
+          ? ['系统 WebView 版本过低', '这台手机的「Android System WebView」是 ' + ver + ' 版，PP远程需要 ' + MIN + ' 以上。请在应用商店更新「Android System WebView」（或 Chrome）后重新打开。', '在 Google Play 更新']
+          : ['页面加载失败', '请完全关闭 PP远程 后重新打开。如果一直这样，请更新「Android System WebView」后再试。', '在 Google Play 更新 WebView'],
+        en: old
+          ? ['System WebView is too old', 'This phone has Android System WebView ' + ver + '; PPDesk needs ' + MIN + ' or later. Update Android System WebView (or Chrome) from your app store and reopen the app.', 'Update on Google Play']
+          : ['Failed to load', 'Close PPDesk completely and open it again. If this keeps happening, update Android System WebView.', 'Update WebView on Google Play'],
+        ja: old
+          ? ['システム WebView が古すぎます', 'この端末の Android System WebView は ' + ver + ' です。PPリモート には ' + MIN + ' 以上が必要です。アプリストアで Android System WebView（または Chrome）を更新してから開き直してください。', 'Google Play で更新']
+          : ['読み込みに失敗しました', 'PPリモート を完全に閉じてから開き直してください。改善しない場合は Android System WebView を更新してください。', 'Google Play で WebView を更新']
+      }[lang];
+      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : lang;
+      document.getElementById('title').textContent = T[0];
+      document.getElementById('body').textContent = T[1];
+      document.getElementById('link').textContent = T[2];
+      document.getElementById('ver').textContent = 'WebView ' + (ver || '?');
+    })();
+  </script>
+</body>
+</html>

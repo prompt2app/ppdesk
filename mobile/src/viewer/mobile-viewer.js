@@ -74,6 +74,7 @@ function init() {
       <div class="m-keys" id="m-keys"></div>
     </div>
     <textarea id="m-ime" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true"></textarea>
+    <input id="m-ime-raw" type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true">
     <div id="m-sheet-layer" hidden><div id="m-sheet"></div></div>
     <div id="m-dialog-layer" hidden><div id="m-dialog"><div id="m-dialog-text"></div><div class="m-dialog-actions"><button data-dlg="cancel"></button><button data-dlg="ok" class="primary"></button></div></div></div>
   `;
@@ -81,6 +82,10 @@ function init() {
   const touchEl = $('m-touch');
   const pointerEl = $('m-pointer');
   const ime = $('m-ime');
+  // 修饰键按着（Ctrl / Alt / Win 点亮）时软键盘改用这个密码框：拼音等输入法在密码框里自动切英文、不进组合态，
+  // 敲 c 立刻发出 Ctrl+C；在普通输入框里 c 会先进拼音组合，选词后上屏的是汉字，组合键就丢了
+  const imeRaw = $('m-ime-raw');
+  const isIme = (el) => el === ime || el === imeRaw;
 
   // ================================================================ 状态
   const st = {
@@ -92,10 +97,12 @@ function init() {
     queue: Promise.resolve(),
     composing: false,
     lastComposed: null,
+    keyGen: 0, // 每次松开所有键 +1（enqueue 据此丢弃过期的按键）
   };
   const rec = createRecognizer();
   const drv = createTouchDriver({ mode: M.settings().touchMode, geom });
   const mods = K.createModifiers();
+  const BACKGROUND_DISCONNECT_MS = 60 * 1000; // 远控中在后台超过这么久就断开（回到前台时也会补查）
 
   function geom() {
     return { W: stage.clientWidth, H: stage.clientHeight, vw: video.videoWidth, vh: video.videoHeight };
@@ -155,6 +162,19 @@ function init() {
       renderPointer();
     }
     if (what === 'displays' && st.sheet === 'more') renderMore();
+    // viewer.js 松开了所有键（窗口失焦、下拉通知栏、分屏 / 悬浮窗抢走焦点等，已给对方发 release-all）：
+    // 本地的粘滞修饰键、按住的鼠标键也要跟着清掉，否则按键栏还亮着 Ctrl、对方却已经松开了
+    if (what === 'released') st.keyGen++;
+    if (what === 'released' && !st.releasing) {
+      drv.releaseAll(); // 对方已由 release-all 抬起，不用再发
+      if (mods.active().length) {
+        mods.clear();
+        renderKeybar();
+      }
+      renderPointer();
+    }
+    // 外接实体键盘按完一个普通键（viewer.js 已转发）：松开「只用一次」的修饰键
+    if (what === 'key-up' && st.phase === 'streaming' && mods.active().length) afterAction();
   });
 
   // ================================================================ 触控
@@ -202,17 +222,39 @@ function init() {
   touchEl.addEventListener('touchcancel', onTouch('cancel'), { passive: false });
 
   // ================================================================ 键盘
-  function afterAction() {
+  // 修饰键状态（按键栏的显示、下一段文字算不算组合键）在操作的当下就改；要发给对方的按键事件全部经 enqueue 串行排队：
+  // 粘贴中文要等 PASTE_DELAY_MS，后按的回车 / 退格 / 修饰键不能抢在前面到达对方。
+
+  /** 键盘相关的发送串行排队；中途松开了所有键（release-all）时，之前排着还没发的丢掉，免得把刚松开的修饰键又按下 */
+  function enqueue(fn) {
+    const gen = st.keyGen;
+    st.queue = st.queue.then(() => (gen === st.keyGen ? fn() : undefined)).catch((e) => console.error('[mobile] 发送按键失败', e && e.message));
+    return st.queue;
+  }
+
+  /** 一个普通键 / 一次点击之后：松开「只用一次」的修饰键（返回要排在这次操作之后发出的抬起事件） */
+  function takeOnceRelease() {
     const ev = mods.afterAction();
-    ev.forEach(send);
     if (ev.length) renderKeybar();
+    return ev;
+  }
+  function afterAction() {
+    const ev = takeOnceRelease();
+    if (ev.length) enqueue(() => ev.forEach(send));
   }
 
   /** 发送一段文字（软键盘 / 输入法上屏）：ASCII 按键、其它走剪贴板粘贴；按顺序排队 */
   function sendText(text) {
     if (!text) return;
+    const chord = mods.active().some((m) => m !== 'shift');
     const steps = K.textToSteps(text, { mods: mods.active() });
-    st.queue = st.queue.then(async () => {
+    // 修饰键按着、却没有一个能组合的键（如输入法上屏了汉字）：不消耗「只用一次」的修饰键，提示用户
+    if (chord && !steps.length) {
+      toast(t('chordNoKey'));
+      return;
+    }
+    const release = takeOnceRelease();
+    enqueue(async () => {
       for (const step of steps) {
         if (step.events) {
           step.events.forEach(send);
@@ -226,28 +268,48 @@ function init() {
           await sleep(30);
         }
       }
-      afterAction();
-    }).catch((e) => console.error('[mobile] 发送文字失败', e && e.message));
+      release.forEach(send);
+    });
   }
 
   function tapKey(code) {
     const key = K.SPECIAL_KEYS[code] || code;
-    K.tapKey(code, key).forEach(send);
-    afterAction();
+    const release = takeOnceRelease();
+    enqueue(() => {
+      K.tapKey(code, key).forEach(send);
+      release.forEach(send);
+    });
+  }
+
+  function tapModifier(name) {
+    const ev = mods.tap(name);
+    renderKeybar();
+    if (ev.length) enqueue(() => ev.forEach(send));
   }
 
   // 软键盘 / 输入法的事件留给本脚本；外接实体键盘（有真实 code）照旧由 viewer.js 转发
+  // （实体键按完后由 viewer.js 的 'key-up' 通知松开粘滞修饰键，见上面 EV.on）
   EV.setKeyFilter((e) => {
-    if (e.target !== ime) return true;
+    if (!isIme(e.target)) return true;
     const soft = e.isComposing || e.keyCode === 229 || !e.code || e.code === 'Unidentified';
     return !soft;
   });
-  window.addEventListener('keyup', (e) => {
-    // 实体键盘按完一个普通键：松开粘滞的修饰键
-    if (st.phase === 'streaming' && e.code && !/^(Shift|Control|Alt|Meta)/.test(e.code) && mods.active().length) afterAction();
-  });
 
-  ime.addEventListener('keydown', (e) => {
+  /** 现在该用哪个输入框接软键盘：有 Ctrl / Alt / Win 按着时用密码框（不进输入法组合态） */
+  function imeTarget() {
+    return mods.active().some((m) => m !== 'shift') ? imeRaw : ime;
+  }
+  function softKeyboardUp() {
+    return isIme(document.activeElement);
+  }
+  /** 修饰键状态变了且软键盘开着：换到对应的输入框（键盘保持弹出，拼音键盘会自动切成英文） */
+  function syncImeTarget() {
+    if (!softKeyboardUp()) return;
+    const want = imeTarget();
+    if (document.activeElement !== want) want.focus({ preventScroll: true });
+  }
+
+  function onImeKeydown(e) {
     if (st.phase !== 'streaming') return;
     if (e.isComposing || e.keyCode === 229) return;
     if (e.code && e.code !== 'Unidentified') return; // 实体键盘：viewer.js 已处理
@@ -257,16 +319,16 @@ function init() {
       e.preventDefault();
       tapKey(map[e.key]);
     }
-  });
-  ime.addEventListener('compositionstart', () => { st.composing = true; });
-  ime.addEventListener('compositionend', (e) => {
+  }
+  function onCompositionEnd(e) {
     st.composing = false;
     const text = e.data || '';
     st.lastComposed = { text, at: Date.now() };
     sendText(text);
     setTimeout(clearIme, 0);
-  });
-  ime.addEventListener('input', (e) => {
+  }
+  function onImeInput(e) {
+    const el = e.target;
     if (st.phase !== 'streaming') { clearIme(); return; }
     if (e.isComposing || st.composing) return;
     const type = e.inputType || 'insertText';
@@ -280,12 +342,20 @@ function init() {
       tapKey(r.key);
     } else if (!r && !e.data && type === 'insertText') {
       // 没有 data 的插入（少数输入法）：按框里的内容发
-      sendText(ime.value);
+      sendText(el.value);
     }
     clearIme();
-  });
+  }
+  for (const el of [ime, imeRaw]) {
+    el.addEventListener('keydown', onImeKeydown);
+    el.addEventListener('compositionstart', () => { st.composing = true; });
+    el.addEventListener('compositionend', onCompositionEnd);
+    el.addEventListener('input', onImeInput);
+  }
   function clearIme() {
-    if (!st.composing && ime.value) ime.value = '';
+    if (st.composing) return;
+    if (ime.value) ime.value = '';
+    if (imeRaw.value) imeRaw.value = '';
   }
 
   function setKeybar(on, withSoftKeyboard) {
@@ -293,9 +363,10 @@ function init() {
     document.body.classList.toggle('m-keybar-on', st.keybar);
     if (st.keybar) {
       renderKeybar();
-      if (withSoftKeyboard) ime.focus({ preventScroll: true });
+      if (withSoftKeyboard) imeTarget().focus({ preventScroll: true });
     } else {
       ime.blur();
+      imeRaw.blur();
       M.hideKeyboard();
     }
     setTimeout(relayout, 60);
@@ -321,6 +392,7 @@ function init() {
     for (const [code, label] of KEYBAR) html += `<button class="m-key" data-key="${code}">${label || code}</button>`;
     html += `<button class="m-key" data-softkb="1" aria-label="${t('tb_keyboard')}">⌨</button><button class="m-key" data-hidekeys="1">${t('hideKeys')}</button>`;
     box.innerHTML = html;
+    syncImeTarget();
   }
 
   // 按键栏的按钮不抢输入框焦点（否则软键盘会收起）
@@ -330,14 +402,13 @@ function init() {
     const b = e.target.closest('button');
     if (!b || st.phase !== 'streaming') return;
     if (b.dataset.mod) {
-      mods.tap(b.dataset.mod).forEach(send);
-      renderKeybar();
+      tapModifier(b.dataset.mod);
     } else if (b.dataset.key) {
       tapKey(b.dataset.key);
     } else if (b.dataset.combos) {
       openSheet('combos');
     } else if (b.dataset.softkb) {
-      if (document.activeElement === ime) { ime.blur(); M.hideKeyboard(); } else ime.focus({ preventScroll: true });
+      if (softKeyboardUp()) { document.activeElement.blur(); M.hideKeyboard(); } else imeTarget().focus({ preventScroll: true });
     } else if (b.dataset.hidekeys) {
       setKeybar(false);
     }
@@ -524,7 +595,7 @@ function init() {
   }
 
   function renderHelp() {
-    const lines = ['help_tap', 'help_double', 'help_move', 'help_drag', 'help_right', 'help_scroll', 'help_zoom', 'help_pan', 'help_three', 'help_direct', 'help_text'];
+    const lines = ['help_tap', 'help_double', 'help_move', 'help_drag', 'help_right', 'help_scroll', 'help_zoom', 'help_pan', 'help_three', 'help_gesture_conflict', 'help_direct', 'help_text'];
     $('m-sheet').innerHTML = `<div class="m-sheet-title">${t('help')}</div><ul class="m-help">${lines.map((k) => `<li>${esc(t(k))}</li>`).join('')}</ul>`;
   }
 
@@ -552,6 +623,10 @@ function init() {
       if (code) setTimeout(() => autoSubmit(code), 0);
     }
     if (s.phase === 'streaming' && prev !== 'streaming') {
+      if (bgAt && !bgStreaming) { // 在后台时连上了（自动重连）：照样按后台处理
+        bgAt = 0;
+        setBackground(true);
+      }
       M.streaming(true);
       drv.resetView();
       applyView();
@@ -596,19 +671,58 @@ function init() {
   }
 
   function releaseEverything() {
-    drv.releaseAll().forEach(send);
-    mods.clear();
-    send({ t: 'release-all' });
+    st.releasing = true;
+    try {
+      drv.releaseAll().forEach(send);
+      mods.clear();
+      send({ t: 'release-all' });
+    } finally {
+      st.releasing = false;
+    }
+    if (st.keybar) renderKeybar();
   }
 
-  // 切到后台 / 来电：抬起所有按着的键（viewer.js 在 visibilitychange 时也会发 release-all）
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      drv.releaseAll();
-      mods.clear();
-      if (st.keybar) renderKeybar();
+  // ---------------------------------------------------------------- 前后台
+  // 切到后台 / 来电：抬起所有按着的键（viewer.js 在 visibilitychange / 失焦时发 release-all，本地状态经 'released' 清掉）；
+  // 画面暂停解码显示、请对方降到最低画质档；在后台超过 BACKGROUND_DISCONNECT_MS 就断开（回到前台时也补查一次，
+  // 后台进程可能被系统冻结，定时器不一定按时触发）。
+  let bgAt = 0;
+  let bgTimer = 0;
+  let bgStreaming = false; // 切到后台时正在远控
+  function setBackground(on) {
+    on = !!on;
+    if (on === !!bgAt) return;
+    if (on) {
+      bgAt = Date.now();
+      bgStreaming = st.phase === 'streaming';
+      if (bgStreaming) {
+        releaseEverything(); // 对方松开所有键（viewer.js 失焦时也会发，这里不依赖它）
+        try { video.pause(); } catch (_) { /* ignore */ }
+        EV.background(true);
+        clearTimeout(bgTimer);
+        bgTimer = setTimeout(() => {
+          if (bgAt && st.phase === 'streaming') M.backgroundTimeout();
+        }, BACKGROUND_DISCONNECT_MS);
+      }
+      return;
     }
-  });
+    const away = Date.now() - bgAt;
+    bgAt = 0;
+    clearTimeout(bgTimer);
+    // 后台太久：不管连接这时是什么状态（进程被冻结时连接可能已经断了、正等着自动重连）都断开回主界面，
+    // 对方多半也已换了临时验证码，自动重连只会被拒
+    if (bgStreaming && away >= BACKGROUND_DISCONNECT_MS) {
+      bgStreaming = false;
+      M.backgroundTimeout();
+      return;
+    }
+    bgStreaming = false;
+    if (st.phase !== 'streaming') return;
+    video.play().catch(() => { /* ignore */ });
+    EV.background(false);
+  }
+  if (M.onAppState) M.onAppState(setBackground);
+  document.addEventListener('visibilitychange', () => setBackground(document.hidden));
 
   /** 安卓返回键：依次关对话框 / 菜单 / 按键栏，远控中问是否断开；返回 false = 外层直接回主界面 */
   function onBackKey() {
@@ -627,5 +741,5 @@ function init() {
   renderTop();
   onPhase();
   // 调试 / e2e 用：只读状态
-  window.PPMobileViewer = { back: onBackKey, state: () => ({ phase: st.phase, mode: drv.getMode(), view: drv.getView(), pointer: drv.getPointer(), mods: mods.state(), keybar: st.keybar, toolbar: st.toolbar }) };
+  window.PPMobileViewer = { back: onBackKey, background: setBackground, state: () => ({ phase: st.phase, mode: drv.getMode(), view: drv.getView(), pointer: drv.getPointer(), mods: mods.state(), keybar: st.keybar, toolbar: st.toolbar, background: !!bgAt }) };
 }

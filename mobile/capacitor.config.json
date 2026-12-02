@@ -6,7 +6,8 @@
   "android": {
     "allowMixedContent": false,
     "captureInput": false,
-    "webContentsDebuggingEnabled": false
+    "webContentsDebuggingEnabled": false,
+    "minWebViewVersion": 100
   },
   "plugins": {
     "SystemBars": {
@@ -16,5 +17,8 @@
     "Keyboard": {
       "resizeOnFullScreen": true
     }
+  },
+  "server": {
+    "errorPath": "error.html"
   }
 }

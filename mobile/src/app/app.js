@@ -15,6 +15,11 @@ const VERSION = '0.1.0';
 const PRESENCE_MS = 30000;
 const AUTO_RECONNECT_REASONS = new Set(['network-lost']);
 const AUTO_RECONNECT_MAX = 3;
+const AUTO_RECONNECT_DELAY_MS = 1500;
+// 与桌面端主进程 clip:write / clip:read 的上限一致（src/main/main.js MAX_CLIP）
+const MAX_CLIP = 4 * 1024 * 1024;
+// 远控中切到后台超过这么久就主动断开（不再占对方的抓屏 / 编码和本机流量；安卓也可能冻结后台进程）
+const BACKGROUND_DISCONNECT_MS = 60 * 1000;
 
 const platform = createPlatform();
 const store = Core.createStore(window.localStorage);
@@ -94,20 +99,28 @@ const viewer = {
   session: null, // controller 会话
   frame: null,
   code: null, // 本次连接用的验证码：只在内存里，用于自动提交 / 断线自动重连；回到主界面即清除
-  codeUsed: false,
   backHandler: null,
   pendingReconnect: false,
+  reconnectTimer: 0,
+  autoReload: false, // 下一次 iframe 加载是 tryAutoReconnect 触发的（只有这时才自动提交沿用的验证码）
   reconnects: 0,
   wasStreaming: false,
+  appStateCb: null, // 远程画面页订阅的前后台切换（mobile-viewer.js）
 };
+
+function cancelAutoReconnect() {
+  viewer.pendingReconnect = false;
+  clearTimeout(viewer.reconnectTimer);
+  viewer.reconnectTimer = 0;
+}
 
 function openViewer(session, code) {
   closeViewerFrame();
   viewer.session = session;
   viewer.code = code || null;
-  viewer.codeUsed = false;
   viewer.reconnects = 0;
-  viewer.pendingReconnect = false;
+  cancelAutoReconnect();
+  viewer.autoReload = false;
   viewer.wasStreaming = false;
   const layer = $('viewer-layer');
   const f = document.createElement('iframe');
@@ -131,7 +144,9 @@ function backToHome() {
   viewer.session = null;
   viewer.code = null;
   viewer.backHandler = null;
-  viewer.pendingReconnect = false;
+  viewer.appStateCb = null;
+  cancelAutoReconnect();
+  viewer.autoReload = false;
   $('viewer-layer').hidden = true;
   $('home').hidden = false;
   platform.keepAwake(false);
@@ -143,7 +158,15 @@ function backToHome() {
 
 controller.on('closed', (c) => {
   if (viewer.session === c) backToHome();
+  showPendingToast();
 });
+
+/** 回到主界面后的提示：App 在后台时先留着，回到前台再显示 */
+function showPendingToast() {
+  if (!pendingToast || document.hidden) return;
+  toast(pendingToast, 5000);
+  pendingToast = null;
+}
 controller.on('devices', () => renderRecent());
 
 /** 断网 / 切网导致连接中断：信令恢复后自动重新连接（重新加载远程画面页 = 新的 connId，验证码自动提交） */
@@ -151,10 +174,27 @@ function tryAutoReconnect() {
   const c = viewer.session;
   if (!c || !viewer.frame || !viewer.pendingReconnect || document.hidden) return;
   if (!signaling.online) return; // 等信令上线（state 事件里会再调用）
-  viewer.pendingReconnect = false;
+  cancelAutoReconnect();
   viewer.reconnects++;
+  viewer.autoReload = true;
   log('自动重新连接，第', viewer.reconnects, '次');
-  try { viewer.frame.contentWindow.location.reload(); } catch (_) { /* ignore */ }
+  try { viewer.frame.contentWindow.location.reload(); } catch (_) { viewer.autoReload = false; }
+}
+
+/** 远程画面页 → 系统剪贴板：与桌面端主进程一样，DTLS 远端证书核对通过前不读不写（第二道闸门，不只靠 viewer.js） */
+function peerVerified(c) {
+  return viewer.session === c && c.state === 'active' && c.dtlsOk === true;
+}
+
+/** DTLS 证书列表清洗：与桌面端 main.js 的 session:verifyDtls 相同规则（最多 8 个，字段类型 / 长度受限） */
+function cleanCerts(certs) {
+  if (!Array.isArray(certs) || !certs.length || certs.length > 8) return [];
+  const str = (v, max) => (typeof v === 'string' && v.length <= max ? v : '');
+  return certs.map((x) => ({
+    algorithm: x ? str(x.algorithm, 16) : '',
+    fingerprint: x ? str(x.fingerprint, 200) : '',
+    der: x ? str(x.der, 32 * 1024) : '',
+  }));
 }
 
 /**
@@ -164,6 +204,16 @@ function tryAutoReconnect() {
 function attachViewer(win) {
   const c = viewer.session;
   if (!c || !viewer.frame || win !== viewer.frame.contentWindow) return null;
+  // 每次加载（含用户手动点「重新连接」）：之前排着的自动重连作废，免得紧接着又 reload 一次
+  cancelAutoReconnect();
+  // 沿用的验证码只给自动重连 / 第一次打开用；用户手动「重新连接」时对方多半已换了临时验证码，不自动提交，
+  // 免得白白消耗对方按 controllerId 计的失败次数、又显示误导的「验证码错误」
+  const firstLoad = c.loads === 0;
+  const allowSavedCode = firstLoad || viewer.autoReload;
+  const reconnecting = viewer.autoReload;
+  let codeUsed = false;
+  viewer.autoReload = false;
+  viewer.appStateCb = null;
   controller.viewerLoaded(c);
   const alive = () => viewer.session === c;
   let focusCb = null;
@@ -182,14 +232,18 @@ function attachViewer(win) {
       controller.viewerEnded(c, typeof reason === 'string' ? reason : 'closed');
       if (AUTO_RECONNECT_REASONS.has(reason) && viewer.wasStreaming && viewer.code && viewer.reconnects < AUTO_RECONNECT_MAX) {
         viewer.pendingReconnect = true;
-        setTimeout(tryAutoReconnect, 1500);
+        clearTimeout(viewer.reconnectTimer);
+        viewer.reconnectTimer = setTimeout(tryAutoReconnect, AUTO_RECONNECT_DELAY_MS);
       }
     },
     setCaptureKeys: () => {},
     setTitle: (title) => { document.title = String(title); },
-    verifyDtls: (certs) => Promise.resolve(controller.verifyDtls(c, certs)),
-    readClipboard: () => platform.readClipboard(),
-    writeClipboard: (text) => platform.writeClipboard(text),
+    verifyDtls: (certs) => Promise.resolve(controller.verifyDtls(c, cleanCerts(certs))),
+    readClipboard: () => readClipboardFor(c),
+    writeClipboard: (text) => {
+      if (!peerVerified(c) || typeof text !== 'string' || text.length > MAX_CLIP) return Promise.resolve();
+      return platform.writeClipboard(text);
+    },
     setFullScreen: (on) => { platform.immersive(!!on); },
     isFullScreen: () => Promise.resolve(false),
     onWindowFocus: (cb) => { focusCb = cb; return () => { if (focusCb === cb) focusCb = null; }; },
@@ -204,12 +258,12 @@ function attachViewer(win) {
       setTouchMode: (m) => store.set({ touchMode: m === 'direct' ? 'direct' : 'touchpad' }),
       /** 自动提交的验证码（主界面填的，或断线重连时沿用上次的）；每次加载只给一次 */
       takeCode: () => {
-        if (viewer.codeUsed || !viewer.code) return null;
-        viewer.codeUsed = true;
+        if (codeUsed || !allowSavedCode || !viewer.code) return null;
+        codeUsed = true;
         return viewer.code;
       },
       /** 这次加载是不是断线后的自动重连（被控端默认在会话结束后刷新临时验证码，沿用的旧码多半会被拒） */
-      reconnecting: () => viewer.reconnects > 0,
+      reconnecting: () => reconnecting,
       /** 自动提交的码被拒（码已刷新 / 输错）：清掉，改由用户输入 */
       codeRejected: () => { viewer.code = null; },
       streaming: (on) => {
@@ -219,25 +273,91 @@ function attachViewer(win) {
       onBack: (fn) => { viewer.backHandler = typeof fn === 'function' ? fn : null; },
       orientation: (m) => platform.orientation(m),
       hideKeyboard: () => platform.hideKeyboard(),
-      readClipboard: () => platform.readClipboard(),
+      readClipboard: () => readClipboardFor(c),
       onFocus: (v) => { if (focusCb) focusCb(!!v); },
+      /** 前后台切换：cb(true) = 切到后台，cb(false) = 回到前台（cb 的返回值见 platform.onResume） */
+      onAppState: (cb) => { viewer.appStateCb = typeof cb === 'function' ? cb : null; },
+      /** 在后台太久：主动断开并回到主界面 */
+      backgroundTimeout: () => {
+        if (!alive()) return;
+        log('远控时在后台太久，断开');
+        pendingToast = t('bgDisconnected');
+        controller.viewerClose(c, 'closed');
+      },
+      /** 安全区（刘海 / 系统栏）：iframe 里 env(safe-area-inset-*) 不一定取得到，由外层量好传进去 */
+      safeArea: () => safeArea(),
     },
   };
-  viewer.codeUsed = false;
+  safeAreaChanged(win);
   return api;
 }
 
 window.PPMobileHost = Object.freeze({ attachViewer });
 
+// ---------------------------------------------------------------- 安全区（刘海 / 挖孔 / 系统栏）
+// WebView 140 起 Capacitor 不再给 WebView 加原生边距，页面铺到刘海和系统栏下面，要靠页面自己避让（Capacitor 往本页注入
+// --safe-area-inset-*，env() 在主页面里也有值）；更早的 WebView 由原生加边距、这些值都是 0。
+// 远程画面页在 iframe 里，env(safe-area-inset-*) 在 iframe 里不一定取得到，所以由本页量好写进 iframe 的 --pp-safe-*。
+const SIDES = ['top', 'right', 'bottom', 'left'];
+const safeProbe = document.createElement('div');
+safeProbe.setAttribute('aria-hidden', 'true');
+safeProbe.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;' +
+  SIDES.map((k) => `padding-${k}:env(safe-area-inset-${k},0px)`).join(';');
+document.documentElement.appendChild(safeProbe);
+
+function safeArea() {
+  const cs = getComputedStyle(safeProbe);
+  const root = document.documentElement.style;
+  const out = {};
+  for (const k of SIDES) {
+    const env = parseFloat(cs.getPropertyValue('padding-' + k)) || 0;
+    const injected = parseFloat(root.getPropertyValue('--safe-area-inset-' + k)) || 0;
+    out[k] = Math.max(0, Math.round(Math.max(env, injected)));
+  }
+  return out;
+}
+
+function safeAreaChanged(win) {
+  const w = win || (viewer.frame && viewer.frame.contentWindow);
+  if (!w) return;
+  try {
+    const st = w.document.documentElement.style;
+    const a = safeArea();
+    for (const k of SIDES) st.setProperty('--pp-safe-' + k, a[k] + 'px');
+  } catch (_) { /* iframe 正在重新加载 */ }
+}
+window.addEventListener('resize', () => { safeAreaChanged(); setTimeout(() => safeAreaChanged(), 300); });
+// Capacitor 转屏 / 显示隐藏系统栏后改 --safe-area-inset-*（改的是 <html> 的 style 属性）
+new MutationObserver(() => safeAreaChanged()).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+
+function readClipboardFor(c) {
+  if (!peerVerified(c)) return Promise.resolve(null);
+  return platform.readClipboard().then((text) => (typeof text === 'string' && text.length <= MAX_CLIP ? text : ''));
+}
+
+function notifyAppState(background) {
+  const cb = viewer.appStateCb;
+  if (!cb) return;
+  try { cb(background); } catch (e) { log('前后台回调出错', e && e.message); }
+}
+
+let pendingToast = null; // 回到主界面后要显示的提示（远程画面页里发起的断开）
+
 platform.onPause(() => {
   const w = viewer.frame && viewer.frame.contentWindow;
   try { if (w && w.ppdesk && w.ppdesk.mobile) w.ppdesk.mobile.onFocus(false); } catch (_) { /* ignore */ }
+  notifyAppState(true);
 });
 platform.onResume(() => {
-  if (!signaling.online) signaling.restart();
+  // 被别处用同一 ID 登录挤下线（kicked）后保持离线，与桌面端一致：不自动重新注册，免得两边来回互踢；
+  // 用户点底部状态栏才重新连接（见 status 的点击处理）
+  if (!signaling.online && !signaling.kicked) signaling.restart();
   const w = viewer.frame && viewer.frame.contentWindow;
   try { if (w && w.ppdesk && w.ppdesk.mobile) w.ppdesk.mobile.onFocus(true); } catch (_) { /* ignore */ }
+  notifyAppState(false);
   if (viewer.pendingReconnect) tryAutoReconnect();
+  safeAreaChanged();
+  showPendingToast();
 });
 
 platform.onBack(() => {
@@ -280,9 +400,10 @@ function renderStatus() {
   const url = store.get('serverUrl') || '';
   let text;
   if (online) text = t('serverOnline') + ' · ' + (/^wss:/i.test(url) ? t('encrypted') : t('unencrypted'));
-  else if (signaling.kicked) text = t('kicked');
+  else if (signaling.kicked) text = t('kicked') + ' · ' + t('tapToReconnect');
   else text = t('serverOffline');
   $('status-text').textContent = text;
+  el.classList.toggle('kicked', !online && !!signaling.kicked);
   const id = store.get('deviceId');
   $('status-id').textContent = online && id ? t('myId', { id: fmtId(id) }) : '';
   refreshConnect();
@@ -464,6 +585,13 @@ $('btn-save').addEventListener('click', () => {
   renderRecent();
   toast(t('saved'));
 });
+// 被挤下线后由用户手动重新连接（会把另一处用同一 ID 登录的设备挤下线）
+$('status').addEventListener('click', () => {
+  if (signaling.online || !signaling.kicked) return;
+  signaling.restart();
+  renderStatus();
+});
+
 $('link-source').addEventListener('click', (e) => {
   e.preventDefault();
   platform.openUrl('https://github.com/prompt2app/ppdesk');

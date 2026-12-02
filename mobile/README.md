@@ -15,8 +15,13 @@
 | `src/platform/` | 平台相关（剪贴板、返回键、亮屏、沉浸式、转屏、本地网络权限），网页里自动降级 |
 | `android/` | Capacitor 安卓工程；本地插件 `PPDeskNativePlugin.java` |
 
-共享代码只在构建时引用，不复制进仓库：桌面端改了 viewer / auth / signaling，重新 `npm run build` 就跟着变；
-viewer.html 结构变了导致插入点找不到时构建直接失败。
+共享代码只在构建时引用，不复制进仓库：桌面端改了 viewer / auth / signaling，重新 `npm run build` 就跟着变。
+构建时会核对（任何一项不满足都直接失败，免得手机上悄悄失效）：
+- viewer.html 的插入点，以及手机外壳依赖的选择器 / 可插拔点（`scripts/build.mjs` 的 `VIEWER_CONTRACT`，外加 `mobile-viewer.js` 用到的每个共享页面元素 id）；
+- 手机上能看到的共享页面中文（连接 / 验证 / 断开面板、断开原因、组合键菜单）都有英 / 日译文（`scripts/check-i18n.mjs`）。
+
+`viewer.js`、`rtc-common.js` 打包时按 chrome100 语法降级；系统 WebView 低于 100 时 App 显示 `error.html`（提示更新 Android System WebView），
+见 `capacitor.config.json` 的 `android.minWebViewVersion` / `server.errorPath`。
 
 ## 常用命令
 
@@ -30,7 +35,20 @@ PPDESK_DEV_SERVER=ws://10.0.2.2:8879 npm run android:dev  # 同上，并把新�
 npm run e2e              # 端到端：本地信令 + 桌面端假屏幕被控端 + 无界面 Chromium 模拟手机（需先在仓库根目录 npm ci）
 npm run test:security    # 400+ 种 SDP 篡改构造，验证手机端打包的 auth.js 同样拒绝中间人
 node test/android/run.mjs  # 模拟器 / 真机验收（先 npm run android:dev，adb 只连一台设备）
+npm run android:release  # 正式包：先做正式同步，再出 AAB（上架）和未签名 APK
 node scripts/icons.mjs   # 由桌面端 logo 重新生成安卓图标与启动画面
 ```
 
 构建 APK 需要 JDK 21+ 与 Android SDK（compileSdk 37）。
+
+**发版只能用 `npm run android:release`。** `android:dev` / `sync --dev` 会把 WebView 远程调试、明文 `ws://`、默认连 `10.0.2.2`
+的联调页面写进安卓工程（这些文件在 `.gitignore` 里，`git status` 看不出来）；`app/build.gradle` 的 `checkReleaseWebAssets`
+在任何 release 构建前检查，发现联调配置就让构建失败。签名配置不进仓库（见下文「上架」）。
+
+## 安全与隐私（手机端特有）
+
+- 不参与系统备份和换机迁移（`allowBackup=false` + `data_extraction_rules.xml`）：localStorage 里的 deviceId / deviceKey 是本机凭证，
+  复制到新手机会两台共用一个 ID、互相挤下线。被别处挤下线（kicked）后保持离线，与桌面端一致，点底部状态栏才重新连接。
+- 剪贴板与桌面端主进程一样有第二道闸门：DTLS 远端证书核对通过前，远程画面页读不到、写不了手机剪贴板（最大 4 MB）。
+- 远控中切到后台：画面暂停、请对方临时降到「流畅」档；在后台超过 1 分钟自动断开（回到前台时补查，进程可能被系统冻结）。
+- 远控画面左右边缘中部各 200dp 排除系统返回手势（手势导航下从边上滑进来是移动指针 / 拖窗口），系统栏只临时滑出。

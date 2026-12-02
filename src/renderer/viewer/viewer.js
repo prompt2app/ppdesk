@@ -1280,6 +1280,8 @@
     if (isMacCapsLock(e)) { tapCapsLock(); return; }
     st.pressedKeys.delete(e.code);
     sendInput({ t: 'ku', code: e.code, key: e.key || '' });
+    // 外壳（手机端）的粘滞修饰键：外接实体键盘按完一个普通键后要松开「只用一次」的修饰键
+    if (!MODIFIER_CODES[e.code]) notifyHooks('key-up');
     // macOS：按住 Cmd 时普通键不会触发 keyup，Cmd 抬起时补发
     if (myPlatform === 'mac' && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
       Array.from(st.pressedKeys).forEach(function (code) {
@@ -1296,6 +1298,7 @@
     st.pressedButtons.clear();
     st.pan.vx = st.pan.vy = 0;
     if (st.ctrl && st.ctrl.readyState === 'open') sendInput({ t: 'release-all' });
+    notifyHooks('released'); // 外壳（手机端）据此清掉自己的修饰键 / 按住状态
     return had;
   }
 
@@ -1870,6 +1873,7 @@
   var hookListeners = [];
 
   function notifyHooks(what) {
+    if (!hookListeners) return; // 页面脚本还没跑到下面的初始化
     for (var i = 0; i < hookListeners.length; i++) {
       try { hookListeners[i](what); } catch (e) { console.error('[viewer] hook', e); }
     }
@@ -1942,7 +1946,15 @@
         keys: Array.from(st.pressedKeys)
       };
     },
-    /** 订阅状态变化：cb('phase' | 'cursor' | 'displays')；返回取消函数 */
+    /**
+     * 外壳切到后台 / 回到前台（手机）：后台时请对方暂时降到最低画质档（省流量、省对方的编码开销），
+     * 回到前台恢复当前档位。不改本页记录的画质选择。
+     */
+    background: function (on) {
+      if (st.phase !== 'streaming' || st.quality === 'smooth') return false;
+      return sendCtrl({ t: 'quality', level: on ? 'smooth' : st.quality });
+    },
+    /** 订阅状态变化：cb('phase' | 'cursor' | 'displays' | 'released' | 'key-up')；返回取消函数 */
     on: function (cb) {
       if (typeof cb !== 'function') return function () {};
       hookListeners.push(cb);

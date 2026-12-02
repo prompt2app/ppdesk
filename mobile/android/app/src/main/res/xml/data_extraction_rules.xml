@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- PP远程 手机端（安卓 12 / API 31 起）：不参与云备份和换机迁移。
+     WebView 的 localStorage（app_webview/）里有信令服务器分配的 deviceId / deviceKey（本机凭证），
+     复制到新手机后两台手机共用一个 ID，会互相把对方踢下线。所以全部排除，换手机后重新注册一个新 ID。 -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

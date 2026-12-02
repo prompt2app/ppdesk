@@ -2,8 +2,12 @@
 /* PP远程 手机端：共享远程画面页（viewer.html）上的手机样式。桌面端工具栏隐藏，换成手机工具栏 / 按键栏 / 底部菜单。 */
 body.mobile {
   --kb-h: 0px;
-  --m-safe-top: env(safe-area-inset-top, 0px);
-  --m-safe-bottom: env(safe-area-inset-bottom, 0px);
+  /* 安全区：外层页面量好写进本页 <html> 的 --pp-safe-*（iframe 里 env(safe-area-inset-*) 不一定有值，见 app.js safeAreaChanged）；
+     WebView 140 起页面铺到刘海 / 系统栏下面，横屏时刘海在左右两侧，工具栏、按键栏、菜单都要让开 */
+  --m-safe-top: var(--pp-safe-top, env(safe-area-inset-top, 0px));
+  --m-safe-right: var(--pp-safe-right, env(safe-area-inset-right, 0px));
+  --m-safe-bottom: var(--pp-safe-bottom, env(safe-area-inset-bottom, 0px));
+  --m-safe-left: var(--pp-safe-left, env(safe-area-inset-left, 0px));
   font-size: 15px;
   touch-action: none;
   -webkit-tap-highlight-color: transparent;
@@ -13,7 +17,7 @@ body.mobile #toolbar-wrap,
 body.mobile #drop-hint { display: none !important; }
 body.mobile #video { cursor: none; }
 body.mobile.m-keybar-on { --kb-h: 52px; }
-body.mobile #stage { bottom: var(--kb-h); }
+body.mobile #stage { top: var(--m-safe-top); left: var(--m-safe-left); right: var(--m-safe-right); bottom: calc(var(--kb-h) + var(--m-safe-bottom)); }
 
 /* 连接 / 验证 / 断开面板：手机上更大的点击区域 */
 body.mobile .card { width: 420px; max-width: calc(100vw - 24px); padding: 24px 20px 18px; }
@@ -21,11 +25,11 @@ body.mobile .btn { height: 46px; font-size: 16px; min-width: 100px; }
 body.mobile .code-input { font-size: 24px; height: 54px; }
 body.mobile .card-actions { gap: 10px; }
 body.mobile .card-actions .btn { flex: 1; }
-body.mobile #toasts { top: auto; bottom: calc(var(--kb-h) + 24px + var(--m-safe-bottom)); }
+body.mobile #toasts { top: auto; bottom: calc(var(--kb-h) + 24px + var(--m-safe-bottom)); max-width: calc(100vw - 24px - var(--m-safe-left) - var(--m-safe-right)); }
 body.mobile .banner { top: calc(8px + var(--m-safe-top)); }
 
 /* ---------------------------------------------------------------- 触控层 + 本地指针 */
-#m-touch { position: fixed; inset: 0 0 var(--kb-h) 0; z-index: 4; display: none; touch-action: none; }
+#m-touch { position: fixed; inset: 0 0 calc(var(--kb-h) + var(--m-safe-bottom)) 0; z-index: 4; display: none; touch-action: none; }
 body.state-streaming #m-touch { display: block; }
 #m-pointer { position: fixed; left: 0; top: 0; z-index: 6; pointer-events: none; display: none; will-change: transform; }
 #m-pointer.show { display: block; }
@@ -46,7 +50,7 @@ body.state-streaming #m-touch { display: block; }
 #m-top {
   position: fixed; left: 0; right: 0; top: 0; z-index: 30;
   display: none; align-items: center; gap: 2px;
-  padding: calc(4px + var(--m-safe-top)) 6px 4px;
+  padding: calc(4px + var(--m-safe-top)) calc(6px + var(--m-safe-right)) 4px calc(6px + var(--m-safe-left));
   background: rgba(28,28,30,.88); color: #fff;
   -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
 }
@@ -73,7 +77,8 @@ body.m-toolbar-on #m-fab { display: none; }
 
 /* ---------------------------------------------------------------- 按键栏 */
 #m-keybar {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 31; height: var(--kb-h);
+  position: fixed; left: 0; right: 0; bottom: var(--m-safe-bottom); z-index: 31; height: var(--kb-h);
+  padding: 0 var(--m-safe-right) 0 var(--m-safe-left); box-sizing: border-box;
   display: none; background: #1c1c1e; border-top: 1px solid #2c2c2e;
 }
 body.state-streaming.m-keybar-on #m-keybar { display: block; }
@@ -86,7 +91,7 @@ body.state-streaming.m-keybar-on #m-keybar { display: block; }
 .m-key.mod.lock { background: #fff; color: #1f6fff; box-shadow: inset 0 -3px 0 #1f6fff; }
 
 /* 软键盘的输入框：看不见，但必须可获得焦点（安卓输入法只对焦点输入框弹出） */
-#m-ime {
+#m-ime, #m-ime-raw {
   position: fixed; left: 0; bottom: var(--kb-h); width: 2px; height: 2px; z-index: 0;
   opacity: 0; border: 0; padding: 0; margin: 0; resize: none; overflow: hidden;
   font-size: 16px; color: transparent; background: transparent; caret-color: transparent;
@@ -97,7 +102,7 @@ body.state-streaming.m-keybar-on #m-keybar { display: block; }
 #m-sheet-layer[hidden], #m-dialog-layer[hidden] { display: none; }
 #m-sheet {
   width: 100%; max-width: 560px; max-height: 80%; overflow-y: auto;
-  padding: 6px 14px calc(14px + var(--m-safe-bottom));
+  padding: 6px calc(14px + var(--m-safe-right)) calc(14px + var(--m-safe-bottom)) calc(14px + var(--m-safe-left));
   border-radius: 16px 16px 0 0; background: #1c1c1e; color: #fff;
   animation: m-up .16s ease-out;
 }

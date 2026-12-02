@@ -87,8 +87,12 @@ module.exports = {
   help_right: 'Long press in direct touch mode: right click',
   help_scroll: 'Two-finger slide: scroll',
   help_zoom: 'Pinch: zoom the picture in / out',
-  help_pan: 'Three-finger drag: pan the zoomed picture',
+  help_pan: 'Three-finger drag: pan the zoomed picture. In direct touch mode, a two-finger drag also pans while zoomed (it scrolls once the edge is reached)',
   help_three: 'Three-finger tap: show / hide the toolbar',
   help_direct: 'Direct touch: tap where you want to click; drag with one finger to drag',
   help_text: 'Keyboard: any language works; tap a modifier once for the next key, twice to lock it',
+  tapToReconnect: 'Tap to reconnect',
+  bgDisconnected: 'Disconnected after more than 1 minute in the background',
+  chordNoKey: 'Modifier keys need a letter or digit: type it with an English keyboard',
+  help_gesture_conflict: 'Some phones (Xiaomi, OPPO, vivo, Huawei, etc.) take a screenshot on a three-finger swipe and block three-finger gestures; turn it off in system settings or pan with two fingers',
 };
