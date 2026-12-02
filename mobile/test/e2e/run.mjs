@@ -770,6 +770,7 @@ try {
   for (const c of cleanups.reverse()) {
     try { await c(); } catch (_) { /* ignore */ }
   }
-  fs.rmSync(TMP, { recursive: true, force: true });
+  // 被控端（Electron）退出时可能还在往数据目录里写日志：重试几次，删不掉也不算测试失败
+  try { fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { log('临时目录没删干净：', e.message); }
 }
 process.exit(failed ? 1 : 0);
