@@ -189,6 +189,11 @@ fn apply_rate(s: &VTCompressionSession, bitrate: u32, fps: u32) {
 
 /// 把 CPU 上的 NV12 拷进一个新的 CVPixelBuffer（420v，IOSurface 支持）
 fn nv12_to_pixel_buffer(data: &[u8], w: usize, h: usize) -> Option<PixelBuffer> {
+    // 下面按 w×h（Y）+ w×h/2（UV）逐行读 data：长度不够时直接拒绝，避免越界读
+    if w == 0 || h == 0 || data.len() < w.checked_mul(h)?.checked_add(w.checked_mul(h / 2)?)? {
+        log::warn!("[encoder] NV12 数据长度 {} 与 {w}x{h} 不符", data.len());
+        return None;
+    }
     // SAFETY: CVPixelBufferCreate 成功后得到 +1 的缓冲区；锁定期间按各平面的行宽拷贝，不越界
     unsafe {
         let mut pb: *mut CVPixelBuffer = std::ptr::null_mut();
@@ -315,6 +320,13 @@ mod tests {
     use crate::fake::{fake_display, FakeScreen};
     use crate::CaptureParams;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn short_nv12_is_rejected_not_read_out_of_bounds() {
+        assert!(nv12_to_pixel_buffer(&[0u8; 64 * 64 * 3 / 2 - 1], 64, 64).is_none());
+        assert!(nv12_to_pixel_buffer(&[], 0, 0).is_none());
+        assert!(nv12_to_pixel_buffer(&[16u8; 64 * 64 * 3 / 2], 64, 64).is_some());
+    }
 
     #[test]
     fn encodes_fake_screen_with_idr_on_request() {

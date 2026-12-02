@@ -171,6 +171,32 @@ pub async fn build(ice: &Value, events: mpsc::UnboundedSender<PcEvent>) -> Resul
     Ok(Arc::new(pc))
 }
 
+/// answer 里 webrtc-rs 实际会拿来校验 DTLS 证书的指纹，必须全部在 fmac 覆盖的集合里。
+///
+/// SessionManager 按 auth.js 的 JS 正则语义（`\r`、U+2028/2029 也算行尾，`\s` 不含 U+0085）提取指纹算 fmac，
+/// webrtc-rs 的 rtc-sdp 只按 `\n` 分行、对值做 Unicode trim、每个段只取第一个 `a=fingerprint`。
+/// 两边理解不一致时，信令中间人可以把合法指纹藏在 `\r` 后面（只有 JS 语义看得到）、
+/// 再塞一条末尾带 U+0085 的自己的指纹（只有 rtc-sdp 看得到）：fmac 照样通过，DTLS 却跟中间人握手。
+/// 所以这里用 webrtc-rs 自己的解析结果再核对一遍：所有 fingerprint 属性都必须是 fmac 覆盖过的。
+pub fn check_answer_fingerprints(desc: &rtc::peer_connection::sdp::RTCSessionDescription) -> Result<(), String> {
+    let maced: std::collections::HashSet<String> =
+        ppdesk_auth::sdp_fingerprints(&desc.sdp).split(',').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect();
+    let parsed = desc.unmarshal().map_err(|e| format!("解析 answer 失败：{e}"))?;
+    let attrs = parsed.attributes.iter().chain(parsed.media_descriptions.iter().flat_map(|m| m.attributes.iter()));
+    let mut n = 0;
+    for a in attrs.filter(|a| a.key.trim().eq_ignore_ascii_case("fingerprint")) {
+        n += 1;
+        let v = a.value.as_deref().unwrap_or("").to_ascii_lowercase();
+        if !maced.contains(&v) {
+            return Err("answer 里有未经 fmac 认证的 DTLS 指纹".into());
+        }
+    }
+    if n == 0 {
+        return Err("answer 里没有 DTLS 指纹".into());
+    }
+    Ok(())
+}
+
 /// 只记录 SDP 的 m 行和候选类型（不记指纹、ufrag 等）
 pub fn sdp_summary(sdp: &str) -> String {
     let m: Vec<&str> = sdp.lines().filter(|l| l.starts_with("m=")).collect();
@@ -198,6 +224,47 @@ mod tests {
         assert!(ice_servers(&json!(null)).is_empty());
         let many: Vec<Value> = (0..40).map(|i| json!({"urls": format!("stun:s{i}.example.com")})).collect();
         assert_eq!(ice_servers(&Value::Array(many)).len(), MAX_ICE_SERVERS);
+    }
+
+    fn answer_sdp(fp_lines: &str) -> String {
+        format!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=setup:active\r\n{fp_lines}a=recvonly\r\n"
+        )
+    }
+
+    fn answer(sdp: String) -> rtc::peer_connection::sdp::RTCSessionDescription {
+        rtc::peer_connection::sdp::RTCSessionDescription::answer(sdp).unwrap()
+    }
+
+    #[test]
+    fn answer_fingerprints_must_be_maced() {
+        let legit = (0..32).map(|i| format!("{:02X}", i)).collect::<Vec<_>>().join(":");
+        let evil = (0..32).map(|i| format!("{:02X}", 255 - i)).collect::<Vec<_>>().join(":");
+        // 正常的 answer（浏览器的格式）
+        let ok = answer_sdp(&format!("a=fingerprint:sha-256 {legit}\r\n"));
+        assert_eq!(ppdesk_auth::sdp_fingerprints(&ok), format!("sha-256 {legit}"));
+        assert_eq!(check_answer_fingerprints(&answer(ok)), Ok(()));
+
+        // 中间人构造：合法指纹藏在 \r 后（JS 语义可见、rtc-sdp 看成 x-pad 的值），
+        // 自己的指纹末尾带 U+0085（JS 正则不认、rtc-sdp trim 掉）
+        let forged = answer_sdp(&format!("a=fingerprint:sha-256 {evil}\u{85}\r\na=x-pad:1\ra=fingerprint:sha-256 {legit}\r\n"));
+        // fmac 覆盖的集合只有合法指纹 → SessionManager 的 fmac 校验会通过
+        assert_eq!(ppdesk_auth::sdp_fingerprints(&forged), format!("sha-256 {legit}"));
+        // 而 webrtc-rs 实际用的是中间人的指纹
+        let d = answer(forged);
+        let p = d.unmarshal().unwrap();
+        assert_eq!(p.media_descriptions[0].attribute("fingerprint"), Some(Some(format!("sha-256 {evil}").as_str())));
+        assert!(check_answer_fingerprints(&d).is_err(), "未经 fmac 认证的指纹必须拒绝");
+
+        // 同一段里两条指纹（rtc-sdp 只取第一条）：第一条不在 fmac 集合里
+        let two = answer_sdp(&format!("a=fingerprint:sha-256 {evil}\u{85}\r\na=fingerprint:sha-256 {legit}\r\n"));
+        assert!(check_answer_fingerprints(&answer(two)).is_err());
+        // 没有指纹
+        assert!(check_answer_fingerprints(&answer(answer_sdp(""))).is_err());
+        // 大小写不同但同一个指纹：允许（webrtc-rs 比较时转小写）
+        let lower = answer_sdp(&format!("a=fingerprint:sha-256 {}\r\n", legit.to_lowercase()));
+        assert_eq!(check_answer_fingerprints(&answer(lower)), Ok(()));
     }
 
     #[test]

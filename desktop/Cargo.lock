@@ -3263,6 +3263,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "log",
+ "ppdesk-auth",
  "ppdesk-input",
  "ppdesk-media",
  "rtc",

@@ -315,6 +315,11 @@ impl Session {
                         return self.close("host-error");
                     }
                 };
+                // fmac 已由 SessionManager 校验；再确认 webrtc-rs 实际使用的指纹都在 fmac 覆盖范围内（两个 SDP 解析器的差异）
+                if let Err(e) = rtc_conn::check_answer_fingerprints(&desc) {
+                    log::warn!("[host] {e}，可能遭到中间人攻击 {}", self.cfg.conn_id);
+                    return self.close("insecure");
+                }
                 if let Err(e) = self.pc.set_remote_description(desc).await {
                     log::warn!("[host] setRemoteDescription 失败 {e}");
                     return self.close("host-error");
