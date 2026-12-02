@@ -69,7 +69,7 @@ pub fn write_clipboard(text: &str) -> bool {
     false
 }
 
-fn read_clipboard() -> String {
+pub fn read_clipboard() -> String {
     if let Some(t) = crate::e2e::clipboard_read() {
         return t;
     }

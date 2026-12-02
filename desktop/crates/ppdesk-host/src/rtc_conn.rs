@@ -3,6 +3,7 @@
 //! （webrtc-rs 不支持 TURN over TCP/TLS）；本机所有网卡的 UDP 候选，mDNS 只查询（能解析浏览器的 .local 候选）。
 
 use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtc::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -14,12 +15,13 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, SettingEngineBuilder,
 };
 
 pub const H264_PT: u8 = 102;
 pub const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 pub const MAX_ICE_SERVERS: usize = 16;
+pub const MAX_MESSAGE_SIZE: u32 = 256 * 1024;
 
 pub fn h264_codec() -> RTCRtpCodec {
     RTCRtpCodec {
@@ -154,8 +156,11 @@ pub async fn build(ice: &Value, events: mpsc::UnboundedSender<PcEvent>) -> Resul
     let reg = reg.with(Slot::from(14_000), KeyframeRequestInterceptor::default());
     let servers = ice_servers(ice);
     let cfg = RTCConfigurationBuilder::new().with_ice_servers(servers).build();
+    // SCTP 单条消息上限与 Chrome 相同（256KB），剪贴板消息最大 200KB；webrtc-rs 默认只有 64KB
+    let se = SettingEngineBuilder::new().with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MAX_MESSAGE_SIZE)).build();
     let pc = PeerConnectionBuilder::new()
         .with_configuration(cfg)
+        .with_setting_engine(se)
         .with_media_engine(me)
         .with_interceptor_registry(reg)
         .with_handler(Arc::new(Handler(events)))

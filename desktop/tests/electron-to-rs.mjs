@@ -10,6 +10,7 @@
 // 只停自己启动的进程（按 PID）。端口被占用时设 E2E_PORT=8878。
 import { _electron as electron } from 'playwright';
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,6 +24,7 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-e2r-'));
 const RS_DATA = path.join(TMP, 'rust-host');
 const RS_E2E = path.join(TMP, 'rust-e2e');
 const EL_DATA = path.join(TMP, 'electron-ctl');
+const RS_DL = path.join(TMP, 'rust-downloads');
 const EXE = path.join(DESKTOP, 'target', 'debug', process.platform === 'win32' ? 'ppdesk.exe' : 'ppdesk');
 const SHOTS = path.join(DESKTOP, 'tests', 'screenshots');
 const MIN_FPS = Number(process.env.E2E_MIN_FPS || 20);
@@ -88,6 +90,7 @@ async function startRust(extraEnv = {}) {
       PPDESK_FAKE_SCREEN: '2',
       PPDESK_FAKE_INPUT: '1',
       PPDESK_LOG_STDERR: '1',
+      PPDESK_DOWNLOAD_DIR: RS_DL,
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -119,6 +122,17 @@ function inputLog() {
   try {
     return fs
       .readFileSync(path.join(RS_DATA, 'input-log.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+  } catch (_) {
+    return [];
+  }
+}
+function rustClipWrites() {
+  try {
+    return fs
+      .readFileSync(path.join(RS_E2E, 'clipboard-writes.jsonl'), 'utf8')
       .split('\n')
       .filter(Boolean)
       .map((l) => JSON.parse(l));
@@ -160,6 +174,15 @@ async function launchElectron() {
   });
   const main = await app.firstWindow();
   await main.waitForLoadState('domcontentloaded');
+  // 剪贴板打桩（与 rs-to-electron 相同）：不读写用户的系统剪贴板
+  await app.evaluate(({ clipboard }) => {
+    globalThis.__e2eClip = '';
+    globalThis.__e2eWrites = [];
+    clipboard.readText = () => globalThis.__e2eClip;
+    clipboard.writeText = (t) => {
+      globalThis.__e2eWrites.push(String(t));
+    };
+  });
   const id = await waitFor(async () => {
     const d = ((await main.textContent('#self-id')) || '').replace(/\s/g, '');
     return /^\d{9}$/.test(d) ? d : null;
@@ -388,6 +411,51 @@ async function main() {
   const combo = evts.find((e) => e.t === 'combo');
   assert(Array.isArray(combo.mapped) && combo.mapped.every((m) => typeof m === 'string'), '组合键每个键都能映射：' + JSON.stringify(combo));
   log(`  输入事件 ${evts.length} 条；中心 → (${centre.px},${centre.py})；组合键 ${combo.keys.join('+')} → ${combo.mapped.join('+')}`);
+
+  stepLog('剪贴板：Electron 控制端 → Rust 被控端（含 150KB 大文本，验证 SCTP 消息上限）');
+  const clipA = '控制端剪贴板 ' + crypto.randomBytes(4).toString('hex');
+  await el.app.evaluate((_e, t) => {
+    globalThis.__e2eClip = t;
+  }, clipA);
+  await viewer.evaluate(() => {
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  await waitFor(() => rustClipWrites().includes(clipA), 'Rust 被控端写入剪贴板', 8000);
+  const bigClip = '大'.repeat(50 * 1024) + crypto.randomBytes(4).toString('hex');
+  await el.app.evaluate((_e, t) => {
+    globalThis.__e2eClip = t;
+  }, bigClip);
+  await viewer.evaluate(() => {
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  await waitFor(() => rustClipWrites().includes(bigClip), 'Rust 被控端写入 150KB 剪贴板', 8000);
+  log(`  已同步：${clipA}；大文本 ${Buffer.byteLength(bigClip)} 字节`);
+
+  stepLog('剪贴板：Rust 被控端 → Electron 控制端（Rust 侧打桩，每秒轮询）');
+  const clipB = '被控端剪贴板 ' + crypto.randomBytes(4).toString('hex');
+  fs.writeFileSync(path.join(RS_E2E, 'clipboard.txt'), clipB);
+  await waitFor(() => el.app.evaluate((_e, t) => globalThis.__e2eWrites.includes(t), clipB), 'Electron 控制端收到剪贴板', 8000);
+  log(`  已同步：${clipB}`);
+
+  stepLog('文件：Electron 控制端发送 24MB 文件 → Rust 被控端保存到下载目录（分片、背压、重名）');
+  const fileSize = 24 * 1024 * 1024 + 4321;
+  const payload = crypto.randomBytes(fileSize);
+  const src = path.join(TMP, '发送 测试.bin');
+  fs.writeFileSync(src, payload);
+  fs.mkdirSync(RS_DL, { recursive: true });
+  fs.writeFileSync(path.join(RS_DL, '发送 测试.bin'), 'existing');
+  const tf0 = Date.now();
+  await viewer.setInputFiles('#file-input', src);
+  const saved = path.join(RS_DL, '发送 测试 (1).bin');
+  await waitFor(() => fs.existsSync(saved) && fs.statSync(saved).size === fileSize, '文件完整写入被控端下载目录（重名加 (1)）', 60000, 200);
+  await waitFor(() => viewer.evaluate(() => /已发送到对方/.test(document.getElementById('toasts').textContent || '')), '控制端提示「已发送到对方」', 10000);
+  const secs = (Date.now() - tf0) / 1000;
+  assert(crypto.createHash('sha256').update(fs.readFileSync(saved)).digest('hex') === crypto.createHash('sha256').update(payload).digest('hex'), '文件内容一致');
+  assert(fs.readFileSync(path.join(RS_DL, '发送 测试.bin'), 'utf8') === 'existing', '已有同名文件不被覆盖');
+  const pauses = (rustLog().match(/file-pause/g) || []).length;
+  log(`  24MB 用时 ${secs.toFixed(1)}s（${(fileSize / 1024 / 1024 / secs).toFixed(1)} MB/s）${pauses ? `，背压暂停 ${pauses} 次` : ''}`);
 
   stepLog('显示器列表：控制端菜单里有 2 个显示器，当前 fake-1');
   const menu = await waitFor(

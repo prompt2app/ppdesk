@@ -45,6 +45,14 @@ pub fn fake_loss() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// PPDESK_DOWNLOAD_DIR：接收文件存到这里（测试用，不往用户的「下载」里写）
+pub fn download_dir() -> Option<PathBuf> {
+    if !cfg!(feature = "dev-flags") {
+        return None;
+    }
+    std::env::var_os("PPDESK_DOWNLOAD_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 /// PPDESK_E2E_DIR：AppState 变化时写 state.json，供互通测试读取设备 ID 和验证码
 pub fn e2e_dir() -> Option<PathBuf> {
     if !cfg!(feature = "dev-flags") {
@@ -68,6 +76,9 @@ pub fn describe() -> String {
     }
     if fake_loss() > 0.0 {
         v.push("FAKE_LOSS");
+    }
+    if download_dir().is_some() {
+        v.push("DOWNLOAD_DIR");
     }
     if e2e_dir().is_some() {
         v.push("E2E_DIR");

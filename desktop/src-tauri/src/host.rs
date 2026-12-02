@@ -23,6 +23,20 @@ impl HostEnv for Env {
     fn close(&self, conn_id: &str, reason: &str) {
         self.core.with(|a| a.sm.host_close(conn_id, reason));
     }
+
+    fn read_clipboard(&self) -> String {
+        crate::commands::read_clipboard()
+    }
+
+    fn write_clipboard(&self, text: &str) {
+        crate::commands::write_clipboard(text);
+    }
+
+    fn download_dir(&self) -> std::path::PathBuf {
+        crate::devflags::download_dir()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("Downloads"))
+    }
 }
 
 #[derive(Default)]

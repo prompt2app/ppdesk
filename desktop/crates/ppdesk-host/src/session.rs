@@ -1,6 +1,7 @@
 //! 被控端会话 actor：逐段对照 `src/renderer/host/host.js` 移植（顺序、计时器、结束原因、ctrl 消息字段都与之相同）。
 
 use crate::abr::{self, AbrState, Quality};
+use crate::files::{FileRx, WriteResult};
 use crate::rtc_conn::{self, PcEvent};
 use crate::video::{RtpPacketizer, VideoPipeline};
 use crate::{Cmd, HostConfig, HostEnv};
@@ -34,6 +35,32 @@ pub(crate) enum DcEvent {
     KeyframeRequest,
     /// 输入线程要提示控制端的话
     Toast(String),
+    /// 写盘线程的回报
+    FileWritten(WriteResult),
+    /// 读到的剪贴板（baseline = 会话开始时记下的初值，不同步）
+    ClipRead {
+        text: String,
+        baseline: bool,
+    },
+}
+
+/// 剪贴板轮询间隔（与 host.js CLIP_POLL 相同）
+pub const CLIP_POLL: Duration = Duration::from_secs(1);
+/// 剪贴板消息上限（rtc-common.js CLIP_MAX）
+pub const CLIP_MAX: usize = 200 * 1024;
+
+#[derive(Default)]
+struct ClipState {
+    /// 上次同步过的内容（None = 还没读到初值）
+    last: Option<String>,
+    too_big: Option<String>,
+    busy: bool,
+    next_poll: Option<Instant>,
+}
+
+/// 与 rtc-common.js clipFits 相同：字符数（UTF-16）和整条 JSON 的字节数都不超过 CLIP_MAX
+pub fn clip_fits(text: &str) -> bool {
+    text.encode_utf16().count() <= CLIP_MAX && json!({"t": "clip", "text": text}).to_string().len() <= CLIP_MAX
 }
 
 fn now_ms() -> u64 {
@@ -55,8 +82,9 @@ struct Session {
     packetizer: RtpPacketizer,
     ctrl: Arc<dyn DataChannel>,
     input: InputSession,
-    #[allow(dead_code)] // 文件接收（M2 第 4 步）
     file: Arc<dyn DataChannel>,
+    files: FileRx,
+    clip: ClipState,
     tasks: Vec<JoinHandle<()>>,
     dc_tx: mpsc::UnboundedSender<DcEvent>,
     remote_set: bool,
@@ -158,6 +186,13 @@ impl Session {
         let ordered = || Some(RTCDataChannelInit { ordered: true, ..Default::default() });
         let ctrl = pc.create_data_channel("ctrl", ordered()).await.map_err(|e| ("host-error", format!("创建 ctrl 通道失败：{e}")))?;
         let file = pc.create_data_channel("file", ordered()).await.map_err(|e| ("host-error", format!("创建 file 通道失败：{e}")))?;
+        let files = {
+            let tx = dc_tx.clone();
+            let writer = crate::files::spawn_writer(cfg.conn_id.clone(), move |r| {
+                let _ = tx.send(DcEvent::FileWritten(r));
+            });
+            FileRx::new(writer, env.download_dir())
+        };
         let input = {
             let tx = dc_tx.clone();
             InputSession::new(
@@ -204,6 +239,8 @@ impl Session {
             track,
             ctrl,
             input,
+            files,
+            clip: ClipState::default(),
             file,
             tasks,
             dc_tx,
@@ -239,6 +276,8 @@ impl Session {
         for t in self.tasks.drain(..) {
             t.abort();
         }
+        // 没收完的文件删掉（写盘线程在 FileRx 释放后也会清理）
+        self.files.abort();
         let st = self.video.stats();
         log::info!(
             "[host] 会话清理 {}：抓屏 {} 帧，编码 {} 帧（关键帧 {}），发送 {} 帧，{:.0}s，编码器 {}",
@@ -391,6 +430,11 @@ impl Session {
         if self.next_ping.is_some_and(|t| now >= t) {
             self.next_ping = Some(now + PING_INTERVAL);
             self.send_ctrl(&json!({"t": "ping", "ts": now_ms()})).await;
+        }
+        if self.ctrl_open && !self.clip.busy && self.clip.next_poll.is_some_and(|t| now >= t) {
+            self.clip.next_poll = Some(now + CLIP_POLL);
+            self.clip.busy = true;
+            self.read_clipboard(false);
         }
         if self.next_abr.is_some_and(|t| now >= t) {
             self.next_abr = Some(now + Duration::from_millis(abr::INTERVAL_MS));
@@ -596,11 +640,29 @@ impl Session {
                 }
                 _ => {}
             },
-            DcEvent::File(e) => {
-                if let DataChannelEvent::OnOpen = e {
-                    log::info!("[host] file 通道已打开 {}", self.cfg.conn_id);
+            DcEvent::File(e) => match e {
+                DataChannelEvent::OnOpen => log::info!("[host] file 通道已打开 {}", self.cfg.conn_id),
+                DataChannelEvent::OnMessage(m) => {
+                    if m.is_string {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&m.data) {
+                            self.files.on_text(&v);
+                        }
+                    } else {
+                        self.files.on_binary(&m.data);
+                    }
+                    self.flush_file_out().await;
                 }
+                DataChannelEvent::OnClose => {
+                    self.files.abort();
+                    self.flush_file_out().await;
+                }
+                _ => {}
+            },
+            DcEvent::FileWritten(r) => {
+                self.files.on_written(r);
+                self.flush_file_out().await;
             }
+            DcEvent::ClipRead { text, baseline } => self.on_clip_read(text, baseline).await,
         }
     }
 
@@ -615,6 +677,64 @@ impl Session {
         let now = Instant::now();
         self.next_ping = Some(now + PING_INTERVAL);
         self.next_abr = Some(now + Duration::from_millis(abr::INTERVAL_MS));
+        // 剪贴板：先记下当前内容作为初值（不同步给对方），之后每秒检查变化
+        if self.clip.next_poll.is_none() {
+            self.read_clipboard(true);
+            self.clip.next_poll = Some(now + CLIP_POLL);
+        }
+    }
+
+    fn read_clipboard(&self, baseline: bool) {
+        let env = self.env.clone();
+        let tx = self.dc_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let text = env.read_clipboard();
+            let _ = tx.send(DcEvent::ClipRead { text, baseline });
+        });
+    }
+
+    async fn on_clip_read(&mut self, text: String, baseline: bool) {
+        if baseline {
+            if self.clip.last.is_none() {
+                self.clip.last = Some(text);
+            }
+            return;
+        }
+        self.clip.busy = false;
+        let Some(last) = self.clip.last.as_ref() else { return };
+        if text.is_empty() || *last == text {
+            return;
+        }
+        if !clip_fits(&text) {
+            if self.clip.too_big.as_ref() != Some(&text) {
+                self.toast(&format!("对方剪贴板内容过大（超过 {}），未同步", crate::files::format_bytes(CLIP_MAX as u64))).await;
+            }
+            self.clip.too_big = Some(text);
+            return;
+        }
+        // 发送成功后才记为已同步，失败的下次轮询还会再试
+        if self.send_ctrl(&json!({"t": "clip", "text": text})).await {
+            self.clip.last = Some(text);
+        }
+    }
+
+    /// 控制端发来的剪贴板
+    fn write_clip(&mut self, text: &str) {
+        if text.len() > CLIP_MAX {
+            return;
+        }
+        self.clip.last = Some(text.to_string());
+        let env = self.env.clone();
+        let t = text.to_string();
+        tokio::task::spawn_blocking(move || env.write_clipboard(&t));
+    }
+
+    async fn flush_file_out(&mut self) {
+        for m in std::mem::take(&mut self.files.out) {
+            if let Err(e) = self.file.send_text(&m.to_string()).await {
+                log::debug!("[host] file 通道发送失败 {e}");
+            }
+        }
     }
 
     async fn on_ctrl_message(&mut self, msg: Value) {
@@ -623,6 +743,11 @@ impl Session {
             "ping" => {
                 let ts = msg.get("ts").cloned().unwrap_or(Value::Null);
                 self.send_ctrl(&json!({"t": "pong", "ts": ts})).await;
+            }
+            "clip" => {
+                if let Some(t) = msg.get("text").and_then(|t| t.as_str()) {
+                    self.write_clip(t);
+                }
             }
             "pong" => {
                 if !self.got_pong {

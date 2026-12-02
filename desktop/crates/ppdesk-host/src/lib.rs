@@ -3,6 +3,7 @@
 //! 显示器列表与切换、心跳、键鼠注入、剪贴板双向同步、文件接收。协议字段与 host.js 完全一致。
 
 pub mod abr;
+pub mod files;
 pub mod rtc_conn;
 pub mod session;
 pub mod video;
@@ -20,6 +21,12 @@ pub trait HostEnv: Send + Sync + 'static {
     fn session_ready(&self, conn_id: &str);
     /// 被控端主动结束会话（SessionManager 发 bye 并回调 HostStop）
     fn close(&self, conn_id: &str, reason: &str);
+    /// 读系统剪贴板文本（阻塞调用，会在 spawn_blocking 里执行）；读不到返回空串
+    fn read_clipboard(&self) -> String;
+    /// 写系统剪贴板文本（阻塞调用）
+    fn write_clipboard(&self, text: &str);
+    /// 接收文件的保存目录（「下载」，测试时 PPDESK_DOWNLOAD_DIR）
+    fn download_dir(&self) -> PathBuf;
 }
 
 #[derive(Clone, Debug)]
