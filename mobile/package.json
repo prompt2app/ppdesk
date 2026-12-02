@@ -1,0 +1,35 @@
+{
+  "name": "ppdesk-mobile",
+  "productName": "PP远程",
+  "version": "0.1.0",
+  "description": "PP远程（PPDesk）手机控制端：用手机远程控制电脑（Capacitor；这一版只做安卓）",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "homepage": "https://github.com/prompt2app/ppdesk",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "sync": "node scripts/sync.mjs",
+    "sync:dev": "node scripts/sync.mjs --dev",
+    "test": "node --test \"test/*.test.js\"",
+    "test:security": "node test/security/run.mjs",
+    "e2e": "node test/e2e/run.mjs",
+    "android:debug": "node scripts/sync.mjs && cd android && ./gradlew assembleDebug",
+    "android:dev": "node scripts/sync.mjs --dev && cd android && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.0.0",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/clipboard": "^9.0.2",
+    "@capacitor/core": "^9.0.0",
+    "@capacitor/keyboard": "^9.0.0",
+    "@capacitor/screen-orientation": "^9.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.0.0",
+    "@noble/hashes": "^2.4.0",
+    "buffer": "^6.0.3",
+    "esbuild": "^0.28.2",
+    "events": "^3.3.0"
+  }
+}

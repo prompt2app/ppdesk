@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# 手机端（mobile/，Capacitor 安卓）：单元测试 + 三语检查 + 构建调试版 APK（作为构建产物上传）。
+# 只在手机端代码或它打包的共享代码（viewer / rtc-common / auth / signaling）变化时运行。
+name: 手机端
+
+on:
+  push:
+    paths:
+      - 'mobile/**'
+      - 'src/renderer/common/**'
+      - 'src/renderer/viewer/**'
+      - 'src/renderer/assets/**'
+      - 'src/main/auth.js'
+      - 'src/main/signaling.js'
+      - 'test/unit/auth.test.js'
+      - 'test/unit/sdp-guard.test.js'
+      - '.github/workflows/mobile.yml'
+  pull_request:
+    paths:
+      - 'mobile/**'
+      - 'src/renderer/common/**'
+      - 'src/renderer/viewer/**'
+      - 'src/renderer/assets/**'
+      - 'src/main/auth.js'
+      - 'src/main/signaling.js'
+      - 'test/unit/auth.test.js'
+      - 'test/unit/sdp-guard.test.js'
+      - '.github/workflows/mobile.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 单元测试（手势 / 按键 / 指针 / 认证互通 / 控制端会话与中间人构造）
+        run: npm test
+
+      - name: 三语文案检查
+        run: npm run check:i18n
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: 安装 Android SDK 组件
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "platforms;android-37.0" "build-tools;37.0.0" "platform-tools" > /dev/null
+
+      - name: 构建 www 并同步进安卓工程
+        run: npm run sync
+
+      - name: 构建调试版 APK
+        working-directory: mobile/android
+        run: ./gradlew assembleDebug --no-daemon --console=plain
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppdesk-mobile-debug-apk
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14

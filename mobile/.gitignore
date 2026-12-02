@@ -1,0 +1,4 @@
+node_modules/
+# 构建产物：由 npm run build 从共享代码生成，不提交
+www/
+test/screenshots/

@@ -1,0 +1,20 @@
+{
+  "appId": "dev.prompt2app.ppdesk.mobile",
+  "appName": "PP远程",
+  "webDir": "www",
+  "loggingBehavior": "debug",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "css",
+      "style": "LIGHT"
+    },
+    "Keyboard": {
+      "resizeOnFullScreen": true
+    }
+  }
+}

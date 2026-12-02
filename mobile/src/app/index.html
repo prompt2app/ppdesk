@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'; frame-src 'self'">
+  <meta name="color-scheme" content="light">
+  <title>PP远程</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="home" class="home">
+    <header class="top">
+      <div class="brand"><img src="assets/logo.svg" alt="" class="logo"><span class="brand-name" data-t="appName"></span></div>
+      <button class="icon-btn" id="btn-settings" type="button" data-t-aria="settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
+      </button>
+    </header>
+
+    <main class="scroll">
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title" data-t="remoteTitle"></div>
+          <div class="card-sub" data-t="remoteSub"></div>
+        </div>
+        <form id="connect-form" autocomplete="off">
+          <label class="field-label" for="partner-id" data-t="partnerId"></label>
+          <input class="input input-id" id="partner-id" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="11" data-t-ph="partnerIdPh">
+          <label class="field-label" for="partner-code" data-t="code"></label>
+          <input class="input" id="partner-code" type="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="32" data-t-ph="codePh">
+          <div class="form-error" id="connect-error" role="alert"></div>
+          <button class="btn primary wide" id="btn-connect" type="submit" disabled data-t="connect"></button>
+        </form>
+      </section>
+
+      <section class="recent">
+        <div class="section-title" data-t="recent"></div>
+        <div id="recent-list" class="recent-list"></div>
+        <div id="recent-empty" class="empty" data-t="recentEmpty"></div>
+      </section>
+    </main>
+
+    <footer class="status" id="status">
+      <span class="dot"></span><span id="status-text"></span>
+      <span class="status-id" id="status-id"></span>
+    </footer>
+  </div>
+
+  <!-- 设置 -->
+  <div id="settings" class="sheet-layer" hidden>
+    <div class="sheet">
+      <div class="sheet-head">
+        <span data-t="settings"></span>
+        <button class="icon-btn" type="button" data-close><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="sheet-body">
+        <label class="field-label" for="set-name" data-t="deviceName"></label>
+        <input class="input" id="set-name" type="text" maxlength="64" autocomplete="off">
+
+        <label class="field-label" for="set-server" data-t="server"></label>
+        <input class="input" id="set-server" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="wss://desk.prompt2app.dev">
+        <div class="field-hint" data-t="serverHint"></div>
+
+        <div class="field-label" data-t="defaultQuality"></div>
+        <div class="seg" id="set-quality">
+          <button type="button" data-v="smooth" data-t="q_smooth"></button>
+          <button type="button" data-v="balanced" data-t="q_balanced"></button>
+          <button type="button" data-v="hd" data-t="q_hd"></button>
+        </div>
+
+        <div class="field-label" data-t="touchMode"></div>
+        <div class="seg" id="set-mode">
+          <button type="button" data-v="touchpad" data-t="mode_touchpad"></button>
+          <button type="button" data-v="direct" data-t="mode_direct"></button>
+        </div>
+
+        <div class="field-label" data-t="language"></div>
+        <div class="seg" id="set-lang">
+          <button type="button" data-v="" data-t="langAuto"></button>
+          <button type="button" data-v="zh">中文</button>
+          <button type="button" data-v="en">English</button>
+          <button type="button" data-v="ja">日本語</button>
+        </div>
+        <div class="form-error" id="settings-error"></div>
+        <button class="btn primary wide" id="btn-save" type="button" data-t="save"></button>
+
+        <div class="about">
+          <div class="about-title" data-t="about"></div>
+          <div id="about-version"></div>
+          <div data-t="license"></div>
+          <div class="links">
+            <a href="https://github.com/prompt2app/ppdesk" id="link-source" data-t="source"></a>
+            <a href="LICENSE.txt" target="_blank" data-t="licenseText"></a>
+            <a href="THIRD_PARTY_NOTICES.txt" target="_blank" data-t="notices"></a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 远程画面（共享的 viewer 页面放在 iframe 里；外层页面相当于桌面端的主进程） -->
+  <div id="viewer-layer" hidden></div>
+
+  <div id="toast" class="toast" role="status"></div>
+
+  <script src="js/core.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

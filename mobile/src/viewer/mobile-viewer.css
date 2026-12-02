@@ -1,0 +1,126 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* PP远程 手机端：共享远程画面页（viewer.html）上的手机样式。桌面端工具栏隐藏，换成手机工具栏 / 按键栏 / 底部菜单。 */
+body.mobile {
+  --kb-h: 0px;
+  --m-safe-top: env(safe-area-inset-top, 0px);
+  --m-safe-bottom: env(safe-area-inset-bottom, 0px);
+  font-size: 15px;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+body.mobile #toolbar-wrap,
+body.mobile #drop-hint { display: none !important; }
+body.mobile #video { cursor: none; }
+body.mobile.m-keybar-on { --kb-h: 52px; }
+body.mobile #stage { bottom: var(--kb-h); }
+
+/* 连接 / 验证 / 断开面板：手机上更大的点击区域 */
+body.mobile .card { width: 420px; max-width: calc(100vw - 24px); padding: 24px 20px 18px; }
+body.mobile .btn { height: 46px; font-size: 16px; min-width: 100px; }
+body.mobile .code-input { font-size: 24px; height: 54px; }
+body.mobile .card-actions { gap: 10px; }
+body.mobile .card-actions .btn { flex: 1; }
+body.mobile #toasts { top: auto; bottom: calc(var(--kb-h) + 24px + var(--m-safe-bottom)); }
+body.mobile .banner { top: calc(8px + var(--m-safe-top)); }
+
+/* ---------------------------------------------------------------- 触控层 + 本地指针 */
+#m-touch { position: fixed; inset: 0 0 var(--kb-h) 0; z-index: 4; display: none; touch-action: none; }
+body.state-streaming #m-touch { display: block; }
+#m-pointer { position: fixed; left: 0; top: 0; z-index: 6; pointer-events: none; display: none; will-change: transform; }
+#m-pointer.show { display: block; }
+#m-pointer svg { display: none; width: 18px; height: 25px; fill: #fff; stroke: #000; stroke-width: 1.3; filter: drop-shadow(0 1px 2px rgba(0,0,0,.45)); }
+#m-pointer.arrow svg { display: block; }
+#m-pointer.ring::before {
+  content: ''; position: absolute; left: -13px; top: -13px; width: 26px; height: 26px; border-radius: 50%;
+  border: 2px solid rgba(255,255,255,.95); box-shadow: 0 0 0 1.5px rgba(31,111,255,.85), 0 0 8px rgba(31,111,255,.55);
+}
+#m-pointer.ring::after { content: ''; position: absolute; left: -2px; top: -2px; width: 4px; height: 4px; border-radius: 2px; background: #1f6fff; }
+#m-pointer.held.ring::before { background: rgba(31,111,255,.28); transform: scale(.85); }
+#m-pointer.held.arrow svg { fill: #cfe0ff; }
+/* 对方指针形状（cur.s）：文本光标 / 手形等只是提示，用简化形状 */
+#m-pointer.arrow.shape-text svg { display: none; }
+#m-pointer.arrow.shape-text::before { content: ''; position: absolute; left: -1px; top: -10px; width: 2px; height: 20px; background: #000; box-shadow: 0 0 0 1px #fff; }
+
+/* ---------------------------------------------------------------- 顶部工具栏 */
+#m-top {
+  position: fixed; left: 0; right: 0; top: 0; z-index: 30;
+  display: none; align-items: center; gap: 2px;
+  padding: calc(4px + var(--m-safe-top)) 6px 4px;
+  background: rgba(28,28,30,.88); color: #fff;
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+}
+body.state-streaming.m-toolbar-on #m-top { display: flex; }
+.m-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-width: 54px; height: 48px; padding: 0 4px; border: 0; border-radius: 10px; background: none; color: #fff; font-size: 11px; }
+.m-btn:active { background: rgba(255,255,255,.14); }
+.m-btn svg { width: 22px; height: 22px; }
+.m-btn[data-act="disconnect"] { color: #ff6961; }
+.m-peer { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; padding: 0 6px; }
+.m-peer #m-peer-name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-peer #m-stats { font: 11px "SF Mono", Menlo, "Roboto Mono", monospace; color: #aeaeb2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-peer .m-dot { display: none; }
+body.m-warn .m-peer #m-stats { color: #ffb340; }
+
+#m-fab {
+  position: fixed; top: calc(6px + var(--m-safe-top)); left: 50%; z-index: 29; transform: translateX(-50%);
+  width: 52px; height: 22px; border: 0; border-radius: 0 0 12px 12px; padding: 0;
+  display: none; align-items: center; justify-content: center;
+  background: rgba(28,28,30,.55); color: #fff;
+}
+#m-fab svg { width: 18px; height: 18px; }
+body.state-streaming #m-fab { display: flex; }
+body.m-toolbar-on #m-fab { display: none; }
+
+/* ---------------------------------------------------------------- 按键栏 */
+#m-keybar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 31; height: var(--kb-h);
+  display: none; background: #1c1c1e; border-top: 1px solid #2c2c2e;
+}
+body.state-streaming.m-keybar-on #m-keybar { display: block; }
+.m-keys { display: flex; gap: 6px; height: 100%; align-items: center; padding: 0 8px; overflow-x: auto; overflow-y: hidden; touch-action: pan-x; scrollbar-width: none; }
+.m-keys::-webkit-scrollbar { display: none; }
+.m-key { flex: none; min-width: 44px; height: 38px; padding: 0 10px; border: 0; border-radius: 8px; background: #3a3a3c; color: #fff; font-size: 14px; font-weight: 500; }
+.m-key:active { background: #545458; }
+.m-key.accent { background: #1f6fff; }
+.m-key.mod.once { background: #1f6fff; }
+.m-key.mod.lock { background: #fff; color: #1f6fff; box-shadow: inset 0 -3px 0 #1f6fff; }
+
+/* 软键盘的输入框：看不见，但必须可获得焦点（安卓输入法只对焦点输入框弹出） */
+#m-ime {
+  position: fixed; left: 0; bottom: var(--kb-h); width: 2px; height: 2px; z-index: 0;
+  opacity: 0; border: 0; padding: 0; margin: 0; resize: none; overflow: hidden;
+  font-size: 16px; color: transparent; background: transparent; caret-color: transparent;
+}
+
+/* ---------------------------------------------------------------- 底部菜单 / 对话框 */
+#m-sheet-layer, #m-dialog-layer { position: fixed; inset: 0; z-index: 45; background: rgba(0,0,0,.4); display: flex; align-items: flex-end; justify-content: center; }
+#m-sheet-layer[hidden], #m-dialog-layer[hidden] { display: none; }
+#m-sheet {
+  width: 100%; max-width: 560px; max-height: 80%; overflow-y: auto;
+  padding: 6px 14px calc(14px + var(--m-safe-bottom));
+  border-radius: 16px 16px 0 0; background: #1c1c1e; color: #fff;
+  animation: m-up .16s ease-out;
+}
+@keyframes m-up { from { transform: translateY(24px); opacity: .4; } to { transform: none; opacity: 1; } }
+.m-sheet-title { margin: 14px 4px 8px; font-size: 13px; color: #aeaeb2; }
+.m-opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.m-opts-row { margin-top: 18px; }
+.m-opt { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-height: 48px; padding: 8px 12px; border: 1px solid transparent; border-radius: 10px; background: #2c2c2e; color: #fff; font-size: 15px; text-align: left; }
+.m-opt small { margin-top: 2px; font-size: 12px; color: #aeaeb2; }
+.m-opt.on { border-color: #1f6fff; background: rgba(31,111,255,.18); }
+.m-opt:active { background: #3a3a3c; }
+.m-opt[data-do="disconnect"] { color: #ff6961; }
+.m-help { margin: 0 0 6px; padding: 0 4px 0 22px; line-height: 1.9; font-size: 14px; color: #e5e5ea; }
+
+#m-dialog-layer { align-items: center; }
+#m-dialog { width: 300px; max-width: calc(100% - 48px); padding: 22px 18px 14px; border-radius: 14px; background: #fafafa; color: #1d1d1f; text-align: center; }
+#m-dialog-text { font-size: 16px; line-height: 1.5; margin-bottom: 18px; }
+.m-dialog-actions { display: flex; gap: 10px; }
+.m-dialog-actions button { flex: 1; height: 44px; border: 1px solid #d2d2d7; border-radius: 10px; background: #fff; font-size: 16px; }
+.m-dialog-actions button.primary { background: #ff3b30; border-color: #ff3b30; color: #fff; }
+
+@media (orientation: landscape) and (max-height: 500px) {
+  .m-btn span { display: none; }
+  .m-btn { height: 40px; min-width: 48px; }
+  body.mobile .card { padding: 16px 18px 12px; }
+}

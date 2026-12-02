@@ -130,6 +130,7 @@
     }
     document.body.className = document.body.className.replace(/\bstate-\w+\b/g, '').trim() + ' state-' + phase;
     if (phase !== 'streaming') { closeMenus(); document.body.classList.remove('dragging'); }
+    notifyHooks('phase');
   }
 
   function peerLabel() {
@@ -631,6 +632,7 @@
     renderDisplays();
     renderResMenu();
     if (prev != null && String(prev) !== String(msg.current)) toast('已切换到 ' + displayName(msg.current));
+    notifyHooks('displays');
   }
 
   // ================================================================ 分辨率
@@ -1069,6 +1071,7 @@
     if (st.remoteCurKnown && c && (!prev || Math.abs(c.x - prev.x) > CURSOR_TOLERANCE || Math.abs(c.y - prev.y) > CURSOR_TOLERANCE)) st.remoteCurMovedAt = Date.now();
     st.remoteCurKnown = true;
     renderRemoteCursor();
+    notifyHooks('cursor');
   }
 
   // ================================================================ 本机指针
@@ -1237,12 +1240,14 @@
 
   var MODIFIER_CODES = { ShiftLeft: 1, ShiftRight: 1, ControlLeft: 1, ControlRight: 1, AltLeft: 1, AltRight: 1, MetaLeft: 1, MetaRight: 1, CapsLock: 1, Fn: 1 };
 
-  function capturingKeys() {
+  function capturingKeys(e) {
+    // 可插拔点：外壳（手机端）可以把自己输入框里的软键盘 / 输入法事件留给自己处理（见文件末尾 EDViewer.setKeyFilter）
+    if (keyFilter && e && keyFilter(e) === false) return false;
     return st.phase === 'streaming';
   }
 
   window.addEventListener('keydown', function (e) {
-    if (!capturingKeys()) return;
+    if (!capturingKeys(e)) return;
     e.preventDefault();
     e.stopPropagation();
     if (!e.code || e.code === 'Unidentified') return;
@@ -1268,7 +1273,7 @@
   }
 
   window.addEventListener('keyup', function (e) {
-    if (!capturingKeys()) return;
+    if (!capturingKeys(e)) return;
     e.preventDefault();
     e.stopPropagation();
     if (!e.code || e.code === 'Unidentified') return;
@@ -1853,6 +1858,99 @@
         break;
     }
   }
+
+  // ================================================================ 可插拔点（手机端等其它外壳用，桌面端不调用）
+  //
+  // 手机端（mobile/）把本页面原样打包、放进 iframe，触控 / 软键盘 / 快捷键栏产生的输入经 EDViewer.input 发出，
+  // 事件格式就是上面鼠标键盘处理函数发给被控端的格式（{t:'mm', x, y} / {t:'md', b, n} / {t:'mu', b} / {t:'wh', dx, dy} /
+  // {t:'kd'|'ku', code, key} / {t:'combo', keys, fromPlatform} / {t:'release-all'}），走的也是同一套发送规则：
+  // 移动按帧合并、没按键时走 input 通道并在停下 MOVE_SETTLE_MS 后经 ctrl 补发、按下/抬起前经 ctrl 刷新位置、
+  // 滚轮前刷新位置、DTLS 远端证书核对通过前什么都不发（sendCtrl 闸门）。
+  var keyFilter = null;
+  var hookListeners = [];
+
+  function notifyHooks(what) {
+    for (var i = 0; i < hookListeners.length; i++) {
+      try { hookListeners[i](what); } catch (e) { console.error('[viewer] hook', e); }
+    }
+  }
+
+  function hookInput(evt) {
+    if (st.phase !== 'streaming' || !evt || typeof evt.t !== 'string') return false;
+    switch (evt.t) {
+      case 'mm':   // = mousemove
+        if (!isFinite(evt.x) || !isFinite(evt.y)) return false;
+        st.pendingMove = { x: clamp01(Number(evt.x)), y: clamp01(Number(evt.y)) };
+        scheduleFlush();
+        return true;
+      case 'md':   // = mousedown（位置由紧挨着的 mm 给出，这里先把它经 ctrl 可靠发出）
+        if (evt.b !== 0 && evt.b !== 1 && evt.b !== 2) return false;
+        flushMoveNow();
+        st.pressedButtons.add(evt.b);
+        return sendInput({ t: 'md', b: evt.b, n: Math.max(1, Math.min(3, Number(evt.n) || 1)) });
+      case 'mu':   // = mouseup
+        if (!st.pressedButtons.has(evt.b)) return false;
+        st.pressedButtons.delete(evt.b);
+        flushMoveNow();
+        return sendInput({ t: 'mu', b: evt.b });
+      case 'wh':   // = wheel
+        if (!isFinite(evt.dx) || !isFinite(evt.dy)) return false;
+        st.wheelX += Number(evt.dx);
+        st.wheelY += Number(evt.dy);
+        scheduleFlush();
+        return true;
+      case 'kd':
+      case 'ku':
+        if (typeof evt.code !== 'string' || !evt.code) return false;
+        if (evt.t === 'kd') st.pressedKeys.add(evt.code);
+        else st.pressedKeys.delete(evt.code);
+        return sendInput({ t: evt.t, code: evt.code, key: typeof evt.key === 'string' ? evt.key : '' });
+      case 'combo':
+        if (!Array.isArray(evt.keys) || !evt.keys.length) return false;
+        return sendCtrl({ t: 'combo', keys: evt.keys.slice(0, 8), fromPlatform: typeof evt.fromPlatform === 'string' ? evt.fromPlatform : myPlatform });
+      case 'release-all':
+        releaseAll();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  window.EDViewer = Object.freeze({
+    input: hookInput,
+    /** 推送剪贴板文本到对方（与「剪贴板同步」同一条消息；不受同步开关影响，由外壳显式调用） */
+    sendClip: function (text) {
+      if (st.phase !== 'streaming' || typeof text !== 'string' || !R.clipFits(text)) return false;
+      if (!sendCtrl({ t: 'clip', text: text })) return false;
+      if (st.clipSync) st.lastClip = text;
+      return true;
+    },
+    state: function () {
+      return {
+        phase: st.phase,
+        hostPlatform: st.hostPlatform,
+        displays: st.displays.slice(),
+        currentDisplay: st.currentDisplay,
+        quality: st.quality,
+        clipSync: st.clipSync,
+        remoteCur: st.remoteCur ? { x: st.remoteCur.x, y: st.remoteCur.y } : null,
+        remoteCurMovedAt: st.remoteCurMovedAt,
+        remoteShape: st.remoteShape,
+        curInFrame: st.curInFrame,
+        lastMoveAt: st.lastMoveAt,
+        buttons: Array.from(st.pressedButtons),
+        keys: Array.from(st.pressedKeys)
+      };
+    },
+    /** 订阅状态变化：cb('phase' | 'cursor' | 'displays')；返回取消函数 */
+    on: function (cb) {
+      if (typeof cb !== 'function') return function () {};
+      hookListeners.push(cb);
+      return function () { hookListeners = hookListeners.filter(function (x) { return x !== cb; }); };
+    },
+    /** fn(KeyboardEvent) 返回 false 时本页不拦截、不转发这个按键事件（留给外壳自己的输入框，如手机软键盘 / 输入法） */
+    setKeyFilter: function (fn) { keyFilter = typeof fn === 'function' ? fn : null; }
+  });
 
   // ================================================================ 启动
 
