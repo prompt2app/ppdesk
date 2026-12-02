@@ -8,7 +8,8 @@
 > 画质档位、丢包自适应码率、PLI/FIR→IDR、静止画面重复帧、多显示器切换、键鼠注入（mac CGEvent / Windows SendInput）、剪贴板双向、文件接收。
 > 与本文原设计的差异：capture/codec 合成一个 `ppdesk-media` crate；ABR 只用丢包规则（未用 GCC）；每个会话自己开抓屏（还没有 CaptureHub 共享）；
 > Windows 显示器 id 直接用设备名 `\\.\DISPLAYn`。
-> 尚未做：真实 SCK 抓屏和真实 CGEvent 注入的真机验证（开发机未授权屏幕录制 / 辅助功能）；Windows 硬件异步 MFT、openh264 兜底、UAC 提示、
+> Windows 被控端在 CI 虚拟机上已跑通 Electron 控制端互通全流程（软件 MFT 编码）。
+> 尚未做：真实 SCK 抓屏和真实 CGEvent 注入的真机验证（开发机未授权屏幕录制 / 辅助功能；CI 上 SCK 抓屏可用）；Windows 硬件异步 MFT、openh264 兜底、UAC 提示、
 > Windows 真机测试；弱网降 fps / 降宽度；`latency.mjs` 真实屏幕版。
 
 ## 0. 目标与约束
@@ -571,4 +572,6 @@ jobs:
 | 帧率 / 码率 | 30–33fps；smooth 173Kbps、hd 1080p 788Kbps（测试画面变化少） | 同上 | electron-to-rs.mjs |
 | 文件传输 | 24MB 0.6s（38.8MB/s），触发背压暂停/恢复 | 本机回环 | electron-to-rs.mjs |
 | 真实屏幕抓取、真实键鼠注入 | 未测 | 开发机没给终端/开发版授屏幕录制、辅助功能权限 | 授权后跑 `cargo run -p ppdesk-media --example probe 3` |
-| Windows 真机 | 未测 | CI windows-latest 只做编译、单测（显示器枚举、DXGI、MF 在可用时实测）和试验性互通 | M4 补 |
+| Windows（CI 虚拟机） | 显示器枚举 1024×768；抓屏出帧；MF「H264 Encoder MFT」15 帧进 15 帧出（含 IDR+SPS）；electron-to-rs 17 步全部通过：30–32fps、延迟 p50 38ms / p90 52ms、弱网降码率生效 | windows-latest，debug + dev-flags，测试画面 | CI interop-win |
+| macOS CI 虚拟机 | 有屏幕录制权限，SCK 真实抓屏可用；VideoToolbox 只有约 10fps | macos-latest | CI interop-mac（帧率门槛设为 8） |
+| Windows 真机 | 未测 | 硬件异步 MFT、RDP 场景、真实 SendInput 都要在真机上验 | M4 补 |
