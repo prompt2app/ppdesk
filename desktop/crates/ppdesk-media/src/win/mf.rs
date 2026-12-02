@@ -370,7 +370,10 @@ mod tests {
             crate::CaptureParams { max_width: 0, fps: 30 },
             Arc::new(move |f| f2.lock().unwrap().push(f)),
         );
-        std::thread::sleep(Duration::from_millis(700));
+        let t = Instant::now();
+        while frames.lock().unwrap().len() < 15 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         drop(fake);
         let fs: Vec<Frame> = frames.lock().unwrap().drain(..).collect();
         for (i, f) in fs.iter().enumerate() {

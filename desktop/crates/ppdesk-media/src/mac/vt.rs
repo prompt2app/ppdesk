@@ -328,10 +328,14 @@ mod tests {
         let frames: Arc<Mutex<Vec<Frame>>> = Arc::default();
         let fr = frames.clone();
         let fs = FakeScreen::start(&fake_display(), CaptureParams { max_width: 0, fps: 30 }, Arc::new(move |f| fr.lock().unwrap().push(f)));
-        std::thread::sleep(Duration::from_millis(400));
+        // CI 上并行跑测试时测试画面可能出帧慢：等到够 8 帧（最多 5 秒）
+        let t = std::time::Instant::now();
+        while frames.lock().unwrap().len() < 8 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         drop(fs);
         let frames = frames.lock().unwrap().clone();
-        assert!(frames.len() >= 8);
+        assert!(frames.len() >= 8, "测试画面 5 秒内只出了 {} 帧", frames.len());
         for (i, f) in frames.iter().enumerate() {
             enc.encode(f, i == 0 || i == 5).unwrap();
         }

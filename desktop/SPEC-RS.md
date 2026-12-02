@@ -4,6 +4,13 @@
 >
 > 依据：三份调研（抓屏/编码、WebRTC 选型、协议字节级提取），测试向量 `desktop/testdata/auth-vectors.json`。
 
+> **当前进度（2026-12-02）**：M1 完成；M2 被控端主体完成——webrtc-rs 建连 + H.264 视频轨、mac SCK/VT、Windows DXGI/GDI + MF（同步软件 MFT）、
+> 画质档位、丢包自适应码率、PLI/FIR→IDR、静止画面重复帧、多显示器切换、键鼠注入（mac CGEvent / Windows SendInput）、剪贴板双向、文件接收。
+> 与本文原设计的差异：capture/codec 合成一个 `ppdesk-media` crate；ABR 只用丢包规则（未用 GCC）；每个会话自己开抓屏（还没有 CaptureHub 共享）；
+> Windows 显示器 id 直接用设备名 `\\.\DISPLAYn`。
+> 尚未做：真实 SCK 抓屏和真实 CGEvent 注入的真机验证（开发机未授权屏幕录制 / 辅助功能）；Windows 硬件异步 MFT、openh264 兜底、UAC 提示、
+> Windows 真机测试；弱网降 fps / 降宽度；`latency.mjs` 真实屏幕版。
+
 ## 0. 目标与约束
 
 | 项 | 目标 | Electron 0.1.2 现状（参考） |
@@ -223,6 +230,7 @@ trait Encoder: Send {
 
 - 默认档位来自 getSession 的 `quality`（即 config 的 defaultQuality），控制端在 ctrl 打开时会先发一次 `{t:'quality'}`。
 - **目标码率 = min(档位上限, GCC 估计, 丢包规则码率)**，每 500ms 设给编码器（变化 <5% 不设）。
+  *实现现状*：只用了下面的丢包规则（webrtc-rs 的 GCC 未启用），读 OutboundRtp.packets_sent 和 RemoteInboundRtp.packets_lost；`PPDESK_FAKE_LOSS` 可在发送端模拟丢帧验证。
 - **丢包规则**（照搬 host.js，2s 一次，作为 GCC 之外的兜底，保证弱网表现不差于 Electron 版）：用 RTCP RR 的累计丢包和发送包数算区间丢包率，发包 <20 个不判断；丢包 >5% 降到 ×0.7，下限 `min(ceiling, max(300k, ceiling×10%))`；<1% 持续 10s 后每次回升 ceiling×10%；1%–5% 保持并重新计时。用户换档从新上限重新开始；切换显示器保留当前码率。
 - 码率变化时发 `{t:'abr', auto: bitrate<ceiling, bitrate, ceiling, loss: 三位小数|null, rtt: ms|null}`，字段与 host.js 一致；用户换档时若之前处于自动降码率也发一次。
 - **关键帧请求**：PLI/FIR → `force_idr`（500ms 内合并）；新会话第一帧、显示器切换、换档导致分辨率变化都强制 IDR。画面静止时收到 PLI，用保留的最后一帧编 IDR。
@@ -434,7 +442,8 @@ trait Encoder: Send {
 |---|---|
 | `PPDESK_SERVER` | 信令地址（正式包也生效，界面标「由环境变量锁定」） |
 | `PPDESK_USER_DATA` | 覆盖 userData，且不加单实例锁（正式包也生效） |
-| `PPDESK_FAKE_SCREEN=1` | FakeScreen（§4.1） |
+| `PPDESK_FAKE_SCREEN=1` | FakeScreen（§4.1）；`=2` 再加一块 1920×1080 的 fake-2（测显示器切换） |
+| `PPDESK_FAKE_LOSS=15` | Rust 新增：被控端发送前随机丢掉 15% 的视频帧（测自适应码率） |
 | `PPDESK_FAKE_INPUT=1` | FakeInput（§7） |
 | `PPDESK_AUTO_ACCEPT=1` | requireConfirm 自动同意 |
 | `PPDESK_DOWNLOAD_DIR` | 文件保存目录 |
@@ -556,4 +565,10 @@ jobs:
 | 色彩转换 | BGRA→I420 1080p 0.70ms，→NV12 0.53ms | yuv 0.8 | capenc 原型 |
 | webrtc-rs 实验程序 | 3.7MB，两对端同进程内存峰值 8.5MB | release，opt-level=s+lto+strip | wrtc-try 原型 |
 | SCK+VT+openh264 实验程序 | 约 2.0MB | release | capenc 原型 |
-| 真实屏幕抓取、Windows 真机 | 未测 | 终端无屏幕录制权限；Windows 只做过 cargo check | M2 / M4 补 |
+| Rust 可执行文件（正式配置） | 6.94MB（6943328 字节） | `cargo build --release -p ppdesk --features custom-protocol`，aarch64，未打 dmg | M2 第 6 步 |
+| Electron → Rust 端到端延迟 | p50 27ms，p90 30ms，max 35ms（60 个样本） | 测试画面时间条码，同机，release + dev-flags | electron-to-rs.mjs |
+| Rust 被控端 CPU / RSS | 4.8% / 132MB（debug 构建 5.5–10% / 153–172MB） | 测试画面 1280×720 30fps 推流中，release + dev-flags，`ps` 采样 | electron-to-rs.mjs |
+| 帧率 / 码率 | 30–33fps；smooth 173Kbps、hd 1080p 788Kbps（测试画面变化少） | 同上 | electron-to-rs.mjs |
+| 文件传输 | 24MB 0.6s（38.8MB/s），触发背压暂停/恢复 | 本机回环 | electron-to-rs.mjs |
+| 真实屏幕抓取、真实键鼠注入 | 未测 | 开发机没给终端/开发版授屏幕录制、辅助功能权限 | 授权后跑 `cargo run -p ppdesk-media --example probe 3` |
+| Windows 真机 | 未测 | CI windows-latest 只做编译、单测（显示器枚举、DXGI、MF 在可用时实测）和试验性互通 | M4 补 |

@@ -69,6 +69,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --features ppdesk/dev-flags -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+      - name: Windows 抓屏 / 编码实测输出（不可用时只打印原因）
+        if: runner.os == 'Windows'
+        run: cargo test -p ppdesk-media win:: -- --nocapture --test-threads=1
       - name: cargo build --release（正式包配置，不含 dev-flags）
         run: cargo build --release -p ppdesk --features custom-protocol
       - name: 可执行文件体积

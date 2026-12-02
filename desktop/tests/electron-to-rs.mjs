@@ -25,7 +25,8 @@ const RS_DATA = path.join(TMP, 'rust-host');
 const RS_E2E = path.join(TMP, 'rust-e2e');
 const EL_DATA = path.join(TMP, 'electron-ctl');
 const RS_DL = path.join(TMP, 'rust-downloads');
-const EXE = path.join(DESKTOP, 'target', 'debug', process.platform === 'win32' ? 'ppdesk.exe' : 'ppdesk');
+// PPDESK_EXE：指定要测的可执行文件（例如 release + dev-flags 构建，用来量 CPU / 内存）
+const EXE = process.env.PPDESK_EXE || path.join(DESKTOP, 'target', 'debug', process.platform === 'win32' ? 'ppdesk.exe' : 'ppdesk');
 const SHOTS = path.join(DESKTOP, 'tests', 'screenshots');
 const MIN_FPS = Number(process.env.E2E_MIN_FPS || 20);
 
