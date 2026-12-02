@@ -11,6 +11,9 @@
 > Windows 被控端在 CI 虚拟机上已跑通 Electron 控制端互通全流程（软件 MFT 编码）。
 > 尚未做：真实 SCK 抓屏和真实 CGEvent 注入的真机验证（开发机未授权屏幕录制 / 辅助功能；CI 上 SCK 抓屏可用）；Windows 硬件异步 MFT、openh264 兜底、UAC 提示、
 > Windows 真机测试；弱网降 fps / 降宽度；`latency.mjs` 真实屏幕版。
+>
+> **下一阶段 M3（用户 2026-12-02 定）：控制端原生收流与显示**——Rust 自己收流（webrtc-rs）、硬件解码、直接渲染、收到完整一帧立即显示，界面仍由 WebView 叠加，设计见 §18。
+> 原计划的 M3（键鼠/剪贴板/文件真机完整）顺延为 M4，原 M4（Windows）为 M5，原 M5（打包发布）为 M6（§15）。M3 的 A 段先修 M2 遗留问题（§18.15）。
 
 ## 0. 目标与约束
 
@@ -21,7 +24,7 @@
 | 被控端 CPU | mac 硬件编码 1080p30 ≤ 8%（实测原型约 3%） | Chromium 编码 |
 | 延迟 | 局域网端到端（画面变化到对端显示）中位数 ≤ 70ms，hd 档 60fps 时争取 ≤ 50ms | 未系统测量 |
 | 兼容 | 与 Electron 版、线上信令服务器 `wss://desk.prompt2app.dev`、未来手机端（WebView 里的 JS WebRTC）**完全互通**，不改服务器 | — |
-| 许可 | 本项目 MIT。可以参考 RustDesk 的思路，**不得复制 RustDesk 代码**（AGPL-3.0），也不用它的 `scrap`、`hbb_common` 等 crate | — |
+| 许可 | **AGPL-3.0-only**（main 自 aaf4eab 起；`desktop/` 的 Cargo 许可字段与 README 在 M3-A1 同步修改）。新依赖必须与之兼容（MIT/Apache-2.0/BSD/ISC/Zlib/MPL-2.0 等）。**不参考、不复制 RustDesk（AGPL）与 CrossDesk（GPL）的代码**，也不用 RustDesk 的 `scrap`、`hbb_common` 等 crate（用户尚未决定是否放开），可以参考公开设计文档和 Parsec 等公开资料 | — |
 
 **延迟参照（回答「UU 延迟多长时间」）**：网易 UU 远程官方没有公布画面延迟的毫秒数，只说「超低延迟」「毫秒级响应」。第三方媒体测出的数据是：千兆局域网端到端最低约 10ms，50Mbps 宽带加 5GHz Wi-Fi 下 30ms 以内，媒体转述的「官方声音延迟 ≤15ms」没有核实到原文（来源：[凤凰网科技评测](https://tech.ifeng.com/c/8xFLAjFzHFR)、[七款远程软件横评](https://tech.ifeng.com/c/8y9M9LURAy1)、[App Store 页面](https://apps.apple.com/cn/app/1642306791)）。这些都是第三方在理想环境下的数字，不能当成规格。我们的预算见 §4.7：局域网约 40–70ms；要接近 30ms 需要 60fps、接收端不攒帧（viewer.js 已设 `jitterBufferTarget=0`），M2 用 §12.2 的 latency.mjs（FakeScreen 时间条码）实测。
 
@@ -43,7 +46,8 @@
 ```
 
 - 一个 Rust 进程同时承担「控制端」和「被控端」，和 Electron 版一样，主窗口里既能看本机 ID/验证码，又能连别人。
-- **控制端**：看画面这件事完全交给 WebView 里的 JS WebRTC（复用 `viewer.js`），Rust 只负责信令、认证、fmac、剪贴板/窗口等原生能力。这样 Rust 控制端天然能连 Electron 被控端（Chromium 默认发 VP8，WKWebView/WebView2 都能解）。
+- **控制端（M1/M2）**：看画面这件事完全交给 WebView 里的 JS WebRTC（复用 `viewer.js`），Rust 只负责信令、认证、fmac、剪贴板/窗口等原生能力。这样 Rust 控制端天然能连 Electron 被控端（Chromium 默认发 VP8，WKWebView/WebView2 都能解）。
+  **M3 起默认改为原生模式**：PeerConnection 移到 Rust（webrtc-rs answerer），Rust 收流、解码（VideoToolbox / Media Foundation / libvpx）、Metal / D3D11 直接渲染在 WebView 下面，viewer.js 经 bridge 的 NativePeer 垫片原样复用；上面这种 WebView 播放保留为兼容模式和降级路径（§18）。
 - **被控端**：抓屏、编码、WebRTC、注入全部原生 Rust，不再需要 Electron 的隐藏 host 窗口。被控时主窗口可以关掉（销毁 WebView），只剩 Rust 进程。
 - **信令和认证**都在 Rust 核心，渲染层拿不到会话密钥 K，与 Electron 版「都在主进程」的安全边界一致。
 
@@ -90,7 +94,7 @@ desktop/
 原则：
 - `ppdesk-proto`、`ppdesk-auth` 不依赖 tokio、不依赖平台，`cargo test` 在任何机器上都能跑。
 - 平台代码只出现在 `capture`、`codec`、`input` 和 `src-tauri` 的少量权限/窗口代码里，用 `#[cfg(target_os = ...)]` 隔开；每个 trait 都有 fake 实现，供测试模式和单测使用。
-- 过渡期 `ui/` 是生成物：Electron 和 Rust 共用 `src/renderer` 一份源码。M5 下线 Electron 后再把 `src/renderer` 移进 `desktop/ui` 作为唯一源码。
+- 过渡期 `ui/` 是生成物：Electron 和 Rust 共用 `src/renderer` 一份源码。M6 下线 Electron 后再把 `src/renderer` 移进 `desktop/ui` 作为唯一源码。
 - 对 `src/renderer` 的改动只允许「两边都兼容」的小改（例如 WebKit 统计字段兼容），不允许为 Rust 版分叉业务逻辑。
 
 ### 2.1 主要依赖（版本以调研时为准，落地时用 `=` 锁定）
@@ -98,7 +102,7 @@ desktop/
 | 用途 | crate | 备注 |
 |---|---|---|
 | 应用壳 | tauri 2.13（features: tray-icon）、tauri-build | 不用 Tauri 3 alpha |
-| 插件 | tauri-plugin-single-instance 2.5、autostart 2.7、dialog 2.9；updater 2.14（M5 之后可选） | |
+| 插件 | tauri-plugin-single-instance 2.5、autostart 2.7、dialog 2.9；updater 2.14（M6 之后可选） | |
 | 异步 | tokio（与 Tauri 共用 `tauri::async_runtime`） | |
 | WebRTC | webrtc 0.21.2（tokio + ring） | 实验：两端互连、DataChannel 16KB 消息、fmac 一致 |
 | 信令 | tokio-tungstenite + rustls + rustls-platform-verifier | 走系统证书，兼容企业代理根证书 |
@@ -153,7 +157,7 @@ Capturer ──Frame{pixel, w, h, ts, display}──▶ [latest 槽] ──▶ E
 - 每个被抓显示器一个 `SCStream`，`SCContentFilter(display, excludingWindows: [])`；显示器切换用 `update_content_filter`，失败再重建 stream。
 - 像素格式 `420v`（NV12，video range），直接交给 VideoToolbox，**全程不做颜色转换**。
 - `width/height` 直接设成按画质档位缩放后的像素尺寸（GPU 缩放，免费），`scalesToFit = true`；HiDPI：按显示器原生像素计算，长边上限由档位决定。
-- `minimumFrameInterval = 1/fps`（smooth/balanced 30，hd 60），`queueDepth = 3`，`showsCursor = true`（光标画进画面）。
+- `minimumFrameInterval = 1/fps`（smooth/balanced 30，hd 60），`queueDepth = 3`（**M3-A 改为 6**，见 §18.15 A3），`showsCursor = true`（光标画进画面；**M3-A 改为 false**，光标经 `cur` 消息同步，见 §18.9）。
 - 画面静止时 SCK 只回调 `Idle` 状态、不带图像：保留最后一帧的 CVPixelBuffer（retain），用于 PLI 到来或新会话加入时补发 IDR；静止期间不发帧（浏览器保持最后一帧）。
 - 权限：启动抓屏前 `CGPreflightScreenCaptureAccess()`；拒绝时会话以 `capture-failed` 结束，并给控制端 toast 说明原因。
 - 链接：screencapturekit 内部桥接 Swift。`src-tauri/build.rs` 在检测到只有 Command Line Tools 时补：
@@ -167,7 +171,7 @@ Capturer ──Frame{pixel, w, h, ts, display}──▶ [latest 槽] ──▶ E
 - 进程 DPI 感知设为 Per-Monitor V2（Tauri/tao 默认如此，启动时再确认一次），所有坐标用物理像素。
 - 主路径：枚举 `IDXGIOutput1` → `DuplicateOutput` → `AcquireNextFrame(timeout=1/fps)`；GPU 纹理用 D3D11 Video Processor 一步完成缩放 + BGRA→NV12，直接喂硬件 MFT，不回读 CPU。
 - 错误处理：`WAIT_TIMEOUT` 视为画面静止；`DXGI_ERROR_ACCESS_LOST`（UAC、锁屏、切换桌面、分辨率变化）重建 duplication；连续失败 3 秒切 GDI。
-- 光标：Desktop Duplication 不带光标。用 `GetFramePointerShape` 取形状，在 GPU 上合成进帧（或 GDI 路径 `DrawIconEx`）；M4 先做合成，进画面即可，不另开光标通道（保持协议不变）。
+- 光标：Desktop Duplication 不带光标。用 `GetFramePointerShape` 取形状，原设计是合成进帧（GDI 路径 `DrawIconEx`），M2 实现为 CPU 合成；**M3-A 改为不合成**：抓屏不带光标，位置与形状经 `cur` 消息同步（§18.9，协议不变）。
 - GDI 兜底条件：`GetSystemMetrics(SM_REMOTESESSION)` 为真，或 `DuplicateOutput` 失败。`BitBlt(SRCCOPY|CAPTUREBLT)` 抓目标显示器区域 → yuv 转 I420/NV12 → MF 或 openh264。GDI 路径自动把 fps 降到 15、宽度上限 1280（CPU 预算）。
 - **RDP 已知坑**：RDP 断开或最小化后没有桌面可抓。检测到「当前会话是 RDP 且处于断开状态」或 BitBlt 全黑/失败时，会话以 `capture-failed` 结束，toast 提示「对方通过远程桌面登录且已断开，无可抓取的画面」；主界面「检查权限」给出 `tscon <会话id> /dest:console` 的说明（需要管理员，PP远程不自动执行）。
 - UAC 安全桌面、登录界面抓不到（需要 SYSTEM 服务），第一期不做，沿用 Electron 版的 UAC 提示 toast。
@@ -486,7 +490,7 @@ trait Encoder: Send {
 | **Windows NSIS（含 WebView2 引导器）** | **≤ 15MB** |
 
   超预算时用 `cargo bloat --release --crates` 定位；可选手段：webrtc-rs 关掉不用的特性、ring 换 aws-lc-rs 对比体积、去掉 regex 改手写解析。
-- **内存预算**（M2/M3/M5 验收时测）：托盘待机 ≤ 30MB；主窗口打开 ≤ 120MB（含 WebView 进程）；被控 1080p30 ≤ 80MB；控制端观看 1080p ≤ 200MB（含 WebView 解码）。
+- **内存预算**（M2/M3/M6 验收时测）：托盘待机 ≤ 30MB；主窗口打开 ≤ 120MB（含 WebView 进程）；被控 1080p30 ≤ 80MB；控制端观看 1080p ≤ 200MB（含 WebView 解码；M3 原生模式目标 ≤ 150MB）。
 
 ## 14. CI（GitHub Actions）
 
@@ -501,7 +505,7 @@ jobs:
   build-mac (macos-latest)  tauri build --target aarch64-apple-darwin 与 x86_64-apple-darwin → dmg；check-size.mjs；上传 artifact
   build-win (windows-latest) tauri build（nsis）；check-size.mjs；上传 artifact
   e2e-mac   (macos-latest)  dev-flags 构建 + npm ci（Electron）+ electron-to-rs / rs-to-electron / rs-to-rs（FakeScreen，无需权限）
-  e2e-win   (windows-latest) 同上（M4 起）
+  e2e-win   (windows-latest) 同上（已跑 electron-to-rs；M3-C 起加原生模式）
 ```
 
 - Windows 只能在 CI 编译链接（本机缺 MSVC）；推送 `git push origin feat/rust` 后用 `gh run watch` / `gh run view --log-failed` 看结果。
@@ -522,15 +526,20 @@ jobs:
 - FakeScreen + VT 编码 + 视频轨；SCK 真实抓屏；画质档位、GCC + 丢包规则 ABR、`abr` 消息、PLI/FIR→IDR、静止画面、多显示器切换、HiDPI。
 - 验收：`electron-to-rs.mjs` 画面部分通过；Rust 控制端（WKWebView）解 Rust 被控端的 H.264；`latency.mjs` 局域网中位数 ≤ 70ms（hd 60fps 目标 ≤ 50ms，并与 Electron 版对比）；被控 1080p30 CPU ≤ 8%、RSS ≤ 80MB。
 
-**M3 输入 / 剪贴板 / 文件**
-- CGEvent 注入、keymap 全表、修饰键互换、双击、滚轮、combo、release-all；FakeInput 日志；剪贴板同步；文件接收与落盘；requireConfirm 确认窗口；悬浮条；UAC 之外的全部 toast。
-- 验收：`electron-to-rs.mjs` 与 run.mjs 等价的全部断言通过；mac 真机手动验收（打字、快捷键、拖动、双击、滚动方向）。
+**M3 控制端原生收流与显示（用户 2026-12-02 定）**
+- 控制端 PeerConnection 移到 Rust，webrtc-rs 收视频轨，自写组帧与 NACK/PLI，VideoToolbox / Media Foundation 硬件解码（VP8 用 libvpx），Metal / D3D11 直接渲染在透明 WebView 下面，收到完整一帧立即显示；被控端不再把光标画进画面，本机系统光标即对方指针、形状同步。
+- 分三段：A 许可改 AGPL + M2 遗留必修项（含 release 版出错整个程序退出）+ 被控端去光标与形状同步 + 注入线程核查；B mac 原生收流解码渲染 + 本地指针 + 测量钩子；C Windows 原生解码渲染 + CI。步骤与验收见 §18.15。
+- 验收以 main `docs/field-notes.md` 顶部「最终目标与验收标准」为准（鼠标 → 画面中位数 ≤ RTT + 80ms 等），并与 Electron 控制端、Rust webview 模式同场对比。
 
-**M4 Windows**
-- DXGI 抓屏 + 光标合成、GDI 兜底、MF 硬件/软件编码、openh264 按需下载、SendInput 扫描码、DPI、RDP 检测与提示、UAC 提示、WebView2 控制端。
-- 验收：CI windows 构建和单测全绿；win188 上：Electron（mac）控制 Rust（win）三种 RDP 状态的结果符合 §12.4；Rust（win）控制 Electron/Rust（mac）；三条编码路径各跑通一次。
+**M4 键鼠 / 剪贴板 / 文件真机完整**（原 M3）
+- 主体已在 M2 完成（CGEvent / SendInput 注入、keymap 全表、修饰键互换、双击、滚轮、combo、release-all；FakeInput 日志；剪贴板同步；文件接收与落盘；确认窗口；悬浮条）。剩下的是真机验证与补漏：UAC 之外的全部 toast、mac 真机手动验收（打字、快捷键、拖动、双击、滚动方向）、Windows 滚轮单位对齐。
+- 验收：`electron-to-rs.mjs` 与 run.mjs 等价的全部断言通过；mac、Windows 真机手动验收记录。
 
-**M5 打包发布，替换 Electron**
+**M5 Windows**（原 M4）
+- DXGI 抓屏、GDI 兜底、MF 硬件/软件编码、openh264 按需下载、SendInput 扫描码、DPI、RDP 检测与提示、UAC 提示、WebView2 兼容模式控制端（原生控制端在 M3-C 完成）。
+- 验收：CI windows 构建和单测全绿；win188 / gwin 上：Electron（mac）控制 Rust（win）三种 RDP 状态的结果符合 §12.4；Rust（win）控制 Electron/Rust（mac）；三条编码路径各跑通一次。
+
+**M6 打包发布，替换 Electron**（原 M5）
 - 签名/公证（有证书时）、dmg/NSIS 产物命名、体积检查、开机自启、配置迁移验证（Electron 0.1.2 装过的机器升级后 ID 不变）、README 更新。
 - 先作为「Rust 预览版」与 Electron 版并行提供一个版本周期；互通矩阵（§1.1）全部通过、没有阻断问题后再把下载页默认指向 Rust 版。合并 main 和打 tag 需用户确认。
 
@@ -540,21 +549,21 @@ jobs:
 |---|---|---|---|
 | 1 | webrtc-rs 0.21 仍是 0.x，接口会变；发送节奏、拥塞控制不如 libwebrtc 成熟 | 弱网画质、延迟不如 Electron 版 | 用 `=` 锁版本；GCC 表现不好就关掉，只用 §4.6 的丢包规则（与 Electron 版现有逻辑同等）；仍不行评估 str0m（需自写候选收集和 TURN 客户端）。不选 libwebrtc 绑定（体积多几十 MB） |
 | 2 | webrtc-rs 不支持 TURN over TCP/TLS | 被控端所在网络完全封 UDP 时连不上（Electron 版能连） | 第一期接受；连接失败原因里提示「对方网络限制 UDP」；后续给 webrtc-rs 补 TURN-TCP/TLS 客户端（或提上游 PR）；过渡期这类用户继续用 Electron 版 |
-| 3 | WKWebView 的 WebRTC 差异（统计字段少、H.264 level、只发 FIR、mDNS） | Rust 控制端在 mac 上画面或统计异常 | M1 就测 rs-to-electron，M2 测 rs-to-rs；统计做兼容；FIR 和 PLI 都处理；最坏情况下 mac 控制端用原生解码（VT 解码 + Metal 显示），工作量大，只作最后手段 |
+| 3 | WKWebView 的 WebRTC 差异（统计字段少、H.264 level、只发 FIR、mDNS）；jitter buffer 在重传后多等约一个 RTT 且 WKWebView 无法用 field trial 关掉 | Rust 控制端在 mac 上画面或统计异常、延迟高 | M1 就测 rs-to-electron，M2 测 rs-to-rs；统计做兼容；FIR 和 PLI 都处理；**M3 改为原生解码显示（VT + Metal / MF + D3D11），WebView 播放只作兼容模式**（§18，风险另见 §18.16） |
 | 4 | Windows N/KN 版 WebView2 没有 H.264 解码 | 这类 Windows 作控制端看不到 Rust 被控端画面（看 Electron 被控端的 VP8 正常） | 检测解码失败时提示安装「媒体功能包」；后续可选给 Rust 被控端加 VP8（libvpx，约 +1MB）并在 offer 里同时提供 |
 | 5 | WebView2 未安装（老 Win10、离线环境） | 程序打不开界面 | NSIS 用 embedBootstrapper 自动安装；离线环境文档说明手动装 WebView2 Runtime |
 | 6 | screencapturekit crate 依赖 Swift 运行时，链接/运行时找不到库 | 构建失败或启动崩溃 | build.rs 补路径（§4.1）；不行就换纯 objc2 的 objc2-screen-capture-kit 0.3.2（已验证可编译） |
 | 7 | mac TCC 与签名绑定；macOS 15 起定期再次确认 | 开发期反复授权；用户偶尔被要求重新确认 | 开发用固定自签证书；发布尽量用 Developer ID；权限引导页说明 |
 | 8 | Windows 硬件 MFT 异步模型复杂、厂商参数支持不一 | 编码失败或延迟高 | 三级兜底：硬件 MFT → 软件 MFT → openh264；`PPDESK_ENCODER` 开关便于真机逐条验证；各厂商问题记入日志 |
 | 9 | openh264 需从 Cisco 下载，中国大陆可能慢或不通 | 软件兜底不可用 | 它是第三顺位，mac 不需要，Windows 绝大多数机器有 MFT；下载失败时提示并降为不可用；不自建镜像（专利覆盖只限 Cisco 分发的二进制） |
-| 10 | RDP 断开/最小化无桌面可抓；GDI 路径 CPU 高 | win 被控端黑屏或卡 | 检测并给出明确的结束原因和 tscon 说明；GDI 路径自动降到 15fps/1280 宽；长期方案是 Windows 服务模式（SYSTEM，可抓登录界面和 UAC），不在 M1–M5 范围 |
+| 10 | RDP 断开/最小化无桌面可抓；GDI 路径 CPU 高 | win 被控端黑屏或卡 | 检测并给出明确的结束原因和 tscon 说明；GDI 路径自动降到 15fps/1280 宽；长期方案是 Windows 服务模式（SYSTEM，可抓登录界面和 UAC），不在 M1–M6 范围 |
 | 11 | 协议漂移：以后改 Electron 版协议忘了改 Rust 版 | 两版互不通 | 向量由 Electron 源码生成，CI 检查向量与源码一致；互通 e2e 进 CI；协议改动必须同时改 SPEC.md、两版代码和向量 |
 | 12 | 体积或内存超预算 | 目标落空 | CI 体积门槛；cargo bloat；主窗口关闭即销毁 WebView；被控端不建 WebView |
 | 13 | AGPL 污染 | 许可证风险 | 不复制 RustDesk 代码、不依赖其 crate；PR 自查清单写入 desktop/README；参考思路时只写自己的实现 |
 | 14 | H.264 专利 | 分发风险 | 安装包不含 openh264 源码编译产物；优先系统硬件编码 |
 | 15 | `enc:` 固定密码无法迁移 | 升级后固定密码失效 | 明确提示重新设置；临时码不受影响 |
 
-**整体回退**：Electron 版代码在 main 分支完整保留，Rust 版只在 `feat/rust` 开发；M5 前不替换任何已发布产物。两版共用 config.json（除加密的固定密码外双向兼容），用户随时可以装回 Electron 版且设备 ID 不变。协议不改，信令服务器不改，任何时候两版都能互连。
+**整体回退**：Electron 版代码在 main 分支完整保留，Rust 版只在 `feat/rust` 开发；M6 前不替换任何已发布产物。两版共用 config.json（除加密的固定密码外双向兼容），用户随时可以装回 Electron 版且设备 ID 不变。协议不改，信令服务器不改，任何时候两版都能互连。
 
 ## 17. 实测数据（随里程碑更新）
 
@@ -574,4 +583,384 @@ jobs:
 | 真实屏幕抓取、真实键鼠注入 | 未测 | 开发机没给终端/开发版授屏幕录制、辅助功能权限 | 授权后跑 `cargo run -p ppdesk-media --example probe 3` |
 | Windows（CI 虚拟机） | 显示器枚举 1024×768；抓屏出帧；MF「H264 Encoder MFT」15 帧进 15 帧出（含 IDR+SPS）；electron-to-rs 17 步全部通过：30–32fps、延迟 p50 38ms / p90 52ms、弱网降码率生效 | windows-latest，debug + dev-flags，测试画面 | CI interop-win |
 | macOS CI 虚拟机 | 有屏幕录制权限，SCK 真实抓屏可用；VideoToolbox 只有约 10fps | macos-latest | CI interop-mac（帧率门槛设为 8） |
-| Windows 真机 | 未测 | 硬件异步 MFT、RDP 场景、真实 SendInput 都要在真机上验 | M4 补 |
+| VP8 / H.264 编解码（类屏幕 1080p，5Mbps，单线程） | libvpx VP8 编码 3.7ms、解码 1.42ms；ffmpeg vp8 解码 1.20ms；x264 ultrafast 编码 3.1ms；H.264 软解 0.43ms；VT 编码 5.7ms、VT 解码（ffmpeg 管线）2.3ms | M5 Max，ffmpeg 9.0.2，300 帧滚动文字 + 移动窗口 | `scripts/exp/codec-bench`（§18.12） |
+| Chromium 被控端编码（参考） | VP8 约 8ms，OpenH264 约 19ms（1080p） | gwin 4 核无 GPU | main `docs/field-notes.md` |
+| Chromium 回环编解码（Electron 45） | 未测（运行时 Mac 锁屏，窗口渲染暂停） | — | `scripts/exp/chromium-codec`，M3-B1 补 |
+| Windows 真机 | 未测 | 硬件异步 MFT、RDP 场景、真实 SendInput 都要在真机上验 | M5 补 |
+
+## 18. M3 原生收流与显示（控制端）
+
+> 用户 2026-12-02 定的第三阶段。控制端不再用 WebView（WKWebView / WebView2）里的 WebRTC 播放画面，改成 Rust 自己收流、
+> 硬件解码、直接渲染：收到完整一帧立即显示，接收缓冲由我们自己控制（参考 Parsec 公开资料：不为平滑设延迟缓冲，丢包靠 NACK，补不回来请求关键帧）。
+> 工具栏、菜单等界面仍由 WebView 画，叠加在画面上。目标是端到端延迟质的下降，考核以 `docs/field-notes.md`（main）顶部「最终目标与验收标准」为准：
+> 鼠标移动 → 画面跟上中位数 ≤ RTT + 80ms、p90 ≤ RTT + 150ms，只显示一个指针且形状与远端一致，操作 ≥ 30fps 不卡，丢包恢复 ≤ 1 秒。
+> 本节是设计，实现分 A/B/C 三段（§18.15），每段结束更新 §17 的实测数据。
+
+### 18.0 结论摘要
+
+| 问题 | 决定 | 主要理由 |
+|---|---|---|
+| PeerConnection 放哪里 | **原生模式下整个 PC 在 Rust**（webrtc-rs answerer：视频轨 + ctrl/file/input 三个数据通道），WebView 里不再有 RTCPeerConnection | 视频和数据通道同在一条 DTLS/ICE 连接上，拆不开；媒体离开 WebView 后，窗口最小化/隐藏也不会挂起会话，代理规则能按 Rust 进程名匹配 |
+| viewer.js 怎么复用 | **不分叉 viewer.js**：bridge 在原生模式下提供 `NativePeer` 垫片（实现 viewer.js 用到的 RTCPeerConnection / RTCDataChannel 子集，背后是 invoke/事件），`<video>` 元素保留但透明，尺寸和就绪事件由垫片补上 | 1857 行的界面与业务逻辑（验证码、工具栏、指针模式、input 通道、文件、统计、重连）零改动复用，main 上的新功能同步过来就能用 |
+| SDP 走不走页面 | 原生模式下 **offer/answer/ICE 只在 Rust 内部流转**，页面只拿到状态、数据通道消息和统计 | 页面拿不到 SDP 和 DTLS 指纹，安全边界比 WebView 模式更紧 |
+| 组帧与缓冲 | 自写组帧器（按 RTP 时间戳 + 序号，H.264 STAP-A/FU-A、VP8 分片），**完整且前序已解码就立即解码、立即呈现**；不用 RTP 时间戳排期，不做平滑缓冲；连续解出多帧只呈现最后一帧 | 去掉 WebView jitter buffer 在重传后多等的约一个 RTT（field-notes 画面与延迟第 5 条，WKWebView 无法用 field trial 关掉） |
+| 丢包 | **发现缺口立即 NACK**（自写，不用 webrtc-rs 100ms 周期的 NACK 生成器），按 RTT 重发 NACK，超过期限放弃并 PLI；关键帧到达前冻结在最后一帧 | 一次重传只让受影响的那几帧晚一个 RTT，之后立刻追上 |
+| 解码 | mac：VideoToolbox（硬件，失败退软件）；Windows：Media Foundation H.264 解码 MFT（DXVA + D3D11，低延迟模式；无 GPU 时软件）；VP8：libvpx 解码器（BSD-3，静态链接、只编 VP8 解码） | 都是系统自带或宽松许可；零拷贝到 GPU 纹理 |
+| VP8 | **两种都支持**：answer 按 offer 里的顺序选第一个我们能解的编码（Electron 被控端 → VP8，Rust 被控端 → H.264）；libvpx 编不进来的构建退成只接受 H.264 | 实测见 §18.12：libvpx 解码 1080p 1.4ms/帧，而让 Chromium 被控端改 H.264 在无 GPU 的 Windows 上编码从 8ms 涨到 19ms |
+| 渲染 | 不用 wgpu，直接 Metal（mac）/ D3D11 + DirectComposition（Windows）；**画面层在 WebView 下面，WebView 背景透明** | 零拷贝（CVPixelBuffer → Metal 纹理、解码器纹理 → D3D11 着色器），不多带 2–4MB 的 wgpu |
+| 键鼠捕获 | **仍由 WebView 里的 viewer.js 捕获**（坐标换算、input/ctrl 分流、120ms 补发、滚轮前补发全部沿用），经 invoke 交给 Rust 发出 | 零改动复用已在真机验证过的逻辑；捕获路径的耗时用测量钩子单独量，超过阈值再做原生捕获（§18.10） |
+| 本地指针 | 本机系统光标就是「对方的指针」：被控端不把光标画进画面（cur-caps inFrame:false），形状经 `cur.s` 同步，WebView 用 CSS cursor 设置系统光标形状 | 系统硬件光标零延迟；与 Electron 控制端兼容（它连 Rust 被控端时一样只显示本机指针并跟随形状） |
+| 降级 | 原生能力检测不过、解码/渲染初始化失败、反复解码失败、只有 TCP/TLS 中转能通时，**自动以 WebView 模式重连**；`PPDESK_VIEWER=webview` 强制兼容模式 | 任何时候都不比 M2 的 WebView 控制端差 |
+
+### 18.1 现状：M1/M2 的控制端是什么结构
+
+- **M1/M2 的 Rust 控制端是「浏览器 WebRTC」**：viewer 窗口里的 viewer.js `new RTCPeerConnection()` 做 answerer，收视频、开 ctrl/file 通道；
+  Rust 只做信令、SPAKE2 认证、fmac 校验与附加（`ppdesk-core::session` 的 `viewer_send_signal` / offer 校验后 `deliver_viewer`）、剪贴板和窗口。
+  webrtc-rs 只在被控端（`ppdesk-host`）用。
+- 因此 Rust 控制端的画面延迟由 WKWebView / WebView2 的 libwebrtc 决定：jitter buffer 在 60 秒内有 3 帧靠重传补齐后会把 min(0.9×RTT, 200ms) 加进播放延迟，
+  Electron 版用 `--force-fieldtrials=WebRTC-JitterEstimatorConfig/nack_limit:1000/` 关掉了，**WKWebView 没有办法传 field trial**，WebView2 可以经 AdditionalBrowserArguments 传（可作为兼容模式的低成本改进，见 §18.13）。
+  另外 WKWebView 的媒体流量走 `com.apple.WebKit.Networking` 进程，Clash 的 PROCESS-NAME 规则对不上（field-notes 网络第 3 条）。
+- 还要注意：feat/rust 的 `src/renderer` 停在 0.1.2，main 上 0.1.7 之后的 viewer.js（指针模式、input 通道、cur-caps、分辨率菜单、统计日志）还没同步过来，M3-A 第一步先同步（§18.15）。
+
+### 18.2 总体结构
+
+```
+┌────────────────────────────── 控制端窗口 viewer-<connId>（原生模式）────────────────────────────────┐
+│  WebView（透明背景，在最上层）：viewer.js + rtc-common.js 原样；bridge 提供 NativePeer 垫片          │
+│    鼠标/键盘/滚轮事件 → viewer.js（坐标换算、input/ctrl 分流）→ NativePeer.send → invoke(native_dc_send)
+│    工具栏、菜单、toast、对方指针叠加层、统计（getStats 由 Rust 合成）                                 │
+├──────────────────────────────────────────────────────────────────────────────────────────────────┤
+│  原生画面层（在 WebView 下面）：mac NSView + CAMetalLayer；Windows DirectComposition 视觉 + 交换链     │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+Rust（同一进程）
+  ppdesk-core SessionManager ── 原生模式：offer 交给 ViewerMedia（不进页面），answer 附 fmac 后发出
+  ppdesk-viewer（新 crate）
+    ViewerMedia 会话 actor（tokio）：webrtc-rs answerer、ICE、ctrl/file/input 通道 ⇄ 页面、统计合成、计时器
+    RTP 泵（tokio）：TrackRemote::poll → 打到达时刻 → 有界队列 → 视频线程
+    视频线程（OS 线程）：重排、组帧、NACK/PLI 决策、解包 → 解码器提交（VT / MF / libvpx）
+    呈现线程（OS 线程）：最新帧槽 → YUV→RGB 着色 → present；测量钩子
+```
+
+**两种显示模式**（每个连接开始时定，连接中不切换）：
+
+| 模式 | PC 在哪 | 画面 | 何时用 |
+|---|---|---|---|
+| `native`（默认） | Rust（webrtc-rs answerer） | Rust 解码 + Metal / D3D11 | 能力检测通过（§18.13） |
+| `webview`（兼容） | WebView（与 M2 相同） | `<video>` | 能力检测不过、自动降级、`PPDESK_VIEWER=webview`、用户在偏好里选「兼容显示模式」 |
+
+模式选择结果经 boot 脚本注入页面（`__PPDESK_BOOT__.media = 'native'|'webview'`），bridge 据此决定是否安装 NativePeer 垫片。偏好存 `<userData>/rs-prefs.json`（Rust 版独有，不写进与 Electron 共用的 config.json）。
+
+### 18.3 线程模型（绝不阻塞 UI 线程）
+
+```
+主线程（tao 事件循环，AppKit / Win32）
+  只做：创建窗口；把原生画面视图/视觉插到 WebView 下面（一次，run_on_main_thread）；
+  WindowEvent::Resized / ScaleFactorChanged / 全屏 / 最小化 → 写原子量并唤醒呈现线程（不做任何渲染、解码、网络、锁等待）
+tokio 运行时
+  ViewerMedia actor（每个原生会话 1 个）：PC 事件、ICE、数据通道收发、统计、ice-timeout 等计时器
+  RTP 泵任务（每会话 1 个）：while let Some(ev) = track.poll()：OnRtpPacket → 记 Instant → try_send 到视频线程队列（容量 4096 包）；
+    只做这一件事，不 await 任何慢操作（webrtc-rs 驱动到轨道的队列只有 256，满了直接丢 RTP）
+  RTCP 任务：从视频线程收 NACK / PLI 请求 → track.write_rtcp
+视频线程「ppdesk-vrecv-<n>」（std::thread，每会话 1 个）
+  包缓冲（按序号的环形数组 2048）→ 组帧 → 可解码判定 → NACK/PLI 决策（定时器用 recv_timeout 实现，最小 2ms 粒度）
+  → 解包成 Annex-B / VP8 帧 → 同步提交解码（VT 同步解码、MF ProcessInput/ProcessOutput、libvpx decode）
+  → 解出的帧放进「最新帧槽」（容量 1，新帧覆盖旧帧，被覆盖的计为 skipped）
+呈现线程「ppdesk-present-<n>」（std::thread，每会话 1 个）
+  等槽或尺寸变化 → 取最新帧 → 着色 → present；记 presented 时刻；窗口最小化/被遮挡时只更新槽不 present
+```
+
+- 视频线程和呈现线程之间只有「最新帧槽」（Mutex<Option<Frame>> + Condvar），解码永远不等呈现；呈现等 drawable / 交换链时不影响解码和收包。
+- 原生对象跨线程用带 `unsafe impl Send` 的薄包装（CVPixelBuffer retain、ID3D11Texture2D AddRef），沿用 §3 的约定。
+- 线程入口和所有 FFI 回调都包 `catch_unwind`（§18.15 A2），一个会话的解码/渲染出错只结束这个会话，不影响进程。
+- 被控端同样遵守：注入在独立的「ppdesk-input」线程（M2 已是如此，A5 核查并补真机用例）；光标轮询新开「ppdesk-cursor」线程；信令心跳在 tokio，不依赖主线程。
+
+### 18.4 会话与 PeerConnection
+
+**建连流程（原生模式）**
+1. SessionManager 校验 offer 的 fmac 通过后，不再 `deliver_viewer({kind:'offer'})`，改为发 `Effect::NativeOffer{label, conn_id, sdp, ice_servers}`；
+   壳层交给 `ppdesk-viewer` 建会话。页面同时收到一个不带 SDP 的伪事件 `{kind:'offer', sdp:'native'}`，viewer.js 照常走 onOffer，构造的是 NativePeer。
+2. **offer 指纹二次核对**（对应 M2 被控端对 answer 的核对，3aa1588）：用 webrtc-rs（rtc-sdp）解析结果核对，所有 `a=fingerprint` 都必须在 fmac 覆盖的集合里，否则以 `insecure` 结束。
+3. webrtc-rs `set_remote_description(offer)` → `create_answer` → `set_local_description`，answer 经 `viewer_send_signal` 同一路径附 fmac 发出；本地候选直接发信令，远端候选直接喂给 Rust PC（不经页面）。
+4. 页面里 viewer.js 调 `ED.sendSignal({kind:'answer'|'ice'})` 时，bridge 在原生模式下吞掉（Rust 已发），只保留 `hangup`。
+
+**MediaEngine 与 answer 内容**
+- 注册 VP8（编进了 libvpx 时）和 H.264（`packetization-mode=1`，profile 42e01f / 42001f / 4d001f / 640c1f 都接受：VT/MF 都能解 Main/High）。PT 跟随 offer。
+  answer 里**按 offer 的顺序选第一个能解的**：Electron 被控端（Chromium 把 VP8 排第一）→ VP8；Rust 被控端只 offer H.264 → H.264。
+- 不注册 RTX、RED、ulpfec、flexfec：Chromium 在没协商 RTX 时用原 SSRC 直接重传，接收端逻辑最简单；FEC 以后按需再加（§18.16 风险 3）。
+- rtcp-fb：`nack`、`nack pli`、`ccm fir`、`transport-cc`；头扩展：transport-wide-cc（Chromium 发送端的带宽估计靠它；不协商就退化成只按丢包估计）。
+- 拦截器：**不用** `register_default_interceptors` 里的 NACK 生成器（100ms 周期，见 §18.6），只注册 RTCP 接收报告（Rust 被控端的丢包 ABR 读 RR）和 TWCC 接收端。
+- 数据通道：offer 里由被控端带内创建 `ctrl`、`file`、`input`；Rust 端 `on_data_channel` 按 label 接住，转成页面里的 NativeDataChannel。
+- ICE：沿用 `ice_servers()` 过滤（webrtc-rs 不支持 TURN over TCP/TLS）；mDNS QueryOnly（能解析 WKWebView / WebView2 被控端的 `.local`；Electron 被控端不隐藏地址）。
+  本端候选是明文 IP，局域网直连比 WKWebView 控制端更容易成功。只有 TCP/TLS 中转能通的网络见 §18.13 的降级规则。
+- 共享代码：`ppdesk-host::rtc_conn` 里的 ICE 过滤、KeyframeRequestInterceptor、指纹核对挪到新 crate `ppdesk-rtc`，被控端和控制端共用。
+
+**NativePeer 垫片（bridge，原生模式才安装）**
+
+| viewer.js / rtc-common.js 用到的 | 垫片实现 |
+|---|---|
+| `new RTCPeerConnection(cfg)` | `NativePeer`，`invoke('native_attach')` 绑定到本窗口的原生会话 |
+| `setRemoteDescription / createAnswer / setLocalDescription / addIceCandidate` | 立即 resolve（Rust 已处理）；`localDescription` 返回 `{type:'answer', sdp:''}` |
+| `connectionState / iceConnectionState / iceGatheringState` 及对应 `on*change` | Rust 推 `native:state` 事件 |
+| `ondatachannel` | Rust 通道打开时推 `native:dc-open{label}`，垫片构造 `NativeDataChannel` 后触发 |
+| `NativeDataChannel.send(str|ArrayBuffer)` / `readyState` / `bufferedAmount` / `bufferedAmountLowThreshold` / `onbufferedamountlow` / `onopen/onclose/onmessage` / `binaryType` | 文本走 `invoke('native_dc_send')`；二进制走 Tauri 原始请求体（`invoke` 传 `Uint8Array`，不做 JSON/base64），垫片把 16KB 分片攒到 256KB 一次提交；`bufferedAmount` = 垫片未提交 + Rust 报告的 SCTP 待发 |
+| `getStats()` | `invoke('native_stats')` 返回按 W3C 字段名合成的报告（inbound-rtp、candidate-pair、local/remote-candidate、codec），viewer.js 的统计栏和每 10 秒视频日志照常工作 |
+| `close()` | `invoke('native_close')` |
+| `ontrack` | 不触发；`#video` 元素由垫片接管：实例上定义 `videoWidth/videoHeight` getter（返回解码尺寸），收到首帧/尺寸变化时派发 `loadeddata`、`playing`、`resize` |
+
+- 垫片只暴露数据通道收发和统计，**不暴露 SDP、指纹、会话密钥**。
+- viewer.js 以后若用到垫片没有的 API，垫片对未实现的属性访问记 `PAGE warn`，并在 CI 的原生模式 e2e 里断言没有这类日志（§18.16 风险 4）。
+
+### 18.5 RTP 收包与组帧
+
+- **包缓冲**：按 16 位序号展开成 64 位（处理回绕）的环形数组（2048），每项存负载、到达时刻、marker、RTP 时间戳；重复包丢弃；超过 2048 的旧包丢弃。
+- **帧边界**：同一 RTP 时间戳为一帧，marker 为帧尾。帧头判定：
+  - H.264：单 NAL / STAP-A 里第一个 VCL NAL 的 `first_mb_in_slice == 0`（读 slice header 第一个 ue(v)），或 FU-A 的 S 位且内层 NAL 是 VCL、`first_mb_in_slice == 0`；SPS/PPS/AUD/SEI 归入后面的帧。
+  - VP8：负载描述符 S=1 且 PID=0 为帧头；负载头 P 位为 0 是关键帧；有 T/TL0PICIDX 时记录时间层（Chromium 屏幕共享默认不开时间层，但不假设）。
+  - 前一帧尾的下一个序号也可作为帧头的辅助判定（两种依据冲突时以负载解析为准）。
+- **完整**：帧头到帧尾序号连续齐全。解包用 webrtc-rs 自带的 `rtc::rtp::codec::{h264::H264Packet, vp8::Vp8Packet}`（MIT/Apache-2.0）按序号顺序喂，H.264 输出 Annex-B（STAP-A 拆开、FU-A 拼回）；
+  每帧独立 depacketizer 状态，避免前一帧残留的 FU-A 污染。
+- **可解码判定**（无 B 帧、单参考链：Rust 被控端 VT/MF 关了重排，Chromium 实时编码同样没有 B 帧）：
+  - 关键帧（H.264 IDR 且已有 SPS/PPS，或本帧自带；VP8 P=0）：总是可解码，并清掉它之前所有待解码帧。
+  - 非关键帧：上一帧（按序号紧邻的那一帧）已成功解码才可解码。VP8 有时间层时，TL>0 的帧缺了不阻塞 TL0 链。
+- **立即显示规则**：
+  1. 可解码就马上解码，不看 RTP 时间戳、不等播放时刻、不理会 playout-delay 扩展；
+  2. 解码完成就放进最新帧槽，呈现线程立即 present（受 §18.8 的 vsync 设置约束）；
+  3. 缺口补齐后积压的多帧一次解完（追帧），中间帧只解码不呈现，只呈现最后一帧；
+  4. 等待期间画面停在最后一帧，统计里计一次冻结（freeze：两次呈现间隔 > max(3×帧间隔, 150ms)）。
+- 积压上限：待解码帧 ≤ 120 帧或 ≤ 16MB，超了按放弃处理（§18.6）。
+
+### 18.6 NACK / PLI 策略
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| 首次 NACK | 发现缺口**立即**发（收到序号 > 期望值的包时） | 互联网乱序很少，乱序导致的多余重传只花一点带宽；不等 webrtc-rs 默认生成器的 100ms 周期 |
+| 重发 NACK | 距上次 NACK ≥ 1.25×RTT + 10ms 仍缺，最多 3 次 | RTT 取 ICE 候选对 RTT 与 ctrl ping/pong RTT 的较小值（Rust 能看到 pong），没有时按 100ms |
+| 单次 NACK 上限 | 一个缺口最多请求 256 个包；更大的缺口直接放弃（PLI） | 大面积丢包时重传比关键帧更慢 |
+| 放弃期限 | 最老的待解码帧等待超过 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`，或 3 次 NACK 都没补回 | RTT 200ms 时约 530ms，满足「丢包恢复 ≤ 1 秒」 |
+| 放弃后 | 清空待解码的非关键帧，发 PLI（同时发 FIR 给只认 FIR 的端），画面冻结在最后一帧直到关键帧 | 不解码残缺链，避免花屏 |
+| PLI 重发 | 发出后 `max(2×RTT + 200ms, 500ms)` 内没等到关键帧就再发一次 | 被控端有 IDR 限流（§4.6），重复 PLI 会被合并，不会形成关键帧风暴 |
+| 其它触发 PLI | 会话开始 300ms 没有可解码的关键帧；解码器报错；分辨率/编码参数变化后解码器重建失败；RTP 队列溢出 | |
+
+- NACK 和 PLI 都由视频线程决策、经 RTCP 任务 `write_rtcp` 发出；统计里记 nackCount、pliCount、firCount、重传补回的包数与补回耗时。
+- 被控端（Rust）对应调整（A3）：NACK 响应缓冲从默认 1024 包加到 4096（12Mbps 时约 3 秒），否则大 IDR 后的 NACK 可能已经找不到包。
+
+### 18.7 解码
+
+**统一接口**（`ppdesk-viewer::decode`）
+
+```rust
+trait Decoder: Send {
+    /// 同步解一帧；Ok(Some) 为可呈现的帧，Ok(None) 为解码器还没出帧（不应发生，低延迟模式下计为告警）
+    fn decode(&mut self, frame: &EncodedFrame) -> Result<Option<DecodedFrame>, DecodeError>;
+    fn info(&self) -> DecoderInfo; // 名称、硬件与否、输出格式
+}
+enum DecodedFrame { CvPixelBuffer(..), D3d11Texture{tex, subresource}, I420{planes, strides}, .. } // 带色彩信息（矩阵、范围）
+```
+
+**macOS：VideoToolbox**
+- H.264：从 SPS/PPS 建 `CMVideoFormatDescription`（`CMVideoFormatDescriptionCreateFromH264ParameterSets`），Annex-B 转长度前缀后包成 CMSampleBuffer；
+  `VTDecompressionSessionCreate`，解码器规格开 `EnableHardwareAcceleratedVideoDecoder`（不要求必须硬件：没有时退软件），
+  `kVTDecompressionPropertyKey_RealTime = true`；输出属性 `420v`/`420f`（跟随码流 VUI 的范围）、`kCVPixelBufferMetalCompatibilityKey = true`、IOSurface。
+- **同步解码**：不传 `kVTDecodeFrame_EnableAsynchronousDecompression`，输出回调在 `VTDecompressionSessionDecodeFrame` 返回前触发，回调里只 retain CVPixelBuffer 放进本线程的单槽，不做别的。
+- SPS 变化（分辨率、profile）：`VTDecompressionSessionCanAcceptFormatDescription` 不接受就重建会话。
+- 错误（`kVTVideoDecoderBadDataErr` 等）→ 本帧失败、请求关键帧；10 秒内连续失败 5 次且期间有过关键帧 → 触发降级（§18.13）。
+- VP8：libvpx 软件解码（§18.12）→ I420 → 呈现线程用 `MTLTexture.replaceRegion` 上传三个平面（1080p 约 3MB，< 1ms）。
+
+**Windows：Media Foundation + D3D11**
+- 一个 `ID3D11Device`（硬件；失败用 WARP），开 `ID3D10Multithread::SetMultithreadProtected(TRUE)`，解码和呈现共用，纹理不出 GPU。
+- H.264：`CLSID_MSH264DecoderMFT`（系统自带，同步 MFT），`MFT_MESSAGE_SET_D3D_MANAGER` 交 `IMFDXGIDeviceManager` 开 DXVA；
+  **必须在开始流之前设 `CODECAPI_AVLowLatencyMode = TRUE`**，否则 MS 解码器会为重排攒帧；输出 NV12 `IMFDXGIBuffer` → `ID3D11Texture2D`（纹理数组的一片）。
+  没有 GPU（gwin、CI）时 DXVA 不可用，同一个 MFT 走软件解码，输出系统内存 NV12 → `UpdateSubresource` 上传。
+- Windows N/KN 没有 H.264 解码 MFT：只能接受 VP8（Electron 被控端可以），连 Rust 被控端时降级到 WebView 模式（WebView2 在 N 版同样缺 H.264，届时提示安装「媒体功能包」，与 §16 风险 4 一致）。
+- VP8：libvpx → I420 → `UpdateSubresource`。
+
+**色彩**：H.264 按 VUI（Rust 被控端写 BT.709 limited）；VP8 码流没有色彩信息，按 Chromium 的约定 BT.601 limited；着色器按帧携带的矩阵和范围转换，不写死。
+
+### 18.8 渲染与 WebView 叠加
+
+**macOS（Metal）**
+- viewer 窗口建好后在主线程执行一次：取 `contentView`（`WebviewWindow::ns_view`）和 WKWebView（`with_webview`），新建 `PPVideoView`（layer-backed，`makeBackingLayer` 返回 CAMetalLayer），
+  `addSubview:positioned:NSWindowBelow relativeTo:wkWebView`，autoresizingMask 宽高可变；WKWebView 设 `drawsBackground = NO`（透明），页面背景由 bridge 注入的 CSS 改成透明。
+- CAMetalLayer：`pixelFormat = BGRA8Unorm`，`framebufferOnly = YES`，`maximumDrawableCount = 2`，`presentsWithTransaction = NO`，`colorspace = ITU-R 709`（交给系统做显示器色彩匹配），
+  `contentsScale = backingScaleFactor`（主线程在 ScaleFactorChanged 时更新）。
+- 呈现线程：`CVMetalTextureCacheCreateTextureFromImage` 把 CVPixelBuffer 的 Y / UV 平面直接映射成 `R8Unorm` / `RG8Unorm` 纹理（零拷贝），一个全屏三角形的片元着色器做 YUV→RGB 并按视口采样；
+  着色器源码运行时 `newLibraryWithSource` 编译（启动一次约 1ms，不依赖构建机的 Metal 工具链）。`commandBuffer.addPresentedHandler` 记录真实上屏时刻（测量钩子）。
+- `displaySyncEnabled` 默认 YES（不撕裂）；开发开关 `PPDESK_VSYNC=0` 对比关掉的延迟。画面层在透明 WKWebView 下面，由 WindowServer 合成，整窗全屏时也拿不到直接扫描输出，这部分开销在 B5 实测（§18.16 风险 9）。
+
+**Windows（D3D11 + DirectComposition）**
+- 拿 viewer 窗口 HWND（`WebviewWindow::hwnd`），`DCompositionCreateDevice` + `CreateTargetForHwnd(hwnd, topmost = FALSE)`：**视觉树画在子窗口（WebView2）下面**；
+  交换链 `CreateSwapChainForComposition`（`FLIP_SEQUENTIAL`、BGRA8、`FRAME_LATENCY_WAITABLE_OBJECT`，`SetMaximumFrameLatency(1)`）挂到视觉上；WebView2 背景设透明（`DefaultBackgroundColor` alpha=0）。
+- 这是 M3 最大的未验证假设（H-W1：透明 WebView2 能透出父窗口 DComp 视觉），C 段第一步在 gwin 和 CI 上做小实验（§18.15 C1），不通过时的方案见 §18.16 风险 1。
+- 尺寸变化：主线程收 WM_SIZE（Tauri Resized）只写原子量，呈现线程 `ResizeBuffers` 后用最后一帧重画。
+
+**几何、DPI、黑边、坐标**
+- 默认「适应窗口」：呈现线程自己按「窗口内容区 − 页面报告的内边距」做等比缩放居中（与 `object-fit: contain` 相同公式），黑边填黑；窗口拖动缩放时不必等页面布局，画面始终贴合。
+- 「原始大小」：页面每次布局/滚动后报告 `#video` 的 `getBoundingClientRect()` 与 `devicePixelRatio`（`invoke('native_layout')`，rAF 合并），呈现线程按这个矩形画（超出部分裁掉），缩放正好 1 个设备像素时用最近邻采样保证文字锐利；缩小超过 0.75 倍时用 4 点平均降采样，避免文字发虚闪烁。
+- viewer.js 的坐标换算（`R.mapToVideo`）用的是 `#video` 的矩形和 videoWidth/Height（垫片提供），与原生画面用同一套几何，点击位置与画面一致；黑边上的事件 viewer.js 照旧不发送。
+- 多显示器之间拖动窗口（缩放比例变化）：ScaleFactorChanged → 更新 contentsScale / 交换链尺寸并重画。
+- 全屏：沿用 `viewer_set_full_screen`，画面视图随内容区自动变大，呈现线程按新尺寸重画。
+- 最小化 / 完全遮挡：呈现线程停止 present（不取 drawable），视频线程照常收包解码，维持参考链；恢复时立即画槽里最新帧。会话的网络、数据通道都在 Rust，WebView 被系统挂起也不影响连接（field-notes「被控端最小化后卡死」的教训）。
+- 静止画面：只在新帧、尺寸变化、模式切换时 present，静止时不耗 GPU。
+
+### 18.9 指针
+
+**被控端（A4，Rust 被控端）**
+- 抓屏不带光标：SCK `showsCursor = false`；DXGI 去掉现在的 CPU 合成（`cursor::draw`），GDI 兜底路径同样不画。ctrl 打开时发 `{t:'cur-caps', inFrame:false}`。
+- 新线程「ppdesk-cursor」每 16ms 取一次光标位置和形状，**位置或形状变化才发** `{t:'cur', x, y, s?}`（0..1，四位小数，`s` 只在变化时带），不在当前显示器上发 `{t:'cur', hide:true}`，字段与 host.js 完全一致：
+  - mac：位置 `CGEventGetLocation(CGEventCreate(NULL))`（任意线程可用）；形状 `NSCursor.currentSystemCursor` 与标准光标（箭头、I 形、手形、十字、左右/上下调整、禁止、拖动）的图像和热点比对得到名称，未知按 `arrow`。
+    `currentSystemCursor` 能否在非主线程调用要在 A4 实测；不能的话改成异步派发到主线程取形状（200ms 拿不到就跳过这一轮），**位置始终在 cursor 线程取**，主线程卡住只影响形状更新。
+  - Windows：`GetCursorInfo`（任意线程），`hCursor` 与 `LoadCursor(IDC_*)` 的句柄比对得到名称（与 `src/main/cursor-shape.js` 同一张表，每 3 秒刷新一次句柄），`flags` 没有 `CURSOR_SHOWING` 时发 `s:'none'`。
+- 兼容：Electron 控制端连 Rust 被控端时，看到 `inFrame:false` 就只能「显示本机指针」，CSS cursor 跟随 `s` —— 不用改 Electron。
+- 自定义位图光标（应用自己画的光标）暂时按 `arrow` 发。以后要同步位图，需要新消息（草案：`{t:'cur-img', i, w, h, hx, hy, png}` + `cur.i` 引用，旧版控制端忽略），按 §0 的规则先改 SPEC.md 和 Electron 版，不在 M3 范围。
+
+**控制端**
+- 本机指针 = 本机系统光标：viewer.js 在 `inFrame:false` 时显示本机指针，`#video` 的 CSS cursor 设成 `R.cursorCss(s)`，WebView 据此设置系统光标形状 —— 系统硬件光标，零延迟、跟手。原生画面层不画本机指针。
+- 对方自己移动鼠标（被控端有人在操作）时，viewer.js 现有的「对方指针」叠加层照常画（位置按 `R.videoToElement` 换算，与原生画面几何一致）。
+- 连 Electron 被控端时画面里带指针（inFrame:true），行为与现在一样：默认「只显示对方的指针」。
+
+### 18.10 键鼠事件从哪里捕获
+
+- **原生模式仍由 WebView 捕获**：鼠标、滚轮、键盘事件进 viewer.js，沿用全部已在真机验证的规则（rAF 合并、`q` 序号、没按键时走 `input` 通道、停下 120ms 经 ctrl 补发、按键/拖动走 ctrl、滚轮前补发、失焦 release-all、mac CapsLock 处理）。
+  NativeDataChannel 把消息交给 Rust：`input` 通道 `try_send`（不排序不重传），`ctrl` 可靠有序。
+- 代价：WebView 进程收事件 → JS → invoke 回 Rust，预计 1–3ms，B5 用测量钩子单独量「DOM 事件时刻 → Rust 交给 SCTP 的时刻」。
+- **触发原生捕获的条件**：该段 p50 > 4ms 或 p90 > 10ms，或 mac 全屏时透明 WebView 让合成多一帧（§18.16 风险 9）且需要把 WebView 隐藏。届时在原生层截获事件（mac `NSEvent addLocalMonitorForEventsMatchingMask`、Windows 子类化窗口过程），
+  命中工具栏等界面区域（页面报告矩形）时放行给 WebView，其余按 viewer.js 同样的规则在 Rust 里发出。这是可选项，不在 B 段默认范围。
+- 被控端注入线程模型不变（§7、§18.3）。
+
+### 18.11 统计与延迟测量钩子（同一把尺子）
+
+**统计**（`native_stats` 合成 W3C 字段，另每 10 秒在 ppdesk.log 记一行原生专有字段）
+- inbound-rtp：`framesPerSecond`（按呈现计）、`framesDecoded`、`framesDropped`（追帧跳过 + 放弃）、`frameWidth/Height`、`bytesReceived`、`packetsReceived`、`packetsLost`、`nackCount`、`pliCount`、`firCount`、
+  `freezeCount`、`totalFreezesDuration`、`totalDecodeTime`、`decoderImplementation`（如 `VideoToolbox(hw)`、`MF-DXVA`、`libvpx`）、`jitterBufferDelay`（填组帧等待时间，原生模式下正常应接近 0）。
+- candidate-pair / local-candidate / remote-candidate：类型、协议、地址、`currentRoundTripTime`（webrtc-rs stats）——viewer.js 的「直连/中转」与局域网提示照常工作。
+- 原生专有（日志）：组帧等待 p50/p90、解码 p50/p90、提交→上屏 p50/p90、重传补回数与耗时、放弃次数、关键帧数、RTP 队列溢出数、呈现模式（vsync 开关）。
+
+**延迟测量**（dev-flags 构建才有，正式包没有）
+- 测量方法与 main 的 `test/latency` 相同：被控端开探针窗口（`probe.ps1`；mac/测试画面用 FakeScreen 的探针模式），按鼠标位置变色；控制端逐帧看探针区域，记「鼠标事件 → 发出 mm → 收到 cur → 新帧到达 → 探针变色上屏」。
+- 原生模式没有 DOM 画面可读，钩子放在原生路径：
+  - 视频线程解码后，若有「已布置的试验」（`native_lat_arm{probe矩形, 期望颜色}`），读解码帧上探针区域的亮度：mac 锁 CVPixelBuffer 读 Y 平面（只读锁，几十 μs）；Windows `CopySubresourceRegion` 拷 40×40 到 staging 再 Map；VP8 直接读 I420。
+  - 记录 `rt`（该帧第一个包到达）、`ct`（组帧完成）、`dt`（解码完成）、`st`（提交 present）、`pt`（mac `addPresentedHandler` 的上屏时刻；Windows 用 `GetFrameStatistics` / DComp 帧统计折算），与 harness.js 的 `{rt, now, pt}` 一一对应。
+  - mm 的发出时刻 `tSend` 记在 Rust 把消息交给 SCTP 的时刻（等价于 harness 包装 `RTCDataChannel.send`），收到 cur 的时刻 `tCur` 记在 Rust 收到 ctrl 消息时。
+  - 时钟：Rust 记单调时钟，导出时附同一时刻的系统时间；页面侧（DOM 事件时刻）用 `performance.timeOrigin + performance.now()` 的系统时间，两者在同机上误差 < 1ms。
+- `harness-native.js`（注入 Rust viewer 页面，经 `PPDESK_E2E_DIR` 的 cmd.jsonl 执行）输出与 harness.js **相同格式的 trials**，`report.mjs` 直接复用；
+  新脚本 `desktop/tests/latency-rs.mjs` 复用 `gwin.mjs`（探针、验证码、占用检查），`--viewer native|webview` 选模式，`--viewer electron` 时直接调用 main 的 measure.mjs 做基线。
+- 鼠标移动用同一种方式产生：两边都在页面里派发合成的 `mousemove`（Electron 基线也加 `--synth-events` 选项改用同样的派发），事件时刻都取捕获阶段监听器的时刻。
+- 校准（可选）：用一次外部尺子（本机 SCK 录控制端窗口探针区域，或 240fps 手机慢动作）同时测原生和 WebView，确认两种钩子测得的上屏时刻差 < 1 帧。
+
+### 18.12 VP8 方案与实验数据
+
+两条路：(a) 控制端 answer 只接受 H.264，让 Chromium 被控端改编 H.264；(b) 控制端加 VP8 软件解码（libvpx，BSD-3）。
+
+**实验 1（本机 M5 Max，ffmpeg 9.0.2，1920×1080 类屏幕画面：浅底等宽文字以 240px/s 滚动 + 移动的窗口，300 帧，5Mbps）**，脚本在 `desktop/scripts/exp/codec-bench/`：
+
+| 项 | 每帧耗时 | 说明 |
+|---|---|---|
+| libvpx VP8 编码（realtime，cpu-used −6，单线程） | 3.7ms | 速度档与 Chromium 桌面端 VP8 相近（未逐项核对 Chromium 参数） |
+| libx264 编码（ultrafast + zerolatency，baseline，单线程） | 3.1ms | 只作参照：Chromium 用的是 OpenH264，比 x264 ultrafast 慢得多 |
+| VideoToolbox H.264 编码（realtime，baseline） | 5.7ms（吞吐） | 与 §17 的 5.8ms 一致 |
+| **libvpx VP8 解码（单线程）** | **1.42ms** | 2 线程无提升（单 token 分区的 VP8 码流只能单线程解） |
+| ffmpeg 自带 vp8 解码（单线程） | 1.20ms | LGPL，只作参照 |
+| H.264 软件解码（ffmpeg，单线程） | 0.43ms | x264 码流 |
+| VideoToolbox H.264 解码（ffmpeg hwaccel） | 2.3ms（吞吐，含 ffmpeg 管线） | B 段用自己的同步解码再测单帧延迟 |
+
+**实验 2（已有数据，gwin 谷歌云 4 核无 GPU，field-notes 画面与延迟第 8 条）**：Chromium 被控端 libvpx VP8 1080p 编码约 8ms，改 H.264（OpenH264）约 19ms。
+
+**实验 3（未完成）**：用 Electron 45 回环 PeerConnection 直接量 Chromium 自己的 VP8 / H.264 编解码耗时与实现名（`desktop/scripts/exp/chromium-codec/`），
+本次运行时 Mac 处于锁屏，窗口渲染暂停，测不出来；B1 解锁后补测并记入 §17（预期 mac 上 H.264 走 VideoToolbox 硬件，与 VP8 相近）。
+
+**结论：选 (b)，同时保留 (a) 作为退路。**
+- 无 GPU 的 Windows 被控端（gwin 这类云主机正是常见被控端）改 H.264 每帧多 11ms 编码时间、CPU 翻倍，60fps 时 19ms 已经超出 16.7ms 帧间隔；而 VP8 软件解码只要约 1.4ms（老机器按 3 倍估也 < 5ms）。
+- libvpx：BSD-3 + Google 的 VP8 专利免费授权，与 AGPL-3.0-only 兼容；只编 VP8 解码器（`--disable-vp9 --disable-vp8-encoder --enable-realtime-only --disable-examples --disable-tools --disable-docs --disable-unit-tests`），
+  静态库预计 +0.3–0.5MB/架构。FFI 只有 5 个函数（`vpx_codec_dec_init_ver`、`vpx_codec_decode`、`vpx_codec_get_frame`、`vpx_codec_destroy`、`vpx_codec_vp8_dx`），手写绑定，不引入 bindgen。
+- 构建：mac 由 build.rs 从固定版本的源码包（校验 sha256）编译（arm64 用 NEON；x86_64 需要 nasm，CI 里 brew 安装），产物按版本缓存；Windows 用 vcpkg `libvpx:x64-windows-static`（MSVC 构建，同为 BSD）。cargo 特性 `vp8` 默认开。
+- 退路：`vp8` 特性关掉或 libvpx 初始化失败时，answer 只接受 H.264（Electron 被控端会改用 OpenH264 / 硬件 H.264，能用但在无 GPU 机器上慢约 11ms），日志写明。
+
+### 18.13 降级路径
+
+| 情况 | 处理 |
+|---|---|
+| 启动时能力检测（进程内缓存）：mac 无 Metal 设备；Windows 建不了 D3D11 设备（含 WARP）；Windows 没有 H.264 解码 MFT 且没有 libvpx | 新连接直接用 webview 模式 |
+| 原生会话初始化失败（解码器建不起来、画面视图插不进窗口、交换链失败） | 发 bye `reconnect`，以 webview 模式自动重连一次，toast「已切换到兼容显示模式」 |
+| 运行中 10 秒内解码连续失败 5 次（期间收到过关键帧）、设备丢失恢复失败 | 同上 |
+| 原生模式 ICE 失败，且服务器下发的 iceServers 里有 `turns:` 或 `transport=tcp`（webrtc-rs 用不了） | 以 webview 模式重连一次（WebView 支持 TCP/TLS 中转），日志写明「UDP 不通，改用兼容模式」 |
+| 用户偏好「兼容显示模式」或环境变量 `PPDESK_VIEWER=webview`（正式包也认，便于远程排障） | webview 模式 |
+
+- 降级只影响这一次连接；同一进程内同一原因连续触发 3 次后，本次运行内默认 webview（防止反复重连），日志与统计栏显示当前模式。
+- webview 模式就是 M2 现在的控制端，行为不变；Windows 上可以顺带给 WebView2 加 `--force-fieldtrials=WebRTC-JitterEstimatorConfig/nack_limit:1000/`（AdditionalBrowserArguments），mac 的 WKWebView 做不到。
+
+### 18.14 安全
+
+- 原生模式下 SDP、DTLS 指纹、会话密钥都不进页面；页面能调用的原生命令只有 `native_attach/dc_send/stats/layout/close`（dev-flags 下多 `native_lat_*`），capabilities 只授权给 `viewer-*` 窗口，按窗口 label 找会话。
+- `native_dc_send`：只允许本会话已打开的 `ctrl/file/input`；文本 ≤ 256KB（SCTP 上限），二进制单次 ≤ 1MB；`input` 通道只放行 `{t:'mm'}`。
+- offer 指纹二次核对（§18.4）；被控端对 answer 的核对（M2）不变。
+- 新增依赖：objc2-metal、objc2-quartz-core、objc2-app-kit（MIT/Apache-2.0/Zlib 系）、windows crate 的 DirectComposition / Direct3D11 / MediaFoundation 特性（MIT/Apache-2.0）、libvpx（BSD-3）；都与 AGPL-3.0-only 兼容。不参考、不复制 RustDesk（AGPL）和 CrossDesk（GPL）的代码。
+
+### 18.15 实现步骤与验收
+
+**A 段：许可、M2 遗留必修项、被控端去光标与形状同步、注入线程核查**
+
+| 步骤 | 内容 |
+|---|---|
+| A0 | 按文件把 main 的 `src/renderer`、`SPEC.md`、`docs/field-notes.md`、`test/latency/` 同步到 feat/rust（`git checkout origin/main -- <路径>`，不做 merge 提交，不把发布线的其它改动带进来；用户要整体 merge 时另议），跑 `sync-ui.mjs`，修好互通测试 |
+| A1 | 许可改 AGPL-3.0-only：workspace `license`、README「许可与自查」、本文 §0、打包元数据；加依赖许可检查脚本（`cargo metadata` 列出许可，不在白名单 MIT/Apache-2.0/BSD/ISC/Zlib/MPL-2.0/Unicode/CC0 的就失败），进 CI |
+| A2 | **release 版出错不退出（必修）**：release `panic = "unwind"`；每个工作线程入口、所有 FFI 回调（VT 输出、SCK 输出/代理、MF、注入线程、文件写盘线程）包 `catch_unwind`，panic 时记 `FATAL` 与位置、只结束对应会话（抓屏/编码 → `capture-failed`，注入 → toast 后丢弃该事件并继续，原生解码/渲染 → 降级重连）；objc2 开 `catch-all`，把 ObjC 异常变成可捕获的 panic；清理非测试代码里的 `unwrap/expect`；dev-flags 加 `PPDESK_FAKE_PANIC=capture|encode|input|file` |
+| A3 | M2 其它遗留：① 发送节奏：视频按包 pacing（速率 = max(2.5×目标码率, 2Mbps)，允许 10ms 的突发），弱网（目标码率 < 1.5Mbps）时试 VT 普通码控以压小 IDR（§4.2 实测 300k 时 IDR 25–40KB 对 107KB），真机比较延迟后再定；NACK 响应缓冲 4096；② 文件接收内存：以「已收未落盘字节」为准 pause/resume，webrtc-rs 数据通道事件积压也计入，内存有上限；③ 长文件名：按 UTF-8 字节截断（文件名 ≤ 255 字节，扩展名 ≤ 32 字节，给 ` (999)` 留位），普通情况与 filename.js 结果相同（misc-vectors 补用例）；④ 连接中途出错资源释放：HostSession 统一 teardown（Drop 守卫），任一阶段失败都停抓屏、编码、任务、通道、文件；⑤ SCK `queueDepth` 3 → 6（编码在途 + 最新帧槽 + IDR 保留帧会占住缓冲，3 个时 SCK 丢帧） |
+| A4 | 被控端去光标与形状同步（§18.9）；创建 `input` 通道（不排序、`maxRetransmits:0`，与 host.js 同序：ctrl、file、input）并处理 `q` 序号（丢迟到的旧位置）；FakeScreen 默认不画指针（inFrame:false），保留画指针的模式覆盖 inFrame:true 分支 |
+| A5 | 线程核查：注入在「ppdesk-input」线程（已是）；确认 Core 锁不跨 UI 调用持有、主线程对话框回调里不同步等待会话；光标、信令心跳都不依赖主线程；Info.plist 补 `NSLocalNetworkUsageDescription`；README 写 Clash 规则 `PROCESS-NAME,PPDesk`（Windows `PPDesk.exe`）→ DIRECT |
+
+A 段验收：
+- `cargo test`、clippy、CI 全绿；依赖许可检查通过。
+- electron-to-rs 新增断言：收到 `cur-caps inFrame:false`；Electron 控制端被强制「显示本机指针」，CSS cursor 随 FakeScreen 模拟的形状变化；mm 经 `input` 通道到达、`q` 递增、迟到的旧位置被丢弃；滚轮前一条是 ctrl 上的 mm。
+- `PPDESK_FAKE_PANIC` 四种各跑一次：进程不退出，对应会话以正确原因结束，紧接着的新连接正常出画面。
+- 文件：1GB 文件接收期间 RSS 增量 ≤ 32MB；200 字节以上的中文长文件名能落盘；连接 50 次、每次在不同阶段（认证后、建连中、出画面后）强制失败，线程数和 RSS 回到基线（±5MB）。
+- 真机（gwin，Rust 被控端安装到开发目录 `C:\Users\ppadmin\ppdev`，用前查占用）：控制端远程拖动被控端 PP远程 自己窗口的标题栏、点它的按钮，会话不卡死；最小化 PP远程 主窗口后画面、统计、光标照常；被控端光标形状变化在 Electron 控制端上 100ms 内跟随。
+
+**B 段：mac 原生收流、解码、渲染、本地指针、测量钩子**
+
+| 步骤 | 内容 |
+|---|---|
+| B1 | 三个小实验（每个 ≤ 半天，结论写进 §17）：① viewer 窗口里透明 WKWebView 叠在 CAMetalLayer 视图上，事件都到页面、画面可见；② webrtc-rs answerer 与 Chromium offer（Electron 被控端）互通：VP8/H.264 选择、三个数据通道、TWCC、无 RTX 时的普通重传；③ RTP 泵在 12Mbps / 1440p 下不丢包（驱动到轨道队列 256 不溢出）；补测 §18.12 实验 3 |
+| B2 | 新 crate `ppdesk-rtc`（从 ppdesk-host 挪出共享部分）和 `ppdesk-viewer`：包缓冲、组帧、H.264/VP8 解包、可解码判定、NACK/PLI 状态机 —— 纯逻辑，用模拟丢包/乱序/重复/迟到重传的单测覆盖（含 webrtc-rs 打包器生成的包与录下的 Chromium 包） |
+| B3 | ViewerMedia 会话（§18.4）、SessionManager 的 NativeOffer 效果、NativePeer 垫片与 CSS、VT 同步解码、Metal 呈现、几何与 DPI、最小化处理、模式选择与降级（§18.13）、偏好文件 |
+| B4 | libvpx VP8 解码（build.rs、CI 缓存、许可声明进「关于」与 README） |
+| B5 | 统计合成、测量钩子、`harness-native.js`、`latency-rs.mjs`；FakeScreen 时间条码的同机延迟测试进 CI；`PPDESK_FAKE_RTP_LOSS`（接收端按比例随机丢 RTP，测恢复） |
+
+B 段验收：
+- 原生模式下 `rs-to-rs`（H.264）与 `rs-to-electron`（VP8）跑通现有全部断言（认证、画面、键鼠、剪贴板双向、24MB 文件、显示器切换、画质、断开、重连），且没有垫片「未实现」日志；强制解码器初始化失败时自动以 webview 模式重连成功。
+- 同机 FakeScreen 时间条码：原生模式「抓屏 → 上屏」p50 比 webview 模式低（CI 记录两者），解码 p50 ≤ 4ms、提交 → 上屏 p50 ≤ 1 个刷新周期 + 2ms。
+- `PPDESK_FAKE_RTP_LOSS=5`：没有 > 1 秒的冻结，PLI 每分钟 ≤ 10 次，组帧等待 p50 < 5ms；`=20`：画面持续更新（不定格），恢复 ≤ 1 秒。
+- 真机（gwin 被控端 → 用户的 Mac 控制端，跨公网，同一 RTT 状态下三组对比：Electron 控制端、Rust webview 模式、Rust 原生模式，各 60 次）：原生模式鼠标 → 画面 p50 ≤ RTT + 80ms、p90 ≤ RTT + 150ms；
+  RTT ~200ms 有丢包的状态下，原生模式不再出现「多等一个 RTT」（组帧等待 p50 < 10ms），p50 比 Rust webview 模式至少低 RTT 的一半；只显示一个指针、形状跟随；拖窗口、滚网页 ≥ 30fps，冻结次数在统计里可见。
+- 连续 30 分钟原生会话：不掉线，RSS 增长 < 20MB，控制端 CPU（1080p60）记录在 §17。
+
+**C 段：Windows 原生解码渲染 + CI**
+
+| 步骤 | 内容 |
+|---|---|
+| C1 | 小实验（先做，决定方案）：DComp `topmost=FALSE` 视觉 + 透明 WebView2，在 gwin 和 CI 截图验证画面透出、事件仍到页面；不通过就按 §18.16 风险 1 的备选方案重新评估，C 段其余步骤推迟 |
+| C2 | MF H.264 解码（DXVA / 软件、低延迟模式）、D3D11 着色呈现（交换链 waitable、最大延迟 1）、DComp 叠加、WM_SIZE / DPI / 全屏 / 最小化；libvpx 经 vcpkg |
+| C3 | CI：windows-latest 原生模式 e2e（WARP + 软件 MFT）、mac 原生模式 e2e、两平台时间条码延迟冒烟、体积检查（单架构 dmg ≤ 15MB 不变）、依赖许可检查 |
+
+C 段验收：
+- CI 两平台原生模式 e2e 全绿（Rust 被控端 H.264、Electron 被控端 VP8 两种都跑）。
+- gwin 作控制端（无 GPU：软件解码 + WARP）连 Rust 被控端（FakeScreen 探针模式）和 Electron 被控端：画面、键鼠、文件、降级都正常；鼠标 → 画面 p50 ≤ RTT + 80ms；1080p60 控制端 CPU 记录在 §17。
+- Windows N 版行为符合 §18.7（VP8 可用，H.264 降级并提示）——没有真机时用卸载 H.264 MFT 的方式在 CI 模拟能力检测分支。
+
+### 18.16 风险清单
+
+| # | 风险 | 影响 | 应对 |
+|---|---|---|---|
+| 1 | 透明 WebView2 透不出父窗口的 DComp 视觉（H-W1） | Windows 原生画面被 WebView 盖住 | C1 先验证。备选 ①：画面放在 WebView2 上方的子窗口，用 `SetWindowRgn` 挖出工具栏等界面区域（页面报告矩形），画面区的键鼠改原生捕获（§18.10 的可选项提前做）；备选 ②：Windows 暂用 webview 模式（加 field trial），mac 先上原生 |
+| 2 | webrtc-rs 接收侧不够成熟：轨道事件队列 256 满了丢 RTP、与 Chromium offer 的协商细节（extmap、RTX/RED 的拒绝方式）、控制端也不支持 TCP/TLS 中转 | 丢包变多、连不上 | B1 实验；RTP 泵只做转发；溢出计数并 PLI；ICE 失败按 §18.13 用 webview 模式重连；必要时给 webrtc-rs 提 PR 或在 `=` 锁版本下打补丁 |
+| 3 | 不再有 libwebrtc 的平滑、FEC、RTX、成熟的接收端带宽反馈 | 网络抖动时画面「一顿一顿」，高丢包时恢复慢 | 远程桌面以低延迟优先（Parsec 同样不做平滑缓冲）；冻结、追帧、恢复时间都进统计，B5 真机评估；需要时加 FlexFEC（webrtc-rs 有实现）或一个用户可选的「平滑」档（≤ 1 帧缓冲） |
+| 4 | NativePeer 垫片跟不上 viewer.js 的变化 | 原生模式下某个功能失效 | 垫片对未实现属性记日志；CI 原生模式 e2e 断言没有这类日志；同步 main 的 renderer 时必跑 |
+| 5 | 解码器差异：MS H.264 解码器不开低延迟会攒帧；VM 上没有硬件解码；SPS 变化；Chromium 硬件编码器出 High profile | 延迟高或花屏 | 低延迟模式在开始流之前设置并断言「一进一出」；软件退路；SPS 变化重建会话；Main/High 都接受 |
+| 6 | libvpx 三个目标的构建复杂（nasm、MSVC、交叉编译 x86_64 mac） | CI 变慢或失败 | 固定版本 + 缓存；`vp8` 特性可关，关掉时退成只接受 H.264 |
+| 7 | 两种钩子（rVFC 与 Metal presentedHandler）测得的「上屏」不完全等价 | 对比失真 | 同一套 trial 格式与事件派发方式；用外部尺子校准一次（§18.11） |
+| 8 | Tauri / wry 升级改变窗口视图层级，插视图的代码失效 | 原生画面不显示 | 插视图封装在一个函数里、失败即降级；CI e2e 检查呈现帧数 > 0；Tauri 仍 `=` 锁版本 |
+| 9 | mac 上透明 WKWebView 叠在画面上，全屏时拿不到直接扫描输出，可能多一帧合成 | 延迟多约 1 个刷新周期 | B5 实测；必要时做原生捕获后在工具栏收起时隐藏 WebView |
+| 10 | 色彩：VP8 无色彩信息（按 BT.601），H.264 按 VUI；范围（limited/full）弄错会发灰或过饱和 | 画面颜色不对 | 着色器按帧参数转换；单测用色块帧比对误差 ≤ 3 |
+| 11 | 呈现线程等 drawable / 交换链时阻塞 | 呈现变慢 | 解码不等呈现（最新帧槽）；`maximumDrawableCount = 2`、waitable 交换链；超时记日志 |
+| 12 | 原生模式的代理问题：Clash TUN 下 Rust 进程同样会被代理 | RTT 变大、丢包 | 文档写 `PROCESS-NAME,PPDesk` 规则；选中候选对是 198.18.0.0/15（fake-ip）或经 TCP 时在统计栏提示「流量被代理」 |
+| 13 | `panic = "unwind"` 增加体积 | 安装包变大 | 预计 +5–10%，在 14MB 可执行文件预算内；超了再看 `cargo bloat` |
+| 14 | gwin 被多个任务共用、Mac 锁屏时窗口不刷新 | 真机测试结果不可信或卡住 | 测前查占用（本机 measure.mjs / connect-remote、gwin 日志、探针窗口），占用就等；锁屏就等解锁或改用 CI，不误判为代码问题 |

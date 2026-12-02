@@ -1,0 +1,47 @@
+<!doctype html><html><body><canvas id=c></canvas><script>
+async function run(codec, W, H, secs) {
+  const c = document.getElementById('c'); c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  let t0 = performance.now(), n = 0;
+  // 类屏幕画面：白底 + 大量文字 + 一个在动的「窗口」+ 滚动的文字列
+  function draw() {
+    const t = (performance.now() - t0) / 1000; n++;
+    g.fillStyle = '#f3f3f3'; g.fillRect(0, 0, W, H);
+    g.fillStyle = '#222'; g.font = '16px Menlo';
+    const off = Math.floor(t * 120) % 22;
+    for (let y = -off, i = 0; y < H; y += 22, i++) g.fillText('第 ' + (i + Math.floor(t*120/22)) + ' 行  function foo(bar) { return bar * 2 + Math.random(); } // 中文注释 abc ' + i, 10, y);
+    const x = (Math.sin(t) * 0.5 + 0.5) * (W - 640), yy = (Math.cos(t * 0.7) * 0.5 + 0.5) * (H - 420);
+    g.fillStyle = '#fff'; g.fillRect(x, yy, 640, 420); g.strokeStyle = '#08f'; g.lineWidth = 2; g.strokeRect(x, yy, 640, 420);
+    g.fillStyle = '#08f'; g.fillRect(x, yy, 640, 32);
+    g.fillStyle = '#000'; g.fillText('窗口 ' + n, x + 20, yy + 60);
+  }
+  setInterval(draw, 1000 / 60);
+  draw();
+  const stream = c.captureStream(60);
+  const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+  a.onicecandidate = e => e.candidate && b.addIceCandidate(e.candidate);
+  b.onicecandidate = e => e.candidate && a.addIceCandidate(e.candidate);
+  const tr = a.addTransceiver(stream.getVideoTracks()[0], { direction: 'sendonly' });
+  const caps = RTCRtpSender.getCapabilities('video').codecs;
+  const pref = caps.filter(x => x.mimeType.toUpperCase() === 'VIDEO/' + codec.toUpperCase());
+  tr.setCodecPreferences(pref.concat(caps.filter(x => !pref.includes(x))));
+  const p = tr.sender.getParameters(); p.encodings[0].maxBitrate = 5e6; p.encodings[0].maxFramerate = 60;
+  let vid;
+  b.ontrack = e => { vid = document.createElement('video'); vid.muted = true; vid.srcObject = new MediaStream([e.track]); vid.play(); document.body.appendChild(vid); };
+  await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription);
+  await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
+  await tr.sender.setParameters(p).catch(()=>{});
+  await new Promise(r => setTimeout(r, 3000));
+  async function snap() {
+    const o = {};
+    (await a.getStats()).forEach(s => { if (s.type === 'outbound-rtp' && s.kind === 'video') Object.assign(o, { fe: s.framesEncoded, te: s.totalEncodeTime, impl: s.encoderImplementation, bytes: s.bytesSent, w: s.frameWidth, qp: s.qpSum }); });
+    (await b.getStats()).forEach(s => { if (s.type === 'inbound-rtp' && s.kind === 'video') Object.assign(o, { fd: s.framesDecoded, td: s.totalDecodeTime, dimpl: s.decoderImplementation }); });
+    return o;
+  }
+  const s0 = await snap();
+  await new Promise(r => setTimeout(r, secs * 1000));
+  const s1 = await snap();
+  const fe = s1.fe - s0.fe, fd = s1.fd - s0.fd;
+  return { encImpl: s1.impl, decImpl: s1.dimpl, w: s1.w, fps: +(fe / secs).toFixed(1), encMs: +((s1.te - s0.te) * 1000 / fe).toFixed(2), decMs: +((s1.td - s0.td) * 1000 / fd).toFixed(2), kbps: Math.round((s1.bytes - s0.bytes) * 8 / secs / 1000) };
+}
+</script></body></html>

@@ -33,7 +33,7 @@ node tests/electron-to-rs.mjs                            # Electron 控制端连
 cargo run -p ppdesk-media --example probe 3              # 探测本机屏幕录制权限、显示器、真实抓屏 + 编码 3 秒
 node tests/auth-crosscheck.mjs 300                       # 与 auth.js 随机交叉验证
 cargo build --release -p ppdesk --features custom-protocol   # 正式配置的可执行文件
-npx tauri build --bundles dmg                            # 打安装包（M5 完善签名与体积检查）
+npx tauri build --bundles dmg                            # 打安装包（M6 完善签名与体积检查）
 ```
 
 环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）正式包也认；
