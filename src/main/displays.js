@@ -3,6 +3,7 @@
 const { desktopCapturer, screen } = require('electron');
 
 const FAKE = require('./devflags').FAKE_SCREEN;
+const FAKE_COUNT = require('./devflags').FAKE_DISPLAYS || 1;
 const FAKE_DISPLAY = Object.freeze({
   id: 'fake-1',
   name: 'Fake Display',
@@ -14,6 +15,8 @@ const FAKE_DISPLAY = Object.freeze({
 
 // 假屏幕的当前尺寸（PPDESK_FAKE_RESOLUTION 的 mock 改分辨率时会改它，用来测试抓屏自动适配）
 const fakeSize = { width: 1280, height: 720 };
+// PPDESK_FAKE_DISPLAYS=2：副显示器（在主显示器右边），测试切换显示器
+const FAKE_DISPLAY_2 = Object.freeze({ id: 'fake-2', name: 'Fake Display 2', width: 1920, height: 1080, primary: false, sourceId: 'fake' });
 function setFakeSize(width, height) {
   fakeSize.width = width;
   fakeSize.height = height;
@@ -36,7 +39,9 @@ function physicalSize(d) {
  */
 async function getDisplaysOnce() {
   if (FAKE) {
-    return [Object.assign({}, FAKE_DISPLAY, fakeSize, { scaleFactor: 1, bounds: { x: 0, y: 0, width: fakeSize.width, height: fakeSize.height } })];
+    const list = [Object.assign({}, FAKE_DISPLAY, fakeSize, { scaleFactor: 1, bounds: { x: 0, y: 0, width: fakeSize.width, height: fakeSize.height } })];
+    if (FAKE_COUNT === 2) list.push(Object.assign({}, FAKE_DISPLAY_2, { scaleFactor: 1, bounds: { x: fakeSize.width, y: 0, width: 1920, height: 1080 } }));
+    return list;
   }
 
   const all = screen.getAllDisplays();
@@ -83,6 +88,7 @@ async function getDisplaysOnce() {
  */
 function findDisplay(displayId) {
   if (FAKE) {
+    if (FAKE_COUNT === 2 && String(displayId) === 'fake-2') return { id: 'fake-2', bounds: { x: fakeSize.width, y: 0, width: 1920, height: 1080 }, scaleFactor: 1, fake: true };
     return { id: 'fake-1', bounds: { x: 0, y: 0, width: fakeSize.width, height: fakeSize.height }, scaleFactor: 1, fake: true };
   }
   const all = screen.getAllDisplays();

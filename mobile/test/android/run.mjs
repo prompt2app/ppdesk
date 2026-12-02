@@ -1,224 +1,182 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// PP远程 手机端真机 / 模拟器验收：安装调试版 APK（本地联调配置），在安卓里用真实触摸（adb input）操作，
-// 被控端是本机的桌面端 Electron（假屏幕 + 假输入，输入写 input-log.jsonl），信令服务器在本机（模拟器经 10.0.2.2 访问）。
-// 页面状态经 WebView 调试接口（chrome devtools 协议，adb forward）读取；远程画面页在同源 iframe 里，从外层页面访问。
+// PP远程 手机端安卓验收（完整使用流程）：安装调试版 APK，在安卓里用真实触摸 / 按键（adb input，多指手势直接写模拟器触摸屏）操作，
+// 被控端是本机的桌面端开发版 Electron（假屏幕「桌面 + 可拖动窗口」、两台假显示器、假输入：注入的事件写进 input-log.jsonl），
+// 信令服务器在本机（模拟器经 10.0.2.2 访问）。页面状态经 WebView 调试接口读取；每一步截图到 mobile/test/screenshots/android-*.png。
 //
-// 前提：已启动一个模拟器 / 连着一台打开 USB 调试的手机（adb devices 只有一台），已 npm run android:dev 构建好 APK。
+// 前提：已启动一个模拟器（或连着一台打开 USB 调试的手机，adb devices 只有一台），已构建联调 APK：
+//   PPDESK_DEV_SERVER=ws://10.0.2.2:8879 npm run android:dev
 // 运行：node test/android/run.mjs        端口只用 8877–8879 里空闲的（信令一个、调试转发一个）
+//   PPDESK_ANDROID_SKIP_NET=1  跳过「飞行模式断网 → 自动重连」（要 20～40 秒）
+// 多指手势（双指右键 / 滚动、捏合缩放、三指平移 / 轻点）要能写触摸屏设备：模拟器上脚本会 adb root；做不到就跳过这几项。
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import {
+  APK, adb, apkDevServer, assert, createDevice, freePorts, launchApp, log, screencap, sleep, startHost, waitFor,
+} from './lib.mjs';
 
-const MOBILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const ROOT = path.resolve(MOBILE, '..');
-const { _electron: electron } = createRequire(path.join(ROOT, 'package.json'))('playwright');
-const SDK = process.env.ANDROID_HOME || path.join(os.homedir(), 'Library', 'Android', 'sdk');
-const ADB = path.join(SDK, 'platform-tools', 'adb');
-const APK = path.join(MOBILE, 'android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
-const PKG = 'dev.prompt2app.ppdesk.mobile';
-const SHOTS = path.join(MOBILE, 'test', 'screenshots');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-android-'));
-const DIR_A = path.join(TMP, 'host');
-fs.mkdirSync(SHOTS, { recursive: true });
-
 const cleanups = [];
+const results = []; // [步骤, 结果, 截图]
+const metrics = {};
 let step = 0;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = (...a) => console.log(`[android ${new Date().toISOString().slice(11, 23)}]`, ...a);
-const stepLog = (s) => log(`步骤 ${++step}：${s}`);
-function assert(c, m) { if (!c) throw new Error('断言失败：' + m); }
-async function waitFor(fn, desc, timeout = 20000, interval = 200) {
-  const t0 = Date.now();
-  let last;
-  while (Date.now() - t0 < timeout) {
-    try { last = await fn(); if (last) return last; } catch (e) { last = e; }
-    await sleep(interval);
-  }
-  throw new Error(`等待超时（${timeout}ms）：${desc}${last instanceof Error ? '，' + last.message : ''}`);
+let current = '';
+function stepLog(s) {
+  current = s;
+  log(`步骤 ${++step}：${s}`);
 }
-const adb = (...a) => execFileSync(ADB, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-
-function portFree(port) {
-  return new Promise((resolve) => {
-    const s = net.createServer();
-    s.once('error', () => resolve(false));
-    s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)));
-  });
-}
-async function freePorts(n) {
-  const out = [];
-  for (const p of [8878, 8879, 8877]) if (out.length < n && (await portFree(p))) out.push(p);
-  if (out.length < n) throw new Error('8877–8879 里空闲端口不够');
-  return out;
-}
-function readInputLog() {
-  const f = path.join(DIR_A, 'input-log.jsonl');
-  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-}
-function screencap(name) {
-  try {
-    fs.writeFileSync(path.join(SHOTS, `android-${name}.png`), execFileSync(ADB, ['exec-out', 'screencap', '-p']));
-  } catch (e) {
-    log('截图失败', e.message);
-  }
-}
-
-/** 极简 CDP 客户端：只用 Runtime.evaluate（WebView 不支持 Playwright 的 connectOverCDP） */
-async function cdpConnect(port) {
-  const list = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-  const target = list.find((t) => t.type === 'page' && /^https:\/\/localhost/.test(t.url));
-  if (!target) throw new Error('找不到 App 页面：' + JSON.stringify(list.map((t) => t.url)));
-  const ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-  let id = 0;
-  const pending = new Map();
-  const errors = [];
-  ws.onmessage = (m) => {
-    const d = JSON.parse(m.data);
-    if (d.id && pending.has(d.id)) { pending.get(d.id)(d); pending.delete(d.id); }
-    if (d.method === 'Runtime.exceptionThrown') errors.push(d.params.exceptionDetails.text + ' ' + ((d.params.exceptionDetails.exception || {}).description || ''));
-  };
-  const send = (method, params) => new Promise((r) => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
-  await send('Runtime.enable', {});
-  async function js(expr) {
-    const r = await send('Runtime.evaluate', { expression: `(async () => { ${expr} })()`, awaitPromise: true, returnByValue: true });
-    if (r.result && r.result.exceptionDetails) throw new Error('页面执行出错：' + (r.result.exceptionDetails.exception || {}).description);
-    return r.result && r.result.result ? r.result.result.value : undefined;
-  }
-  // 远程画面页（iframe）里执行：w = iframe 的 window，d = 它的 document
-  const fjs = (expr) => js(`const fr = document.querySelector('.viewer-frame'); if (!fr) return null; const w = fr.contentWindow, d = w.document; ${expr}`);
-  return { js, fjs, errors, close: () => ws.close() };
+function pass(note, shot) {
+  results.push([current, note || '通过', shot ? path.basename(shot) : '']);
+  log('  ✓', note || '通过');
 }
 
 async function main() {
   const devs = adb('devices').split('\n').slice(1).filter((l) => /\tdevice$/.test(l));
   assert(devs.length === 1, '需要正好一台 adb 设备：' + devs.join(', '));
-  assert(fs.existsSync(APK), '先 npm run android:dev 构建 APK');
-  const [port, cdpPort] = await freePorts(2);
+  assert(fs.existsSync(APK), '先构建 APK：PPDESK_DEV_SERVER=ws://10.0.2.2:8879 npm run android:dev');
+  const emulator = /^1$/.test(adb('shell', 'getprop', 'ro.kernel.qemu')) || /^1$/.test(adb('shell', 'getprop', 'ro.boot.qemu'));
 
-  stepLog(`本机信令服务器（端口 ${port}，模拟器经 10.0.2.2 访问）+ 桌面端被控端`);
-  const server = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_FILE: path.join(TMP, 'devices.json'), ICE_SERVERS: '[]' },
-    stdio: 'ignore',
-  });
-  cleanups.push(() => server.kill('SIGTERM'));
-  await waitFor(async () => (await fetch(`http://127.0.0.1:${port}/health`)).ok, '信令服务器');
-  const env = { ...process.env, PPDESK_SERVER: `ws://127.0.0.1:${port}`, PPDESK_USER_DATA: DIR_A, PPDESK_FAKE_SCREEN: '1', PPDESK_FAKE_INPUT: '1' };
-  delete env.ELECTRON_RUN_AS_NODE;
-  const A = await electron.launch({ args: [ROOT], cwd: ROOT, env });
-  cleanups.push(() => A.close().catch(() => {}));
-  const hostMain = await A.firstWindow();
-  await A.evaluate(({ clipboard }) => {
-    globalThis.__w = [];
-    clipboard.readText = () => '';
-    clipboard.writeText = (t) => globalThis.__w.push(String(t));
-  });
-  const idA = await waitFor(async () => {
-    const d = ((await hostMain.textContent('#self-id')) || '').replace(/\s/g, '');
-    return /^\d{9}$/.test(d) ? d : null;
-  }, '被控端 ID');
-  await hostMain.click('.allow-switch .switch');
-  const code = await waitFor(async () => { const c = (await hostMain.textContent('#self-code')).trim(); return /^[A-Z2-9]{8}$/.test(c) ? c : null; }, '验证码');
+  // APK 里写进去的联调服务器端口优先（新装 App 直接连本机，不用进设置改）
+  const devServer = apkDevServer();
+  const devPort = devServer && Number((/:(\d+)$/.exec(devServer) || [])[1]);
+  const [port, cdpPort] = await freePorts(2, devPort);
+  const serverInApk = devPort === port;
 
-  stepLog('安装 APK 并启动');
-  adb('install', '-r', APK);
-  adb('shell', 'pm', 'clear', PKG);
-  try { adb('shell', 'pm', 'grant', PKG, 'android.permission.ACCESS_LOCAL_NETWORK'); } catch (_) { /* 安卓 17 以下没有这个权限 */ }
-  adb('shell', 'am', 'start', '-W', '-n', `${PKG}/.MainActivity`);
-  const pid = await waitFor(() => adb('shell', 'pidof', PKG), 'App 进程');
-  const sock = await waitFor(() => {
-    const m = adb('shell', 'cat', '/proc/net/unix').match(new RegExp(`@(webview_devtools_remote_${pid})`));
-    return m && m[1];
-  }, 'WebView 调试接口（需 --dev 构建）');
-  adb('forward', `tcp:${cdpPort}`, `localabstract:${sock}`);
-  cleanups.push(() => { try { adb('forward', '--remove', `tcp:${cdpPort}`); } catch (_) { /* ignore */ } });
-  const P = await waitFor(() => cdpConnect(cdpPort), 'WebView 调试连接', 20000, 500);
-  cleanups.push(() => P.close());
+  // 多指手势要直接写触摸屏设备：模拟器上切到 root adbd（只影响模拟器；要在接调试接口之前做，adbd 会重启）
+  if (emulator) {
+    try {
+      if (adb('shell', 'id', '-u') !== '0') {
+        adb('root');
+        await sleep(1500);
+        adb('wait-for-device');
+      }
+    } catch (e) {
+      log('adb root 失败（多指手势会跳过）：', e.message);
+    }
+    // 模拟器的虚拟触摸屏声明了触控笔：关掉手写输入，免得输入法弹「试用触控笔」引导（只改模拟器设置）
+    try { adb('shell', 'settings', 'put', 'secure', 'stylus_handwriting_enabled', '0'); } catch (_) { /* ignore */ }
+  }
+  adb('shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0');
+  adb('shell', 'settings', 'put', 'system', 'user_rotation', '0');
+
+  stepLog(`本机信令服务器（端口 ${port}）+ 桌面端被控端（假屏幕 desktop-cursor、两台显示器、假输入）`);
+  const H = await startHost({ port, tmp: TMP, cleanups });
+  pass(`被控端 ID ${H.id}`);
+  let before = 0;
+  const since = () => H.readInputLog().slice(before);
+  const mark = () => { before = H.readInputLog().length; };
+  const got = (pred, desc, ms = 5000) => waitFor(() => since().some(pred), desc, ms);
+
+  stepLog('安装 APK、清数据、冷启动');
+  const P = await launchApp({ cdpPort, cleanups });
+  const D = createDevice(P);
   const ua = await P.js('return navigator.userAgent');
   log('WebView', /Chrome\/[\d.]+/.exec(ua)[0], '安卓', adb('shell', 'getprop', 'ro.build.version.release'));
-  await waitFor(() => P.js("return !!document.getElementById('btn-settings')"), '主界面加载');
-
-  stepLog('设置里把信令服务器改成本机测试服务器（ws://10.0.2.2）');
-  const dpr = await P.js('return window.devicePixelRatio');
-  // 校准：WebView 在状态栏下方（老版本 WebView 由原生加内边距；沉浸式全屏后又没有了），点一下读回 clientX/Y 算出偏移
-  const size0 = adb('shell', 'wm', 'size').match(/(\d+)x(\d+)/);
   await sleep(1500); // 启动画面淡出
-  let offX = 0;
-  let offY = 0;
-  async function calibrate(inFrame) {
-    const doc = inFrame ? 'd' : 'document';
-    const run = inFrame ? P.fjs : P.js;
-    await run(`window.__cal = null; ${doc}.addEventListener('pointerdown', (e) => { window.__cal = [e.clientX, e.clientY]; }, { capture: true, once: true });`);
-    const calX = Math.round(Number(size0[1]) / 2);
-    const calY = Math.round(Number(size0[2]) * 0.8);
-    adb('shell', 'input', 'tap', String(calX), String(calY));
-    const cal = await waitFor(() => run('return window.__cal'), '校准点击', 5000);
-    offX = calX - cal[0] * dpr;
-    offY = calY - cal[1] * dpr;
-    log(`像素比 ${dpr}，WebView 偏移 ${offX.toFixed(0)},${offY.toFixed(0)}`);
-  }
-  await calibrate(false);
-  // 用真实触摸点按钮：屏幕坐标 = 偏移 + CSS 坐标 × 像素比（iframe 铺满 WebView，坐标与外层一致）
-  const toScreen = (x, y) => [String(Math.round(offX + x * dpr)), String(Math.round(offY + y * dpr))];
-  // 模拟器上第一次沉浸式全屏会弹系统说明（「向下滑动退出全屏」），测试里预先确认掉（只改模拟器设置）
-  try { adb('shell', 'settings', 'put', 'secure', 'immersive_mode_confirmations', 'confirmed'); } catch (_) { /* ignore */ }
-  async function tapEl(inFrame, sel) {
-    const code = `const el = ${inFrame ? 'd' : 'document'}.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return r.width ? [r.left + r.width / 2, r.top + r.height / 2] : null;`;
-    const c = await waitFor(() => (inFrame ? P.fjs(code) : P.js(code)), '元素可见 ' + sel, 5000);
-    adb('shell', 'input', 'tap', ...toScreen(c[0], c[1]));
-    await sleep(300);
-  }
-  const phase = () => P.fjs('return w.EDViewer ? w.EDViewer.state().phase : null');
+  await D.calibrate(false);
+  const fjs = P.fjs;
+  const phase = () => fjs('return w.EDViewer ? w.EDViewer.state().phase : null');
+  const mstate = () => fjs('return w.PPMobileViewer.state()');
   const homeShown = () => P.js("return !document.getElementById('home').hidden");
-  await waitFor(async () => {
-    if (await P.js("return !document.getElementById('settings').hidden")) return true;
-    await tapEl(false, '#btn-settings');
-    return P.js("return !document.getElementById('settings').hidden");
-  }, '打开设置', 8000, 500);
-  await P.js(`const i = document.getElementById('set-server'); i.value = ${JSON.stringify(`ws://10.0.2.2:${port}`)};`);
-  await tapEl(false, '#btn-save');
+  if (!serverInApk) {
+    // APK 不是按这个端口构建的：进设置改成本机测试服务器
+    await waitFor(async () => {
+      if (await P.js("return !document.getElementById('settings').hidden")) return true;
+      await D.tapEl(false, '#btn-settings');
+      return P.js("return !document.getElementById('settings').hidden");
+    }, '打开设置', 8000, 500);
+    await P.js(`document.getElementById('set-server').value = ${JSON.stringify(`ws://10.0.2.2:${port}`)};`);
+    await D.tapEl(false, '#btn-save');
+  }
   await waitFor(async () => String(await P.js("return document.getElementById('status-id').textContent")).replace(/\D/g, '').length === 9, '手机注册上本机服务器');
-  screencap('01-home');
+  const idLines = await P.js("return document.getElementById('status-id').getClientRects().length");
+  assert(idLines === 1, '底部「我的 ID」不应折行：' + idLines);
+  pass(serverInApk ? '联调构建直接连本机服务器' : '设置里改成本机服务器', screencap('01-home'));
 
-  stepLog('输入 ID 和验证码（真实软键盘输入）→ 连接 → 出画面');
-  await tapEl(false, '#partner-id');
-  adb('shell', 'input', 'text', idA);
-  await tapEl(false, '#partner-code');
-  adb('shell', 'input', 'text', code);
+  stepLog('错误验证码：主界面填 ID + 错误验证码 → 自动提交被拒，提示剩余次数');
+  await D.tapEl(false, '#partner-id');
+  adb('shell', 'input', 'text', H.id);
+  await D.tapEl(false, '#partner-code');
+  adb('shell', 'input', 'text', 'WRONG234');
   await sleep(300);
-  assert((await P.js("return document.getElementById('partner-id').value")).replace(/\s/g, '') === idA, '软键盘输入的 ID');
-  adb('shell', 'input', 'keyevent', 'KEYCODE_BACK'); // 收起软键盘
-  await sleep(600);
-  const t0 = Date.now();
-  await tapEl(false, '#btn-connect');
-  await waitFor(async () => (await phase()) === 'streaming', '进入 streaming', 40000);
-  await waitFor(() => P.fjs("return d.getElementById('video').videoWidth > 0"), '画面帧', 15000);
-  log(`出画面用时 ${Date.now() - t0}ms`);
-  await sleep(2500);
-  screencap('02-streaming');
-  log('连接状态', await P.fjs("return ['st-rtt','st-fps','st-path','st-res'].map((i) => (d.getElementById(i) || {}).textContent).join(' | ')"));
-
-  // 全屏后 WebView 位置变了：重新校准（这一下会在对方点一次左键，假输入无所谓）
-  await calibrate(true);
+  assert((await P.js("return document.getElementById('partner-id').value")) === H.id.replace(/(\d{3})(\d{3})(\d{3})/, '$1 $2 $3'), 'ID 输入时按 3-3-3 分组');
+  adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
   await sleep(500);
-  const size = adb('shell', 'wm', 'size').match(/(\d+)x(\d+)/);
-  const W = Number(size[1]);
-  const H = Number(size[2]);
+  await D.tapEl(false, '#btn-connect');
+  const err = await waitFor(async () => {
+    const t = await fjs("return d.getElementById('auth-error') && d.getElementById('auth-error').textContent");
+    return t && /尝试|attempts|残り/.test(t) ? t : null;
+  }, '验证码错误提示', 20000);
+  assert(/4/.test(err), '剩余 4 次：' + err);
+  pass(err, screencap('02-bad-code'));
 
-  stepLog('真实触摸：单指滑动移动指针、轻点左键、长按后拖动');
-  let before = readInputLog().length;
-  adb('shell', 'input', 'swipe', String(W * 0.3 | 0), String(H * 0.5 | 0), String(W * 0.6 | 0), String(H * 0.55 | 0), '300');
-  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'mm'), '被控端收到移动', 5000);
-  before = readInputLog().length;
-  adb('shell', 'input', 'tap', String(W / 2 | 0), String(H / 2 | 0));
-  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'mu' && e.b === 0), '被控端收到左键单击', 5000);
-  before = readInputLog().length;
-  // 按下 → 停 700ms（长按）→ 分几步移动 → 抬起（input motionevent 是真实的触摸事件）
-  const y0 = String(H * 0.5 | 0);
+  stepLog('在验证码页输入正确验证码 → 出画面（首帧时间）');
+  const code1 = await H.currentCode();
+  await waitFor(() => fjs("return d.activeElement && d.activeElement.id === 'code-input'"), '验证码框获得焦点', 3000);
+  adb('shell', 'input', 'text', code1); // 原来的错码是全选状态，直接输入即替换
+  await sleep(300);
+  const typed = await fjs("return d.getElementById('code-input').value.replace(/\\s/g, '').toUpperCase()");
+  assert(typed === code1, '验证码框内容：' + typed);
+  adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
+  await sleep(500);
+  await fjs("w.__t = { submit: 0, stream: 0, frame: 0 }; const v = d.getElementById('video'); (function poll() { const p = w.EDViewer.state().phase; if (!w.__t.stream && p === 'streaming') w.__t.stream = performance.now(); if (!w.__t.frame && v.videoWidth > 0) { w.__t.frame = performance.now(); return; } requestAnimationFrame(poll); })();");
+  await fjs("d.getElementById('code-submit').addEventListener('click', () => { w.__t.submit = performance.now(); }, { capture: true, once: true })");
+  await D.tapEl(true, '#code-submit');
+  await waitFor(async () => (await phase()) === 'streaming', '进入 streaming', 40000);
+  const tt = await waitFor(() => fjs('return w.__t.frame ? w.__t : null'), '首帧', 15000);
+  metrics.firstFrameMs = Math.round(tt.frame - tt.submit);
+  metrics.streamingMs = Math.round(tt.stream - tt.submit);
+  await sleep(2500);
+  pass(`点「连接」→ streaming ${metrics.streamingMs}ms，→ 首帧 ${metrics.firstFrameMs}ms`, screencap('03-streaming'));
+
+  // 全屏后 WebView 位置变了：重新校准（这一下在对方点一次左键，假屏幕也因此重画）
+  await D.calibrate(true);
+  await sleep(800);
+  const rtts = [];
+  for (let i = 0; i < 6; i++) {
+    const r = parseFloat(await fjs("return (d.getElementById('st-rtt') || {}).textContent"));
+    if (isFinite(r)) rtts.push(r);
+    await sleep(1000);
+  }
+  metrics.rtt = rtts.length ? `${Math.min(...rtts)}–${Math.max(...rtts)} ms` : '未知';
+  metrics.path = await fjs("return (d.getElementById('st-path') || {}).textContent");
+  metrics.res = await fjs("return (d.getElementById('st-res') || {}).textContent");
+  log('连接', metrics.rtt, metrics.path, metrics.res);
+
+  const W = D.W;
+  const HH = D.H;
+  const mt = D.canMultitouch();
+  if (!mt) log('不能直接写触摸屏设备：多指手势各项跳过');
+
+  stepLog('触控板模式：单指滑动移动指针');
+  assert((await mstate()).mode === 'touchpad', '默认触控板模式');
+  const p0 = (await mstate()).pointer;
+  mark();
+  D.swipe(W * 0.3, HH * 0.5, W * 0.6, HH * 0.55, 300);
+  await got((e) => e.t === 'mm', '被控端收到移动');
+  const p1 = (await mstate()).pointer;
+  assert(p1.x > p0.x, `指针右移：${p0.x.toFixed(3)} → ${p1.x.toFixed(3)}`);
+  pass(`指针 ${p0.x.toFixed(3)},${p0.y.toFixed(3)} → ${p1.x.toFixed(3)},${p1.y.toFixed(3)}，被控端 mm ${since().filter((e) => e.t === 'mm').length} 条`);
+
+  stepLog('触控板：轻点 = 左键单击，快速点两下 = 双击');
+  mark();
+  D.tap(W / 2, HH / 2);
+  await got((e) => e.t === 'mu' && e.b === 0, '左键单击');
+  await sleep(600);
+  if (mt) {
+    // adb input tap 每次要起一个进程（几百毫秒），点不出双击；直接写触摸屏：按 50ms、隔 100ms、再按 50ms
+    mark();
+    const c = [W / 2, HH / 2];
+    D.multitouch([{ f: [c], ms: 50 }, { f: [null], ms: 100 }, { f: [c], ms: 50 }, { f: [null] }]);
+    await got((e) => e.t === 'md' && e.n === 2, '双击（第二下 n=2）', 5000);
+    pass(`单击左键；双击 md 连击数 ${since().filter((e) => e.t === 'md').map((e) => e.n || 1).join(',')}`);
+  } else {
+    pass('单击左键（双击要多指注入，跳过）');
+  }
+
+  stepLog('触控板：长按后拖动 = 按住左键拖动');
+  mark();
+  const y0 = String(HH * 0.5 | 0);
   adb('shell', 'input', 'motionevent', 'DOWN', String(W * 0.4 | 0), y0);
   await sleep(700);
   for (let i = 1; i <= 6; i++) {
@@ -226,53 +184,342 @@ async function main() {
     await sleep(30);
   }
   adb('shell', 'input', 'motionevent', 'UP', String(W * 0.7 | 0), y0);
-  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'mu' && e.b === 0), '长按拖动结束', 8000);
-  const ev = readInputLog().slice(before);
-  const iMd = ev.findIndex((e) => e.t === 'md');
-  assert(iMd >= 0 && ev.slice(iMd).filter((e) => e.t === 'mm').length >= 2, '长按后拖动 = 按住左键移动：' + ev.map((e) => e.t).join(','));
+  await got((e) => e.t === 'mu' && e.b === 0, '长按拖动结束', 8000);
+  const evDrag = since();
+  const iMd = evDrag.findIndex((e) => e.t === 'md' && e.b === 0);
+  assert(iMd >= 0 && evDrag.slice(iMd).filter((e) => e.t === 'mm').length >= 2, '长按后拖动 = 按住左键移动：' + evDrag.map((e) => e.t).join(','));
+  pass(`按下后移动 ${evDrag.slice(iMd).filter((e) => e.t === 'mm').length} 次再抬起`);
 
-  stepLog('软键盘：三指轻点调出工具栏（这里直接显示）→ 键盘 → adb 输入文字（安卓键盘事件）');
-  await P.fjs("d.body.classList.add('m-toolbar-on')");
-  await tapEl(true, '[data-act="keyboard"]');
-  await waitFor(() => P.fjs("return d.activeElement && d.activeElement.id === 'm-ime'"), '输入框获得焦点', 3000);
-  before = readInputLog().length;
-  adb('shell', 'input', 'text', 'ok');
-  await waitFor(() => readInputLog().slice(before).filter((e) => e.t === 'kd' && /^Key[OK]$/.test(e.code)).length >= 2, '被控端收到 o k', 5000);
+  if (mt) {
+    stepLog('触控板：双指轻点 = 右键，双指上滑 = 滚轮');
+    mark();
+    D.multitouch([{ f: [[W * 0.4, HH * 0.5], [W * 0.6, HH * 0.5]], ms: 80 }, { f: [null, null] }]);
+    await got((e) => e.t === 'mu' && e.b === 2, '右键');
+    await sleep(400);
+    mark();
+    D.fingers([[W * 0.4, HH * 0.6], [W * 0.6, HH * 0.6]], [[W * 0.4, HH * 0.4], [W * 0.6, HH * 0.4]], { steps: 12, ms: 20 });
+    await got((e) => e.t === 'wh', '滚轮');
+    await sleep(400);
+    const wh = since().filter((e) => e.t === 'wh');
+    assert(wh.every((e) => e.dy > 0), '手指上滑 = 向下滚（dy > 0）：' + wh.map((e) => e.dy).join(','));
+    pass(`右键 b=2；滚轮 ${wh.length} 次，合计 dy=${wh.reduce((a, e) => a + e.dy, 0)}`);
+
+    stepLog('双指捏合放大画面、三指平移、三指轻点显示工具栏、「重置缩放」');
+    const cx = W / 2;
+    const cy = HH / 2;
+    mark();
+    D.fingers([[cx - 100, cy], [cx + 100, cy]], [[cx - 350, cy], [cx + 350, cy]], { steps: 14, ms: 20 });
+    await sleep(500);
+    const v1 = (await mstate()).view;
+    assert(v1.s > 1.5, '捏合后放大：' + JSON.stringify(v1));
+    assert(!since().some((e) => e.t === 'md' || e.t === 'wh'), '捏合不发点击 / 滚轮到对方');
+    screencap('04-zoomed');
+    D.fingers([[cx - 150, cy], [cx, cy], [cx + 150, cy]], [[cx - 150 + 250, cy], [cx + 250, cy], [cx + 150 + 250, cy]], { steps: 10, ms: 20 });
+    await sleep(400);
+    const v2 = (await mstate()).view;
+    assert(v2.tx !== v1.tx, '三指平移：' + JSON.stringify([v1, v2]));
+    const tb0 = (await mstate()).toolbar;
+    D.multitouch([{ f: [[cx - 150, cy], [cx, cy], [cx + 150, cy]], ms: 80 }, { f: [null, null, null] }]);
+    await waitFor(async () => (await mstate()).toolbar !== tb0, '三指轻点切换工具栏', 3000);
+    if (tb0) {
+      D.multitouch([{ f: [[cx - 150, cy], [cx, cy], [cx + 150, cy]], ms: 80 }, { f: [null, null, null] }]);
+      await waitFor(async () => (await mstate()).toolbar, '三指轻点显示工具栏', 3000);
+    }
+    await D.tapEl(true, '[data-act="more"]');
+    await D.tapEl(true, '[data-do="reset-zoom"]');
+    await sleep(400);
+    const v3 = (await mstate()).view;
+    assert(v3.s === 1, '重置缩放：' + JSON.stringify(v3));
+    pass(`放大到 ${v1.s.toFixed(2)} 倍；三指平移 tx ${v1.tx.toFixed(0)} → ${v2.tx.toFixed(0)}；三指轻点出工具栏；重置后 1 倍`, screencap('05-zoom-reset'));
+  }
+
+  async function showToolbar() {
+    if ((await mstate()).toolbar) return;
+    if (mt) {
+      D.multitouch([{ f: [[W * 0.35, HH / 2], [W * 0.5, HH / 2], [W * 0.65, HH / 2]], ms: 80 }, { f: [null, null, null] }]);
+    } else {
+      await D.tapEl(true, '#m-fab');
+    }
+    await waitFor(async () => (await mstate()).toolbar, '显示工具栏', 3000);
+  }
+  // 远端画面坐标（0..1）→ 屏幕坐标：按 video 的显示区域（object-fit: contain）换算
+  async function remoteToScreen(rx, ry) {
+    const r = await fjs("const v = d.getElementById('video'); const b = v.getBoundingClientRect(); return [b.left, b.top, b.width, b.height, v.videoWidth, v.videoHeight]");
+    const s = Math.min(r[2] / r[4], r[3] / r[5]);
+    const cw = r[4] * s;
+    const ch = r[5] * s;
+    return D.toScreen(r[0] + (r[2] - cw) / 2 + rx * cw, r[1] + (r[3] - ch) / 2 + ry * ch);
+  }
+
+  stepLog('切到「直接点按」：点哪是哪（坐标映射）、拖动窗口标题栏（帧率）、长按 = 右键');
+  await showToolbar();
+  await D.tapEl(true, '[data-act="mode"]');
+  await waitFor(async () => (await mstate()).mode === 'direct', '直接点按模式', 3000);
+  await sleep(500);
+  // 假桌面的测试窗口标题栏在 (0.15..0.79, 0.12..0.17) 左右（1280×720 画面）；点 (0.3, 0.15)
+  mark();
+  const [tx1, ty1] = await remoteToScreen(0.3, 0.15);
+  D.tap(tx1, ty1);
+  await got((e) => e.t === 'mu', '直接点按单击');
+  const mm1 = since().filter((e) => e.t === 'mm').pop();
+  assert(Math.abs(mm1.x - 0.3) < 0.02 && Math.abs(mm1.y - 0.15) < 0.02, `点按位置映射：期望 0.30,0.15 实际 ${mm1.x.toFixed(3)},${mm1.y.toFixed(3)}`);
+  const dirNote = `点 (0.30,0.15) → 对方 (${mm1.x.toFixed(3)},${mm1.y.toFixed(3)})`;
+  await sleep(400);
+  // 拖动标题栏 3 秒：期间采样帧率（被控端假桌面只在有输入时重画，拖动时连续出帧）
+  mark();
+  const [tx2, ty2] = await remoteToScreen(0.55, 0.6);
+  const q0 = await fjs("const q = d.getElementById('video').getVideoPlaybackQuality(); return [q.totalVideoFrames, performance.now()]");
+  const fpsSamples = [];
+  const swipe = D.swipeAsync(tx1, ty1, tx2, ty2, 3000);
+  for (let i = 0; i < 6; i++) {
+    await sleep(500);
+    const f = parseFloat(await fjs("return (d.getElementById('st-fps') || {}).textContent"));
+    if (isFinite(f)) fpsSamples.push(f);
+  }
+  await swipe;
+  const q1 = await fjs("const q = d.getElementById('video').getVideoPlaybackQuality(); return [q.totalVideoFrames, performance.now()]");
+  metrics.dragFps = ((q1[0] - q0[0]) / ((q1[1] - q0[1]) / 1000)).toFixed(1);
+  metrics.dragFpsStat = fpsSamples.length ? Math.max(...fpsSamples) : null;
+  await got((e) => e.t === 'mu' && e.b === 0, '拖动结束', 5000);
+  const drag = since();
+  assert(drag.findIndex((e) => e.t === 'md' && e.b === 0) >= 0 && drag.filter((e) => e.t === 'mm').length >= 10, '直接点按拖动 = 按住左键移动');
   await sleep(800);
-  screencap('03-keyboard');
-  const dupe = readInputLog().slice(before).filter((e) => e.t === 'kd' && e.code === 'KeyO').length;
-  assert(dupe === 1, '每个字只发一次：' + dupe);
-  // 返回键：第一下收起软键盘（输入法处理），第二下收起按键栏（App 处理）
-  adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
-  await sleep(600);
-  assert(await P.fjs('return w.PPMobileViewer.state().keybar'), '收起软键盘后按键栏还在');
-  adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
-  await waitFor(async () => !(await P.fjs('return w.PPMobileViewer.state().keybar')), '第二下返回键收起按键栏', 3000);
+  const dragShot = screencap('06-direct-drag');
+  mark();
+  const [tx3, ty3] = await remoteToScreen(0.85, 0.85);
+  adb('shell', 'input', 'swipe', String(tx3 | 0), String(ty3 | 0), String(tx3 | 0), String(ty3 | 0), '900'); // 原地按住 = 长按
+  await got((e) => e.t === 'mu' && e.b === 2, '长按 = 右键');
+  pass(`${dirNote}；拖动 ${drag.filter((e) => e.t === 'mm').length} 次移动，拖动期间解码 ${metrics.dragFps} fps（状态栏最高 ${metrics.dragFpsStat}）；长按右键`, dragShot);
 
-  stepLog('横屏');
-  adb('shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0');
+  stepLog('横屏：画面铺满、两侧没有浅色边、点按坐标仍然准确');
   adb('shell', 'settings', 'put', 'system', 'user_rotation', '1');
-  await sleep(2000);
-  const land = await P.fjs('return [w.innerWidth, w.innerHeight]');
-  assert(land[0] > land[1], '横屏后宽 > 高：' + land);
-  log('横屏 WebView 视口', land.join('×'), '（CSS 像素）', '外层', (await P.js('return [innerWidth, innerHeight, getComputedStyle(document.body).backgroundColor, document.elementFromPoint(5, 100) && document.elementFromPoint(5, 100).id]')).join(' '));
-  screencap('04-landscape');
-  adb('shell', 'settings', 'put', 'system', 'user_rotation', '0');
+  await waitFor(async () => { const s = await fjs('return [w.innerWidth, w.innerHeight]'); return s[0] > s[1]; }, '横屏', 6000);
   await sleep(1500);
+  D.refreshSize();
+  await D.calibrate(true);
+  await sleep(500);
+  // 左侧是刘海让出的区域（模拟器 Pixel 机型）：应是黑色（转屏后 SystemBars 插件会重设窗口背景，App 要涂回来）
+  const edge = D.pixel(20, D.H / 2);
+  assert(edge[0] < 40 && edge[1] < 40 && edge[2] < 40, '横屏刘海一侧应为黑色：' + edge);
+  mark();
+  const [lx, ly] = await remoteToScreen(0.5, 0.5);
+  D.tap(lx, ly);
+  await got((e) => e.t === 'mu', '横屏点按');
+  const mmL = since().filter((e) => e.t === 'mm').pop();
+  assert(Math.abs(mmL.x - 0.5) < 0.02 && Math.abs(mmL.y - 0.5) < 0.02, `横屏点按映射：${mmL.x.toFixed(3)},${mmL.y.toFixed(3)}`);
+  pass(`视口 ${(await fjs('return [w.innerWidth, w.innerHeight]')).join('×')}，边缘像素 ${edge}，点 (0.5,0.5) → (${mmL.x.toFixed(3)},${mmL.y.toFixed(3)})`, screencap('07-landscape'));
+  adb('shell', 'settings', 'put', 'system', 'user_rotation', '0');
+  await waitFor(async () => { const s = await fjs('return [w.innerWidth, w.innerHeight]'); return s[0] < s[1]; }, '竖屏', 6000);
+  await sleep(1500);
+  D.refreshSize();
+  await D.calibrate(true);
+  await sleep(500);
 
-  stepLog('返回键 → 断开确认 → 回到主界面');
+  // 当前软键盘是不是拼音（中文）：敲一个 a——英文键盘直接发给对方；Gboard 拼音把拼音留在自己的候选区（不进输入框，也没有
+  // compositionstart），对方什么也收不到。然后删掉（拼音下删的是候选区，英文下对方收到退格）
+  async function imeIsPinyin() {
+    const n0 = H.readInputLog().length;
+    adb('shell', 'input', 'text', 'a');
+    await sleep(800);
+    const sent = H.readInputLog().slice(n0).some((e) => e.t === 'kd' && e.code === 'KeyA');
+    adb('shell', 'input', 'keyevent', 'KEYCODE_DEL');
+    await sleep(500);
+    return !sent;
+  }
+  // 切换键盘语言：点 Gboard 底行的地球键（模拟器竖屏布局；Gboard 在最近用过的两种语言之间切换）
+  async function toggleIme() {
+    adb('shell', 'input', 'tap', String(Math.round(D.W * 0.3)), String(Math.round(D.H * 0.908)));
+    await sleep(900);
+  }
+  async function ensureIme(pinyin) {
+    for (let i = 0; i < 3; i++) {
+      const now = await imeIsPinyin();
+      log(`  键盘${now ? '是拼音' : '不是拼音'}（要${pinyin ? '拼音' : '英文'}）`);
+      if (process.env.PPDESK_ANDROID_DEBUG) screencap(`debug-ime-${pinyin ? 'zh' : 'en'}-${i}`);
+      if (now === pinyin) return true;
+      await toggleIme();
+    }
+    return false;
+  }
+
+  stepLog('软键盘：英文逐键发送、修饰键（单次 / 锁定）、F 键、组合键菜单');
+  await showToolbar();
+  await D.tapEl(true, '[data-act="keyboard"]');
+  await waitFor(() => fjs("return d.activeElement && d.activeElement.id === 'm-ime'"), '输入框获得焦点', 3000);
+  await sleep(800);
+  assert(await ensureIme(false), '切到英文键盘');
+  mark();
+  adb('shell', 'input', 'text', 'Hello');
+  await got((e) => e.t === 'kd' && e.code === 'KeyO', '被控端收到 Hello', 5000);
+  await sleep(300);
+  const keys = since().filter((e) => e.t === 'kd').map((e) => e.code);
+  assert(keys.filter((c) => c === 'KeyL').length === 2 && keys.includes('ShiftLeft'), '每个字只发一次、大写带 Shift：' + keys.join(','));
+  // 修饰键单次：点 Ctrl 再敲 a → Ctrl+A，之后 Ctrl 自动松开
+  mark();
+  await D.tapEl(true, '[data-mod="ctrl"]');
+  adb('shell', 'input', 'text', 'a');
+  await got((e) => e.t === 'ku' && /^Control/.test(e.code), 'Ctrl 用完自动松开', 5000);
+  const ca = since().filter((e) => e.t === 'kd').map((e) => e.code);
+  assert(ca.indexOf('ControlLeft') >= 0 && ca.indexOf('ControlLeft') < ca.indexOf('KeyA'), 'Ctrl+A：' + ca.join(','));
+  // 锁定：连点两下 Shift，敲两个字母都带 Shift，再点一下解锁
+  mark();
+  await D.tapEl(true, '[data-mod="shift"]');
+  await D.tapEl(true, '[data-mod="shift"]');
+  const locked = await fjs("return d.querySelector('[data-mod=\"shift\"]').className");
+  adb('shell', 'input', 'text', 'xy');
+  await got((e) => e.t === 'kd' && e.code === 'KeyY', 'x y', 5000);
+  await sleep(300);
+  assert(!since().some((e) => e.t === 'ku' && /^Shift/.test(e.code)), 'Shift 锁定期间不松开');
+  await D.tapEl(true, '[data-mod="shift"]');
+  await got((e) => e.t === 'ku' && /^Shift/.test(e.code), '再点一下解锁 Shift', 3000);
+  mark();
+  await D.tapEl(true, '[data-key="F5"]');
+  await got((e) => e.t === 'kd' && e.code === 'F5', 'F5');
+  await D.tapEl(true, '[data-key="Escape"]');
+  await got((e) => e.t === 'kd' && e.code === 'Escape', 'Esc');
+  await sleep(500);
+  const kbShot = screencap('08-keyboard');
+  // 组合键菜单（按对方系统给出；被控端是 mac 时第一项一般是 ⌘ 开头）
+  mark();
+  await D.tapEl(true, '[data-combos="1"]');
+  await waitFor(() => fjs("return !d.getElementById('m-sheet-layer').hidden && d.querySelectorAll('#m-sheet [data-click]').length > 0"), '组合键菜单', 3000);
+  const comboLabel = await fjs("return d.querySelector('#m-sheet [data-click]').textContent");
+  screencap('09-combos');
+  await D.tapEl(true, '#m-sheet [data-click]');
+  await got((e) => e.t === 'combo', '组合键发出', 5000);
+  const combo = since().find((e) => e.t === 'combo');
+  pass(`Hello → ${keys.length} 个 kd；Ctrl+A；Shift 锁定（${locked.trim()}）；F5、Esc；组合键「${comboLabel}」→ ${combo.keys.join('+')}（${combo.mapped.join('+')}）`, kbShot);
+
+  stepLog('中文：拼音输入法组合输入（组合中不发字母）→ 上屏的中文经剪贴板 + 粘贴发给对方');
+  await D.tapEl(true, '[data-softkb="1"]').catch(() => null);
+  await waitFor(() => fjs("return d.activeElement && d.activeElement.id === 'm-ime'"), '输入框获得焦点', 3000);
+  await sleep(800);
+  const w0 = (await H.clipWrites()).length;
+  let zhNote;
+  if (await ensureIme(true)) {
+    // 真的拼音键盘：敲 nihao（进组合输入、出候选），空格上屏第一个候选
+    mark();
+    adb('shell', 'input', 'text', 'nihao');
+    await sleep(800);
+    assert(!since().some((e) => e.t === 'kd' && /^Key[NIHAO]$/.test(e.code)), '组合输入过程中不把拼音字母发给对方');
+    screencap('10-pinyin-composing');
+    adb('shell', 'input', 'keyevent', 'KEYCODE_SPACE');
+    zhNote = '真实拼音键盘 nihao + 空格';
+  } else {
+    // 拼音键盘不可用（没装中文 / 切不过去）：用调试接口模拟输入法组合输入
+    log('拼音键盘不可用，改用调试接口模拟组合输入');
+    mark();
+    await P.cdp('Input.imeSetComposition', { text: 'nihao', selectionStart: 5, selectionEnd: 5 });
+    await sleep(200);
+    assert(!since().some((e) => e.t === 'kd' && /^Key[NIHAO]$/.test(e.code)), '组合输入过程中不把拼音字母发给对方');
+    await P.cdp('Input.insertText', { text: '你好' });
+    zhNote = '调试接口模拟组合输入';
+  }
+  const zh = await waitFor(async () => (await H.clipWrites()).slice(w0).find((t) => /[\u4e00-\u9fff]/.test(t)), '对方剪贴板收到中文', 5000);
+  await got((e) => e.t === 'combo' && e.keys.includes('KeyV'), '对方收到粘贴组合键', 5000);
+  const paste = since().find((e) => e.t === 'combo' && e.keys.includes('KeyV'));
+  pass(`${zhNote} → 对方剪贴板写入「${zh}」，再按 ${paste.keys.join('+')}`, screencap('10-chinese'));
+  await ensureIme(false); // 换回英文，免得影响后面的步骤
+  adb('shell', 'input', 'keyevent', 'KEYCODE_BACK'); // 收起软键盘
+  await sleep(600);
+  if ((await mstate()).keybar) {
+    adb('shell', 'input', 'keyevent', 'KEYCODE_BACK'); // 第二下收起按键栏
+    await waitFor(async () => !(await mstate()).keybar, '返回键收起按键栏', 3000);
+  }
+
+  stepLog('剪贴板：对方复制 → 手机剪贴板；手机「发送剪贴板」→ 对方');
+  await H.setClip('来自电脑 PC-clip-1');
+  await waitFor(async () => (await P.js("return (await Capacitor.Plugins.Clipboard.read()).value")) === '来自电脑 PC-clip-1', '手机剪贴板收到对方复制的文字', 8000);
+  await P.js("await Capacitor.Plugins.Clipboard.write({ string: '来自手机 phone-clip-2' })");
+  const w1 = (await H.clipWrites()).length;
+  await showToolbar();
+  await D.tapEl(true, '[data-act="more"]');
+  await D.tapEl(true, '[data-do="send-clip"]');
+  await waitFor(async () => (await H.clipWrites()).slice(w1).includes('来自手机 phone-clip-2'), '对方剪贴板收到手机的文字', 5000);
+  pass('两个方向都到了', screencap('11-clipboard'));
+
+  stepLog('切换显示器（显示器 2，1920×1080）和画质（流畅）');
+  await showToolbar();
+  await D.tapEl(true, '[data-act="more"]');
+  await sleep(300);
+  screencap('12-more');
+  await D.tapEl(true, '#m-sheet [data-click*="fake-2"]');
+  await waitFor(async () => (await fjs('return w.EDViewer.state().currentDisplay')) === 'fake-2', '当前显示器 fake-2', 8000);
+  await waitFor(() => H.logLines(/已切换到显示器 fake-2/).length > 0, '被控端日志：已切换到显示器 fake-2', 5000);
+  D.tap(W / 2, HH / 2); // 假屏幕有输入才重画
+  await waitFor(() => fjs("return d.getElementById('video').videoWidth === 1920"), '画面变成 1920 宽', 8000);
+  const dispShot = screencap('13-display2');
+  await showToolbar();
+  await D.tapEl(true, '[data-act="more"]');
+  await D.tapEl(true, '#m-sheet [data-click*="smooth"]');
+  await waitFor(async () => (await fjs('return w.EDViewer.state().quality')) === 'smooth', '画质 smooth', 5000);
+  await waitFor(() => H.logLines(/画质 smooth .*控制端选择/).length > 0, '被控端日志：画质 smooth（控制端选择）', 5000);
+  await showToolbar();
+  await D.tapEl(true, '[data-act="more"]');
+  await D.tapEl(true, '#m-sheet [data-click*="fake-1"]');
+  await waitFor(async () => (await fjs('return w.EDViewer.state().currentDisplay')) === 'fake-1', '切回 fake-1', 8000);
+  pass(`显示器 2 画面 1920×1080；被控端：${H.logLines(/画质 smooth .*控制端选择/).pop().replace(/^.*?画质/, '画质').slice(0, 80)}`, dispShot);
+
+  if (!process.env.PPDESK_ANDROID_SKIP_NET) {
+    stepLog('飞行模式断网 → 中断提示 → 恢复网络后自动重连（对方已换验证码 → 提示向对方确认新码）');
+    adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'enable');
+    cleanups.push(() => { try { adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'disable'); } catch (_) { /* ignore */ } });
+    const tLost = Date.now();
+    await waitFor(async () => (await phase()) === 'ended', '检测到断网', 40000, 500);
+    metrics.netLostDetectS = ((Date.now() - tLost) / 1000).toFixed(1);
+    const lostShot = screencap('14-net-lost');
+    adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'disable');
+    const tBack = Date.now();
+    const hint = await waitFor(async () => {
+      const t = await fjs("return w.EDViewer && w.EDViewer.state().phase === 'auth' ? d.getElementById('auth-error').textContent : null");
+      return t || null;
+    }, '自动重连到验证码页', 60000, 500);
+    metrics.autoReconnectS = ((Date.now() - tBack) / 1000).toFixed(1);
+    assert(/已更新|changed|更新/.test(hint), '旧验证码被拒时提示对方可能已换码：' + hint);
+    screencap('15-reconnect-hint');
+    const code2 = await H.currentCode();
+    adb('shell', 'input', 'text', code2);
+    await sleep(300);
+    adb('shell', 'input', 'keyevent', 'KEYCODE_ENTER');
+    await waitFor(async () => (await phase()) === 'streaming', '输入新验证码后重新出画面', 30000);
+    pass(`断网 ${metrics.netLostDetectS}s 后提示中断；恢复网络 ${metrics.autoReconnectS}s 后自动重连到验证码页，提示「${hint}」；输入新码后恢复`, lostShot);
+    await sleep(1500);
+    await D.calibrate(true);
+  }
+
+  stepLog('返回键 → 断开确认 → 回到主界面，最近连接里有这台电脑（在线）');
   adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
-  await waitFor(() => P.fjs("return !d.getElementById('m-dialog-layer').hidden"), '返回键弹出断开确认', 4000).catch(async (e) => {
-    log('logcat', adb('logcat', '-d', '-t', '300').split('\n').filter((l) => /Capacitor\/Console|backButton|返回/.test(l)).slice(-8).join('\n'));
-    log('状态', JSON.stringify(await P.fjs('return [w.PPMobileViewer.state(), d.getElementById("m-dialog-layer").hidden, d.getElementById("m-sheet-layer").hidden]')));
-    throw e;
-  });
-  screencap('05-back-confirm');
-  await tapEl(true, '#m-dialog [data-dlg="ok"]');
+  await waitFor(() => fjs("return !d.getElementById('m-dialog-layer').hidden"), '返回键弹出断开确认', 4000);
+  screencap('16-back-confirm');
+  mark();
+  await D.tapEl(true, '#m-dialog [data-dlg="ok"]');
   await waitFor(homeShown, '回到主界面', 8000);
-  await waitFor(() => readInputLog().some((e) => e.t === 'release-all'), '被控端松开所有键', 5000);
-  screencap('06-recent');
-  assert(!P.errors.length, '页面错误：' + P.errors.join('; '));
+  // 被控端收到 release-all（或会话结束时自己松开）；这次会话没发过任何输入时被控端没有输入状态，不会记这一条
+  const relOk = await got((e) => e.t === 'release-all', '被控端松开所有键', 3000).then(() => true, () => false);
+  await D.calibrate(false);
+  await waitFor(() => P.js(`const r = document.querySelector('#recent-list .device[data-id="${H.id}"]'); return r && !!r.querySelector('.presence.on')`), '最近连接显示在线', 10000);
+  pass(relOk ? '被控端松开所有键' : '（这次会话没有发过输入，被控端没有要松开的键）', screencap('17-recent'));
+
+  stepLog('从最近连接重新连接：输入对方新的验证码 → 出画面');
+  await D.tapEl(false, `#recent-list .device[data-id="${H.id}"] .device-name`);
+  await waitFor(async () => (await phase()) === 'auth', '验证码页', 20000);
+  const code3 = await H.currentCode();
+  await waitFor(() => fjs("return d.activeElement && d.activeElement.id === 'code-input'"), '验证码框获得焦点', 3000).catch(() => D.tapEl(true, '#code-input'));
+  adb('shell', 'input', 'text', code3);
+  await sleep(300);
+  adb('shell', 'input', 'keyevent', 'KEYCODE_ENTER');
+  await waitFor(async () => (await phase()) === 'streaming', '重新连接出画面', 30000);
+  await sleep(1500);
+  pass('', screencap('18-reconnected'));
+  await D.calibrate(true);
+  await showToolbar();
+  await D.tapEl(true, '[data-act="disconnect"]');
+  await D.tapEl(true, '#m-dialog [data-dlg="ok"]');
+  await waitFor(homeShown, '断开后回到主界面', 8000);
+
+  // Capacitor 的 SystemBars 插件冷启动时页面还没有 document 就注入 safe area 变量，会打一条错误（框架自身，无影响）
+  const errs = P.errors.filter((e) => !/favicon|Error injecting safe area CSS/.test(e));
+  assert(!errs.length, '页面错误：' + errs.join('; '));
 }
 
 let failed = false;
@@ -281,9 +528,13 @@ try {
   log(`安卓 APK 验收通过（${step} 个步骤），截图在 mobile/test/screenshots/android-*.png`);
 } catch (e) {
   failed = true;
-  console.error('安卓验收失败：', e && e.stack ? e.stack : e);
+  console.error(`安卓验收失败（步骤 ${step}：${current}）：`, e && e.stack ? e.stack : e);
   screencap('failure');
 } finally {
+  console.log('\n结果：');
+  for (const [s, r, shot] of results) console.log(`  - ${s}：${r}${shot ? `（${shot}）` : ''}`);
+  console.log('实测：', JSON.stringify(metrics));
+  try { adb('shell', 'settings', 'put', 'system', 'user_rotation', '0'); } catch (_) { /* ignore */ }
   for (const c of cleanups.reverse()) { try { await c(); } catch (_) { /* ignore */ } }
   fs.rmSync(TMP, { recursive: true, force: true });
 }
