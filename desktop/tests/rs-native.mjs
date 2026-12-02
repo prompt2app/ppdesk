@@ -27,7 +27,8 @@ const EXE = process.env.PPDESK_EXE || path.join(DESKTOP, 'target', 'debug', proc
 const HOST_DL = path.join(TMP, 'host-downloads');
 // macOS CI 虚拟机上 VideoToolbox 编码只有约 10fps
 const MIN_FPS = Number(process.env.E2E_MIN_FPS || 20);
-const BENIGN_ERROR = /sendto|Network is unreachable|No route to host|Can't assign requested address|Host is down/i;
+// mDNS Query timed out：WebView 播放时 WKWebView 给出 .local 候选，被控端解析不到（不影响直连候选）
+const BENIGN_ERROR = /sendto|Network is unreachable|No route to host|Can't assign requested address|Host is down|mDNS Query \d+ timed out/i;
 
 const cleanups = [];
 const errors = [];

@@ -600,7 +600,8 @@ jobs:
 | M3-A：mac 光标形状 | 13 种标准光标 + macOS 15 起 24 个窗口边框调整光标按热点 / 尺寸 / 图像摘要比对；箭头与「禁止」同尺寸同热点靠图像区分；没有 NSApplication 的进程取不到（单测里不同步形状） | M5 Max，macOS 27 | `examples/cursor.rs` |
 | M3-B：原生控制端回环（同进程） | 抓屏 → 上屏 中位约 10ms（NullPresenter，不含合成）；VT 解码 1280×720 平均约 2ms；建立原生会话约 130ms | Rust 被控端测试画面 ↔ 原生控制端，debug | `ppdesk-viewer/tests/loopback.rs` |
 | M3-B：被控端出口丢包下的恢复 | 5%：缺 15 包全部经 NACK 补回、放弃 0、冻结 0；20%：缺 72 包补回 69、放弃 3 次（PLI）、冻结 1 次 | 同上，`fake_net_loss` | 同上 |
-| M3-B：原生 vs WebView 播放延迟（GUI） | 见 CI interop-mac「原生控制端延迟对比」步骤摘要；本机测时 Mac 锁屏（窗口不上屏）未取得 | 同一测试画面 1280×720，同机 | `tests/rs-native.mjs` |
+| M3-B：原生 vs WebView 播放延迟（GUI） | 抓屏 → 显示：原生 p50 22ms / p95 57ms（42 帧；首包 14、组帧 0、解码 3、提交 → 完成 2）；WebView 播放（rVFC）p50 45ms / p95 56ms（90 帧）；原生在被控端出口丢包 5% 时 p50 20ms / p95 45ms | macos-latest 虚拟机，同机，测试画面 1280×720 约 10fps，debug + dev-flags；本机测时 Mac 锁屏未取得 | `tests/rs-native.mjs`（CI interop-mac） |
+| M3-B：CI 虚拟机上的 Metal 呈现 | `presentedTime` 恒为 0，presentedHandler 晚到约 1s 且之后不再回调；整屏截图确认画面层在透明 WebView 下正常显示 | macos-latest | 这类机器改用命令缓冲完成时刻作「上屏」时刻（比真正上屏早不到一个刷新周期），真机仍用 presentedTime |
 
 ## 18. M3 原生收流与显示（控制端）
 
