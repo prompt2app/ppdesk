@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# 手机端（mobile/，Capacitor 安卓）：单元测试 + 三语检查 + 构建调试版 APK（作为构建产物上传）。
-# 只在手机端代码或它打包的共享代码（viewer / rtc-common / auth / signaling）变化时运行。
+# 手机端（mobile/，Capacitor 安卓）：单元测试 + 三语检查 + 构建调试版 APK（作为构建产物上传）；
+# 浏览器端到端（真实 viewer 页面 + 桌面端 Electron 假屏幕被控端 + 无界面 Chromium 模拟手机）与中间人构造安全用例。
+# 只在手机端代码、它打包的共享代码（viewer / rtc-common / auth / signaling）或端到端用到的被控端 / 服务器变化时运行。
 name: 手机端
 
 on:
@@ -14,6 +15,9 @@ on:
       - 'src/main/signaling.js'
       - 'test/unit/auth.test.js'
       - 'test/unit/sdp-guard.test.js'
+      - 'src/main/**'
+      - 'src/renderer/host/**'
+      - 'server/**'
       - '.github/workflows/mobile.yml'
   pull_request:
     paths:
@@ -25,6 +29,9 @@ on:
       - 'src/main/signaling.js'
       - 'test/unit/auth.test.js'
       - 'test/unit/sdp-guard.test.js'
+      - 'src/main/**'
+      - 'src/renderer/host/**'
+      - 'server/**'
       - '.github/workflows/mobile.yml'
   workflow_dispatch:
 
@@ -83,3 +90,46 @@ jobs:
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+  e2e:
+    name: 端到端 + 安全用例
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # GitHub 的 Linux 机器上 Electron 的 SUID 沙箱没配置，测试里不用沙箱
+      ELECTRON_DISABLE_SANDBOX: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+            mobile/package-lock.json
+
+      - name: 安装依赖（桌面端 Electron / playwright、信令服务器、手机端）
+        run: |
+          npm ci
+          npm ci --prefix server
+          npm ci --prefix mobile
+
+      - name: 安装无界面 Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: 安全用例：手机端打包的 auth.js 拒绝 400+ 种中间人 SDP 构造
+        run: xvfb-run -a npm --prefix mobile run test:security
+
+      - name: 浏览器端到端（共享 viewer 页面结构 / 文案 / 输入事件序列）
+        run: xvfb-run -a npm --prefix mobile run e2e
+
+      - name: 上传截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppdesk-mobile-e2e-screenshots
+          path: mobile/test/screenshots/
+          if-no-files-found: ignore
+          retention-days: 7

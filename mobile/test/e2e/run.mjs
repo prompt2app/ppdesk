@@ -492,13 +492,27 @@ async function main() {
   void clipAt;
   evs = readInputLog().slice(before).filter((e) => e.t === 'kd' || e.t === 'ku');
   assert(!evs.some((e) => /^Key[NIHAO]$/.test(e.code)), '拼音过程不应发给对方');
+  // 中文上屏后马上按回车：回车必须排在粘贴之后到达对方（粘贴要等 PASTE_DELAY_MS）
+  before = readInputLog().length;
+  await f.evaluate(() => {
+    const ime = document.getElementById('m-ime');
+    ime.dispatchEvent(new CompositionEvent('compositionstart', { data: '', bubbles: true }));
+    ime.value = '世界';
+    ime.dispatchEvent(new CompositionEvent('compositionend', { data: '世界', bubbles: true }));
+    document.querySelector('#m-keybar [data-key="Enter"]').click();
+  });
+  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'ku' && e.code === 'Enter'), '回车到达', 3000);
+  evs = readInputLog().slice(before).filter((e) => e.t === 'combo' || (e.t === 'kd' && e.code === 'Enter'));
+  assert(evs.map((e) => e.t).join(',') === 'combo,kd', '先粘贴「世界」再回车：' + JSON.stringify(evs));
 
   stepLog('键盘：修饰键点一次只对下一个键生效（Ctrl + C），点两次锁定');
   before = readInputLog().length;
   await f.click('[data-mod="ctrl"]');
   assert(await f.evaluate(() => document.querySelector('[data-mod="ctrl"]').classList.contains('once')), 'Ctrl 处于一次性状态');
+  // 修饰键按着时软键盘换到密码框：拼音键盘在密码框里不进组合态，敲 c 立刻是 Ctrl+C
+  assert(await f.evaluate(() => document.activeElement.id === 'm-ime-raw' && document.activeElement.type === 'password'), 'Ctrl 按着时输入焦点在密码框');
   await f.evaluate(() => {
-    const ime = document.getElementById('m-ime');
+    const ime = document.activeElement;
     ime.value = 'c';
     ime.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: 'c', bubbles: true }));
   });
@@ -506,6 +520,21 @@ async function main() {
   evs = readInputLog().slice(before).filter((e) => e.t === 'kd' || e.t === 'ku').map((e) => e.t + ':' + e.code);
   assert(evs.join(',') === 'kd:ControlLeft,kd:KeyC,ku:KeyC,ku:ControlLeft', 'Ctrl+C 顺序：' + evs.join(','));
   assert(await f.evaluate(() => document.querySelector('[data-mod="ctrl"]').classList.contains('off')), 'Ctrl 恢复未按下');
+  assert(await f.evaluate(() => document.activeElement.id === 'm-ime'), 'Ctrl 松开后输入焦点回到普通输入框（可输入中文）');
+  // 修饰键按着时输入法上屏了汉字（组合不出按键）：不消耗 Ctrl，提示用户
+  before = readInputLog().length;
+  await f.click('[data-mod="ctrl"]');
+  await f.evaluate(() => {
+    const ime = document.activeElement;
+    ime.dispatchEvent(new CompositionEvent('compositionstart', { data: '', bubbles: true }));
+    ime.dispatchEvent(new CompositionEvent('compositionend', { data: '啊', bubbles: true }));
+  });
+  await sleep(200);
+  assert(await f.evaluate(() => document.querySelector('[data-mod="ctrl"]').classList.contains('once')), '上屏汉字不消耗一次性的 Ctrl');
+  await f.click('[data-mod="ctrl"]');
+  await f.click('[data-mod="ctrl"]');
+  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'ku' && e.code === 'ControlLeft'), 'Ctrl 松开', 3000);
+  assert(!(await A.app.evaluate(() => globalThis.__e2eWrites.includes('啊'))), '组合键状态下不粘贴汉字');
   before = readInputLog().length;
   await f.click('[data-mod="shift"]');
   await f.click('[data-mod="shift"]');
@@ -527,6 +556,24 @@ async function main() {
   await sleep(200);
   evs = readInputLog().slice(before).filter((e) => e.t === 'kd').map((e) => e.code);
   assert(evs.join(',') === 'Escape,F5,KeyQ', '按键：' + evs.join(','));
+
+  stepLog('外接实体键盘 + 按键栏 Ctrl（一次性）：按完 C 自动松开 Ctrl；窗口失焦（下拉通知栏等）时按键栏的锁定也跟着清掉');
+  before = readInputLog().length;
+  await f.click('[data-mod="ctrl"]');
+  await P.page.keyboard.press('KeyC');
+  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'ku' && e.code === 'ControlLeft'), '实体键用完松开 Ctrl', 3000);
+  evs = readInputLog().slice(before).filter((e) => e.t === 'kd' || e.t === 'ku').map((e) => e.t + ':' + e.code);
+  assert(evs.join(',') === 'kd:ControlLeft,kd:KeyC,ku:KeyC,ku:ControlLeft', '实体键 Ctrl+C：' + evs.join(','));
+  assert(await f.evaluate(() => document.querySelector('[data-mod="ctrl"]').classList.contains('off')), '按键栏 Ctrl 熄灭');
+  await f.click('[data-mod="ctrl"]');
+  await f.click('[data-mod="ctrl"]');
+  assert(await f.evaluate(() => document.querySelector('[data-mod="ctrl"]').classList.contains('lock')), 'Ctrl 锁定');
+  before = readInputLog().length;
+  await f.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'release-all'), '失焦 → release-all', 3000);
+  assert(await f.evaluate(() => document.querySelector('[data-mod="ctrl"]').classList.contains('off')), '失焦后按键栏的 Ctrl 锁定也清掉');
+  assert((await mstate(f)).mods.ctrl === 'off', '本地修饰键状态清掉');
+  await f.focus('#m-ime');
 
   stepLog('组合键菜单：按对方系统列出，点一个发 combo（ctrl 通道）');
   before = readInputLog().length;
@@ -576,6 +623,18 @@ async function main() {
   await f.click('[data-act="mode"]');
   assert((await mstate(f)).mode === 'touchpad', '切回触控板');
 
+  stepLog('切到后台：暂停画面、请对方降到最低画质档；回到前台恢复原档位');
+  t0 = Date.now();
+  await f.evaluate(() => window.PPMobileViewer.background(true));
+  await waitFor(async () => (await sentSince(f, t0)).some((x) => x.ch === 'ctrl' && x.m.t === 'quality' && x.m.level === 'smooth'), '后台：请对方降到流畅档', 2000);
+  assert(await f.evaluate(() => document.getElementById('video').paused), '后台：画面暂停');
+  assert((await f.evaluate(() => window.EDViewer.state().quality)) === 'hd', '界面上的画质选择不变');
+  t0 = Date.now();
+  await f.evaluate(() => window.PPMobileViewer.background(false));
+  await waitFor(async () => (await sentSince(f, t0)).some((x) => x.ch === 'ctrl' && x.m.t === 'quality' && x.m.level === 'hd'), '回到前台：恢复高清档', 2000);
+  await waitFor(() => f.evaluate(() => !document.getElementById('video').paused), '回到前台：画面继续', 2000);
+  assert((await phase(f)) === 'streaming', '短时间切后台不断开');
+
   stepLog('横屏：画面重新布局，坐标映射仍正确');
   await P.page.setViewportSize({ width: 860, height: 412 });
   await sleep(300);
@@ -588,6 +647,18 @@ async function main() {
   await drag(P, [[300, 200]], [[420, 200]], { steps: 10 });
   await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'mm'), '横屏下移动指针', 3000);
   await shot(P.page, '07-landscape');
+  // WebView 140+：Capacitor 往外层页面注入 --safe-area-inset-*（横屏刘海在左侧），外层转给 iframe，工具栏 / 画面让开
+  await P.page.evaluate(() => document.documentElement.style.setProperty('--safe-area-inset-left', '40px'));
+  await waitFor(() => f.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--pp-safe-left').trim() === '40px'), '安全区转进 iframe', 2000);
+  await ensureToolbar(P, f, 600, 200);
+  const safeL = await f.evaluate(() => ({
+    top: parseFloat(getComputedStyle(document.getElementById('m-top')).paddingLeft),
+    stage: document.getElementById('stage').getBoundingClientRect().left,
+  }));
+  assert(safeL.top >= 46 && safeL.stage === 40, '横屏刘海一侧：工具栏与画面让开 40px：' + JSON.stringify(safeL));
+  await shot(P.page, '07b-landscape-safe-area');
+  await P.page.evaluate(() => document.documentElement.style.removeProperty('--safe-area-inset-left'));
+  await waitFor(() => f.evaluate(() => document.getElementById('stage').getBoundingClientRect().left === 0), '安全区还原', 2000);
   await P.page.setViewportSize({ width: 412, height: 860 });
 
   stepLog('返回键（安卓）：先收起按键栏，再问是否断开，取消后继续远控');
@@ -616,10 +687,17 @@ async function main() {
   await P.page.click(`#recent-list .device[data-id="${idA}"] .device-main`);
   f = await frameOf(P.page);
   await waitFor(async () => (await phase(f)) === 'auth', '进入验证码页', 15000);
+  // 剪贴板第二道闸门（与桌面端主进程一样）：DTLS 核对通过前远程画面页读不到、写不了手机剪贴板
+  await P.page.evaluate(() => navigator.clipboard.writeText('手机里的秘密'));
+  assert((await f.evaluate(() => window.ppdesk.readClipboard())) === null, '核对通过前读剪贴板返回 null');
+  assert((await f.evaluate(() => window.ppdesk.mobile.readClipboard())) === null, '核对通过前（手机外壳接口）也读不到');
+  await f.evaluate(() => window.ppdesk.writeClipboard('对方写来的'));
+  assert((await P.page.evaluate(() => navigator.clipboard.readText())) === '手机里的秘密', '核对通过前写不了剪贴板');
   codeA = await hostCode(A);
   await f.fill('#code-input', codeA);
   await f.click('#code-submit');
   await waitFor(async () => (await phase(f)) === 'streaming', '再次进入 streaming', 20000);
+  await waitFor(async () => (await f.evaluate(() => window.ppdesk.readClipboard())) === '手机里的秘密', 'DTLS 核对通过后可以读剪贴板', 5000);
 
   stepLog('对方关闭远程协助 → 手机显示原因；对方重新允许后点「重新连接」（换新 connId）');
   await A.main.click('.allow-switch .switch');
@@ -638,11 +716,26 @@ async function main() {
   f = viewerFrame(P.page);
   const newConn = await f.evaluate(async () => (await window.ppdesk.getSession()).connId);
   assert(newConn && newConn !== oldConn, '重新连接换了新的 connId');
+  // 手动「重新连接」不自动提交上次的验证码（对方多半已换码，自动提交只会白白消耗失败次数、显示误导的「验证码错误」）
+  await sleep(800);
+  assert((await f.inputValue('#code-input')) === '' && (await f.textContent('#auth-error')) === '', '手动重新连接不自动提交旧验证码');
+  assert(!(await sentSince(f, 0)).length && (await phase(f)) === 'auth', '仍停在验证码页');
   await f.fill('#code-input', codeA);
   await f.click('#code-submit');
   await waitFor(async () => (await phase(f)) === 'streaming', '重新连接成功', 20000);
-  await f.evaluate(() => { setTimeout(() => document.querySelector('#btn-disconnect').click(), 0); });
-  await waitFor(async () => !(await P.page.isHidden('#home')), '回到主界面', 5000);
+
+  stepLog('在后台超过 1 分钟（定时器可能被系统冻结，回到前台时补查）→ 主动断开、回到主界面并提示');
+  before = readInputLog().length;
+  await f.evaluate(() => {
+    window.PPMobileViewer.background(true);
+    const now0 = Date.now;
+    const skew = 61 * 1000;
+    Date.now = () => now0() + skew;
+    setTimeout(() => window.PPMobileViewer.background(false), 0); // 会移除本页面（iframe），不能在 evaluate 里同步做
+  });
+  await waitFor(async () => !(await P.page.isHidden('#home')), '后台超时 → 回到主界面', 5000);
+  await waitFor(async () => /后台/.test((await P.page.textContent('#toast')) || ''), '提示在后台太久已断开', 3000);
+  await waitFor(() => readInputLog().slice(before).some((e) => e.t === 'release-all'), '断开前对方松开所有键', 3000);
 
   stepLog('多语言：切到英文 / 日文，主界面与远程画面页都翻译');
   await P.page.goto(`${ORIGIN}/index.html?lang=en`);

@@ -192,6 +192,45 @@ test('直接点按：长按 = 右键；双指滑动先把指针移到两指中�
   assert.ok(r.events[1].dy < 0, '手指下滑 = 向上滚');
 });
 
+test('直接点按 + 已放大：双指拖动先平移画面（不发远端事件）；到边以后再拖才是滚轮（三指截屏手机也能平移）', () => {
+  const r = rig('direct');
+  // 竖屏 + 横向画面：放大 4 倍后内容 1600×900，上下左右都能移动
+  r.drv.setView({ s: 4, tx: -600, ty: -1200 });
+  const v0 = r.drv.getView();
+  r.feed('start', 1000, [T(1, 100, 400), T(2, 300, 400)]);
+  r.feed('move', 1020, [T(1, 100, 370), T(2, 300, 370)]);
+  r.feed('move', 1040, [T(1, 100, 340), T(2, 300, 340)]);
+  assert.equal(r.drv.scrollKind(), 'pan');
+  r.feed('end', 1060, []);
+  assert.equal(r.events.length, 0, JSON.stringify(r.events));
+  const v1 = r.drv.getView();
+  assert.ok(v1.ty < v0.ty, `画面跟着手指上移：${v0.ty} → ${v1.ty}`);
+  assert.equal(v1.s, 4);
+
+  // 推到最下边：再往上拖 = 滚轮（先把指针移到两指中点）
+  r.drv.setView({ s: 4, tx: v1.tx, ty: -1e9 });
+  const vb = r.drv.getView();
+  r.clear();
+  r.feed('start', 2000, [T(1, 100, 400), T(2, 300, 400)]);
+  r.feed('move', 2020, [T(1, 100, 370), T(2, 300, 370)]);
+  r.feed('end', 2040, []);
+  assert.deepEqual(r.drv.getView(), vb);
+  assert.equal(r.events[0].t, 'mm');
+  assert.ok(r.events.slice(1).length >= 1 && r.events.slice(1).every((e) => e.t === 'wh'), JSON.stringify(r.events));
+  assert.ok(r.events[1].dy > 0, '手指上推 = 向下滚');
+});
+
+test('触控板模式放大后双指拖动仍是滚轮（平移靠指针带着画面走）', () => {
+  const r = rig('touchpad');
+  r.drv.setView({ s: 4, tx: -600, ty: -1200 });
+  const v0 = r.drv.getView();
+  r.feed('start', 1000, [T(1, 100, 400), T(2, 300, 400)]);
+  r.feed('move', 1020, [T(1, 100, 370), T(2, 300, 370)]);
+  r.feed('end', 1040, []);
+  assert.deepEqual(r.drv.getView(), v0);
+  assert.ok(r.events.length && r.events.every((e) => e.t === 'wh'));
+});
+
 test('系统取消触摸（touchcancel）时抬起按着的键', () => {
   const r = rig('touchpad');
   r.feed('start', 1000, [T(1, 200, 400)]);

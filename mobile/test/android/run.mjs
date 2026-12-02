@@ -7,12 +7,14 @@
 //   PPDESK_DEV_SERVER=ws://10.0.2.2:8879 npm run android:dev
 // 运行：node test/android/run.mjs        端口只用 8877–8879 里空闲的（信令一个、调试转发一个）
 //   PPDESK_ANDROID_SKIP_NET=1  跳过「飞行模式断网 → 自动重连」（要 20～40 秒）
+//   PPDESK_ANDROID_SKIP_BG=1   跳过「切到后台超过 1 分钟 → 自动断开」（要 65 秒）
+// 会临时切到手势导航（测边缘滑动不触发返回），结束时还原。
 // 多指手势（双指右键 / 滚动、捏合缩放、三指平移 / 轻点）要能写触摸屏设备：模拟器上脚本会 adb root；做不到就跳过这几项。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  APK, adb, apkDevServer, assert, createDevice, freePorts, launchApp, log, screencap, sleep, startHost, waitFor,
+  APK, PKG, adb, apkDevServer, assert, createDevice, freePorts, launchApp, log, screencap, sleep, startHost, waitFor,
 } from './lib.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-android-'));
@@ -190,6 +192,62 @@ async function main() {
   assert(iMd >= 0 && evDrag.slice(iMd).filter((e) => e.t === 'mm').length >= 2, '长按后拖动 = 按住左键移动：' + evDrag.map((e) => e.t).join(','));
   pass(`按下后移动 ${evDrag.slice(iMd).filter((e) => e.t === 'mm').length} 次再抬起`);
 
+  stepLog('手势导航：从屏幕左 / 右边缘滑进来 = 移动指针，不触发系统「返回」（不中断、不弹断开确认）');
+  {
+    // 切到手势导航（只改模拟器 / 测试机设置，结束时还原）
+    const overlays = adb('shell', 'cmd', 'overlay', 'list');
+    const navOrig = (/\[x\] (com\.android\.internal\.systemui\.navbar\.\S+)/.exec(overlays) || [])[1];
+    const gestural = 'com.android.internal.systemui.navbar.gestural';
+    let navOk = navOrig === gestural;
+    if (!navOk) {
+      try {
+        adb('shell', 'cmd', 'overlay', 'enable-exclusive', '--category', gestural);
+        navOk = true;
+        cleanups.push(() => { try { if (navOrig) adb('shell', 'cmd', 'overlay', 'enable-exclusive', '--category', navOrig); } catch (_) { /* ignore */ } });
+        await sleep(2500);
+      } catch (e) {
+        log('切换手势导航失败：', e.message);
+      }
+    }
+    if (!navOk) {
+      pass('这台设备不能切到手势导航，跳过');
+    } else {
+      const edgeSwipe = (x0, x1, y) => {
+        if (mt) D.fingers([[x0, y]], [[x1, y]], { steps: 14, ms: 18 });
+        else D.swipe(x0, y, x1, y, 300);
+      };
+      const y = HH * 0.5;
+      const dlg = () => fjs("return !d.getElementById('m-dialog-layer').hidden");
+      mark();
+      edgeSwipe(1, W * 0.55, y); // 左边缘 → 右
+      await got((e) => e.t === 'mm', '左边缘滑入：被控端收到指针移动', 5000);
+      await sleep(1200);
+      assert(!(await dlg()) && (await phase()) === 'streaming', '左边缘滑入不应触发返回');
+      const nLeft = since().filter((e) => e.t === 'mm').length;
+      mark();
+      edgeSwipe(W - 2, W * 0.45, y); // 右边缘 → 左
+      await got((e) => e.t === 'mm', '右边缘滑入：被控端收到指针移动', 5000);
+      await sleep(1200);
+      assert(!(await dlg()) && (await phase()) === 'streaming', '右边缘滑入不应触发返回');
+      const edgeShot = screencap('06a-edge-swipe');
+      // 对照：临时关掉边缘手势排除（= 修复前），同样从左边缘滑 → 系统返回 → 弹出「断开连接？」（证明上面不是因为这台设备没有返回手势）
+      await P.js('await Capacitor.Plugins.PPDeskNative.setRemoteMode({ on: false }); return 1');
+      await sleep(500);
+      edgeSwipe(1, W * 0.55, y);
+      const backWithout = await waitFor(dlg, '不排除时边缘滑动触发返回', 4000).then(() => true, () => false);
+      if (backWithout) {
+        await D.tapEl(true, '#m-dialog [data-dlg="cancel"]');
+        await waitFor(async () => !(await dlg()), '取消断开', 3000);
+      }
+      // 恢复远控时的设置（关掉排除时是 BEHAVIOR_DEFAULT，边缘滑动滑出的系统栏会一直留着，重新隐藏）
+      await P.js('await Capacitor.Plugins.PPDeskNative.setRemoteMode({ on: true }); await Capacitor.Plugins.SystemBars.hide(); return 1');
+      await sleep(500);
+      assert(backWithout, '对照：关掉排除后边缘滑动应触发系统返回（否则这一项没有测到东西）');
+      assert((await phase()) === 'streaming', '仍在远控');
+      pass(`左边缘滑入 → 指针移动 ${nLeft} 次，右边缘滑入 → 指针移动，都没有触发返回；对照：关掉排除后同样的滑动触发返回、弹出断开确认（已取消）`, edgeShot);
+    }
+  }
+
   if (mt) {
     stepLog('触控板：双指轻点 = 右键，双指上滑 = 滚轮');
     mark();
@@ -290,6 +348,33 @@ async function main() {
   adb('shell', 'input', 'swipe', String(tx3 | 0), String(ty3 | 0), String(tx3 | 0), String(ty3 | 0), '900'); // 原地按住 = 长按
   await got((e) => e.t === 'mu' && e.b === 2, '长按 = 右键');
   pass(`${dirNote}；拖动 ${drag.filter((e) => e.t === 'mm').length} 次移动，拖动期间解码 ${metrics.dragFps} fps（状态栏最高 ${metrics.dragFpsStat}）；长按右键`, dragShot);
+
+  if (mt) {
+    stepLog('直接点按 + 放大：双指拖动平移画面（不用三指，避开厂商的三指截屏），到边后双指拖动才是滚轮');
+    const cx = W / 2;
+    const cy = HH / 2;
+    D.fingers([[cx - 100, cy], [cx + 100, cy]], [[cx - 380, cy], [cx + 380, cy]], { steps: 14, ms: 20 });
+    await sleep(500);
+    const z1 = (await mstate()).view;
+    assert(z1.s > 1.5, '放大：' + JSON.stringify(z1));
+    mark();
+    D.fingers([[cx - 120, cy], [cx + 120, cy]], [[cx - 120 + 200, cy], [cx + 120 + 200, cy]], { steps: 10, ms: 20 });
+    await sleep(500);
+    const z2 = (await mstate()).view;
+    assert(z2.tx !== z1.tx, '双指拖动平移了画面：' + JSON.stringify([z1, z2]));
+    assert(!since().some((e) => e.t === 'wh' || e.t === 'md'), '平移不发滚轮 / 点击：' + since().map((e) => e.t).join(','));
+    const panShot = screencap('06b-direct-zoom-pan');
+    // 一直往右拖到边，再拖就是滚轮
+    for (let i = 0; i < 4; i++) D.fingers([[cx - 120, cy], [cx + 120, cy]], [[cx - 120 + 400, cy], [cx + 120 + 400, cy]], { steps: 8, ms: 16 });
+    await sleep(300);
+    mark();
+    D.fingers([[cx - 120, cy], [cx + 120, cy]], [[cx - 120 + 200, cy], [cx + 120 + 200, cy]], { steps: 10, ms: 20 });
+    await got((e) => e.t === 'wh', '到边后双指拖动 = 滚轮', 5000);
+    await showToolbar();
+    await D.tapEl(true, '[data-act="more"]');
+    await D.tapEl(true, '[data-do="reset-zoom"]');
+    pass(`放大 ${z1.s.toFixed(2)} 倍后双指拖动 tx ${z1.tx.toFixed(0)} → ${z2.tx.toFixed(0)}（不发滚轮）；到边后双指拖动发滚轮`, panShot);
+  }
 
   stepLog('横屏：画面铺满、两侧没有浅色边、点按坐标仍然准确');
   adb('shell', 'settings', 'put', 'system', 'user_rotation', '1');
@@ -419,6 +504,24 @@ async function main() {
   await got((e) => e.t === 'combo' && e.keys.includes('KeyV'), '对方收到粘贴组合键', 5000);
   const paste = since().find((e) => e.t === 'combo' && e.keys.includes('KeyV'));
   pass(`${zhNote} → 对方剪贴板写入「${zh}」，再按 ${paste.keys.join('+')}`, screencap('10-chinese'));
+
+  if (zhNote.startsWith('真实拼音')) {
+    stepLog('拼音键盘 + 按键栏 Ctrl：c 不进拼音组合，直接发 Ctrl+C（修饰键按着时软键盘换到密码框）');
+    await sleep(500);
+    mark();
+    await D.tapEl(true, '[data-mod="ctrl"]');
+    await waitFor(() => fjs("return d.activeElement && d.activeElement.id === 'm-ime-raw'"), 'Ctrl 按着时焦点在密码框', 3000);
+    await sleep(1000);
+    const rawShot = screencap('10b-ctrl-raw-keyboard');
+    adb('shell', 'input', 'text', 'c');
+    await got((e) => e.t === 'ku' && /^Control/.test(e.code), 'Ctrl+C 发出后 Ctrl 自动松开', 5000);
+    const cc = since().filter((e) => e.t === 'kd' || e.t === 'ku').map((e) => e.t + ':' + e.code);
+    assert(cc.indexOf('kd:ControlLeft') >= 0 && cc.indexOf('kd:ControlLeft') < cc.indexOf('kd:KeyC'), '拼音键盘下 Ctrl+C：' + cc.join(','));
+    await waitFor(() => fjs("return d.activeElement && d.activeElement.id === 'm-ime'"), 'Ctrl 松开后焦点回到普通输入框', 3000);
+    await sleep(800);
+    const backToPinyin = await imeIsPinyin();
+    pass(`${cc.join(' ')}；松开后键盘${backToPinyin ? '回到拼音' : '是英文'}`, rawShot);
+  }
   await ensureIme(false); // 换回英文，免得影响后面的步骤
   adb('shell', 'input', 'keyevent', 'KEYCODE_BACK'); // 收起软键盘
   await sleep(600);
@@ -437,6 +540,25 @@ async function main() {
   await D.tapEl(true, '[data-do="send-clip"]');
   await waitFor(async () => (await H.clipWrites()).slice(w1).includes('来自手机 phone-clip-2'), '对方剪贴板收到手机的文字', 5000);
   pass('两个方向都到了', screencap('11-clipboard'));
+
+  stepLog('切到后台 5 秒再回来：后台时画面暂停、请对方降到流畅档；回来恢复原画质，连接不断');
+  {
+    const q0 = await fjs('return w.EDViewer.state().quality');
+    assert(q0 !== 'smooth', '当前画质不是流畅：' + q0);
+    const nSmooth = H.logLines(/画质 smooth .*控制端选择/).length;
+    const nBack = H.logLines(new RegExp(`画质 ${q0} .*控制端选择`)).length;
+    adb('shell', 'input', 'keyevent', 'KEYCODE_HOME');
+    await waitFor(() => H.logLines(/画质 smooth .*控制端选择/).length > nSmooth, '被控端降到流畅档', 8000);
+    const paused = await fjs("return d.getElementById('video').paused");
+    await sleep(5000);
+    adb('shell', 'am', 'start', '-n', `${PKG}/.MainActivity`);
+    await waitFor(() => H.logLines(new RegExp(`画质 ${q0} .*控制端选择`)).length > nBack, `回来后恢复 ${q0}`, 8000);
+    await waitFor(async () => (await phase()) === 'streaming' && !(await fjs("return d.getElementById('video').paused")), '回来后继续出画面', 8000);
+    assert((await fjs('return w.EDViewer.state().quality')) === q0, '界面上的画质选择不变');
+    await sleep(800);
+    pass(`后台：画面暂停=${paused}，被控端「画质 smooth（控制端选择）」；回来恢复「${q0}」，连接未断`, screencap('11b-resumed'));
+    await D.calibrate(true);
+  }
 
   stepLog('切换显示器（显示器 2，1920×1080）和画质（流畅）');
   await showToolbar();
@@ -511,14 +633,32 @@ async function main() {
   await waitFor(async () => (await phase()) === 'streaming', '重新连接出画面', 30000);
   await sleep(1500);
   pass('', screencap('18-reconnected'));
-  await D.calibrate(true);
-  await showToolbar();
-  await D.tapEl(true, '[data-act="disconnect"]');
-  await D.tapEl(true, '#m-dialog [data-dlg="ok"]');
-  await waitFor(homeShown, '断开后回到主界面', 8000);
+
+  if (!process.env.PPDESK_ANDROID_SKIP_BG) {
+    stepLog('远控中切到后台超过 1 分钟 → 自动断开；回到前台是主界面，并提示原因');
+    adb('shell', 'input', 'keyevent', 'KEYCODE_HOME');
+    const tBg = Date.now();
+    await sleep(65 * 1000);
+    adb('shell', 'am', 'start', '-n', `${PKG}/.MainActivity`);
+    await waitFor(homeShown, '回到前台是主界面', 10000);
+    const tip = await waitFor(async () => {
+      const t = await P.js("const el = document.getElementById('toast'); return el.classList.contains('show') ? el.textContent : null");
+      return t || null;
+    }, '提示在后台太久已断开', 5000);
+    assert(/后台|background|バックグラウンド/.test(tip), '提示：' + tip);
+    metrics.bgDisconnectS = ((Date.now() - tBg) / 1000).toFixed(0);
+    pass(`后台 ${metrics.bgDisconnectS}s 回来：主界面提示「${tip}」`, screencap('19-bg-disconnected'));
+  } else {
+    await D.calibrate(true);
+    await showToolbar();
+    await D.tapEl(true, '[data-act="disconnect"]');
+    await D.tapEl(true, '#m-dialog [data-dlg="ok"]');
+    await waitFor(homeShown, '断开后回到主界面', 8000);
+  }
 
   // Capacitor 的 SystemBars 插件冷启动时页面还没有 document 就注入 safe area 变量，会打一条错误（框架自身，无影响）
-  const errs = P.errors.filter((e) => !/favicon|Error injecting safe area CSS/.test(e));
+  // 剪贴板是空的时 Capacitor 的 Clipboard.read 会被拒绝，调试版会把这次拒绝打成 console.error（platform.readClipboard 已按空串处理）
+  const errs = P.errors.filter((e) => !/favicon|Error injecting safe area CSS|There is no data on the clipboard/.test(e));
   assert(!errs.length, '页面错误：' + errs.join('; '));
 }
 
