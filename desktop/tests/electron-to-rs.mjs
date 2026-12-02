@@ -100,7 +100,7 @@ async function startRust(extraEnv = {}) {
     for (const line of String(d).split('\n')) {
       if (process.env.E2E_VERBOSE && line.trim()) console.log('  [rust] ' + line);
       // ICE 连通性检查会试所有候选对，发往不可达地址（VPN / 虚拟网卡）的包失败是正常的
-      if (/ (ERROR|FATAL) /.test(line) && !/Failed to write packet to/.test(line)) errors.push('[rust] ' + line);
+      if (/ (ERROR|FATAL) /.test(line) && !/Failed to write packet to|asset not found: favicon\.ico/.test(line)) errors.push('[rust] ' + line);
     }
   });
   cleanups.push(() => proc.exitCode === null && proc.kill('SIGTERM'));
@@ -313,10 +313,13 @@ async function main() {
   log('  控制端已出画面');
 
   stepLog(`统计：分辨率 1280×720、帧率 ≥${MIN_FPS}fps、直连`);
+  let lastStats = null;
   const s1 = await waitFor(async () => {
-    const s = await viewerStats(viewer);
+    const s = (lastStats = await viewerStats(viewer));
     return s.fps >= MIN_FPS && s.res === '1280×720' && s.path.includes('直连') ? s : null;
-  }, `统计显示 1280×720 / ≥${MIN_FPS}fps / 直连`, 15000, 500);
+  }, `统计显示 1280×720 / ≥${MIN_FPS}fps / 直连`, 15000, 500).catch((e) => {
+    throw new Error(`${e.message}；最后一次统计：${JSON.stringify(lastStats)}`);
+  });
   log(`  ${JSON.stringify(s1)}`);
   const host = await waitFor(() => {
     const s = rustState();
