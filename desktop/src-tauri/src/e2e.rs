@@ -1,0 +1,106 @@
+//! 互通测试钩子（SPEC-RS §12.2）：只在 `dev-flags` 构建且设置了 `PPDESK_E2E_DIR` 时启用，正式安装包里 [`dir`] 恒为 None。
+//!
+//! - `<dir>/cmd.jsonl`：测试脚本追加 `{"id":1,"window":"main"|"viewer"|<label>,"js":"<async 函数体>"}`，
+//!   这里每 100ms 读一次新行，在对应窗口里执行（`"viewer"` 指最近打开的控制端窗口），
+//!   结果经 `e2e_result` 命令追加到 `<dir>/result.jsonl`：`{"id":1,"ok":true,"value":...}` / `{"id":1,"ok":false,"error":"..."}`。
+//! - 剪贴板打桩：读 `<dir>/clipboard.txt`（不存在为空），写追加到 `<dir>/clipboard-writes.jsonl`，
+//!   测试不碰用户真实的系统剪贴板。
+//! - AppState 变化时写 `<dir>/state.json`（在 ppdesk-core 的运行时里）。
+
+use serde_json::{json, Value};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use tauri::{AppHandle, Manager};
+
+pub fn dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(crate::devflags::e2e_dir).as_ref()
+}
+
+fn append_line(name: &str, v: &Value) {
+    let Some(d) = dir() else { return };
+    let r = std::fs::OpenOptions::new().create(true).append(true).open(d.join(name)).and_then(|mut f| writeln!(f, "{v}"));
+    if let Err(e) = r {
+        log::warn!("[e2e] 写 {name} 失败 {e}");
+    }
+}
+
+/// 剪贴板打桩：E2E 模式下返回 Some（读到的内容）
+pub fn clipboard_read() -> Option<String> {
+    let d = dir()?;
+    Some(std::fs::read_to_string(d.join("clipboard.txt")).unwrap_or_default())
+}
+
+/// 剪贴板打桩：E2E 模式下记录写入并返回 true
+pub fn clipboard_write(text: &str) -> bool {
+    if dir().is_none() {
+        return false;
+    }
+    append_line("clipboard-writes.jsonl", &json!(text));
+    true
+}
+
+#[tauri::command]
+pub fn e2e_result(r: Option<Value>) -> Result<(), String> {
+    if dir().is_none() {
+        return Err("禁止访问".into());
+    }
+    append_line("result.jsonl", &r.unwrap_or(Value::Null));
+    Ok(())
+}
+
+/// 启动命令轮询线程（非 E2E 模式什么都不做）
+pub fn start(app: AppHandle) {
+    let Some(d) = dir() else { return };
+    let cmd_file = d.join("cmd.jsonl");
+    std::thread::spawn(move || {
+        let mut offset = 0u64;
+        let mut buf = String::new();
+        // 控制端窗口按出现顺序记下来，"viewer" 取最新的那个
+        let mut viewers: Vec<String> = vec![];
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut labels: Vec<String> = app.webview_windows().into_keys().filter(|l| l.starts_with("viewer-")).collect();
+            labels.sort();
+            viewers.retain(|l| labels.contains(l));
+            for l in labels {
+                if !viewers.contains(&l) {
+                    viewers.push(l);
+                }
+            }
+            let Ok(mut f) = std::fs::File::open(&cmd_file) else { continue };
+            if f.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            let mut chunk = String::new();
+            if f.read_to_string(&mut chunk).is_err() {
+                continue;
+            }
+            offset += chunk.len() as u64;
+            buf.push_str(&chunk);
+            while let Some(pos) = buf.find('\n') {
+                let line: String = buf.drain(..=pos).collect();
+                let Ok(cmd) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                run(&app, &cmd, &viewers);
+            }
+        }
+    });
+}
+
+fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
+    let id = cmd["id"].clone();
+    let target = cmd["window"].as_str().unwrap_or("main");
+    let label = if target == "viewer" { viewers.last().cloned() } else { Some(target.to_string()) };
+    let Some(w) = label.and_then(|l| app.get_webview_window(&l)) else {
+        append_line("result.jsonl", &json!({"id": id, "ok": false, "error": format!("窗口不存在：{target}")}));
+        return;
+    };
+    let js = cmd["js"].as_str().unwrap_or("");
+    let script = format!(
+        "(async()=>{{let r;try{{const v=await(async()=>{{{js}\n}})();r={{id:{id},ok:true,value:v===undefined?null:v}};}}catch(e){{r={{id:{id},ok:false,error:String(e&&e.stack||e)}};}}window.__TAURI__.core.invoke('e2e_result',{{r}});}})();"
+    );
+    if let Err(e) = w.eval(&script) {
+        append_line("result.jsonl", &json!({"id": id, "ok": false, "error": format!("eval 失败：{e}")}));
+    }
+}

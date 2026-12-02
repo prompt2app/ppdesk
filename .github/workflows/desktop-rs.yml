@@ -86,7 +86,7 @@ jobs:
           if-no-files-found: warn
 
   interop-mac:
-    name: 与 Electron 版认证互通（macOS）
+    name: 与 Electron 版互通（macOS）
     runs-on: macos-latest
     needs: rust
     steps:
@@ -105,6 +105,8 @@ jobs:
           npm ci --prefix server
       - name: 认证互通测试（信令服务器 127.0.0.1:8877）
         run: node tests/interop-auth.mjs
+      - name: Rust 控制端 → Electron 被控端（画面、输入、剪贴板、文件）
+        run: SKIP_BUILD=1 node tests/rs-to-electron.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:

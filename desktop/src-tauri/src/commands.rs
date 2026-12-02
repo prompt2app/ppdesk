@@ -52,6 +52,9 @@ fn not_implemented(what: &str) -> String {
 }
 
 pub fn write_clipboard(text: &str) -> bool {
+    if crate::e2e::clipboard_write(text) {
+        return true;
+    }
     for i in 0..3 {
         match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
             Ok(()) => return true,
@@ -67,6 +70,9 @@ pub fn write_clipboard(text: &str) -> bool {
 }
 
 fn read_clipboard() -> String {
+    if let Some(t) = crate::e2e::clipboard_read() {
+        return t;
+    }
     for _ in 0..3 {
         match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
             Ok(t) => return t,
@@ -409,5 +415,6 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         overlay_get_sessions,
         overlay_disconnect,
         log_page,
+        crate::e2e::e2e_result,
     ]
 }

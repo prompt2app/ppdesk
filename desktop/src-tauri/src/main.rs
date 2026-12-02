@@ -4,6 +4,7 @@
 
 mod commands;
 mod devflags;
+mod e2e;
 mod platform;
 mod ui;
 
@@ -71,6 +72,7 @@ fn main() {
             let tauri_ui = Arc::new(ui::TauriUi::new(handle.clone()));
             handle.manage(tauri_ui.clone());
             core_setup.start(tauri_ui);
+            e2e::start(handle.clone());
             Ok(())
         })
         .build(tauri::generate_context!())

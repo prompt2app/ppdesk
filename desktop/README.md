@@ -11,7 +11,9 @@
 | `crates/ppdesk-core` | 配置（沿用 Electron 的 `config.json`）、日志 `logs/ppdesk.log`、会话状态机（移植自 `session-manager.js`）、运行时 |
 | `src-tauri` | Tauri 应用壳：窗口、托盘、菜单、对话框、`window.ppdesk` 桥接命令 |
 | `ui/` | 由 `scripts/sync-ui.mjs` 从 `src/renderer` 同步的界面（生成物，勿手改）；`ui/bridge/ppdesk-bridge.js` 是唯一手写的前端文件 |
-| `tests/interop-auth.mjs` | 与 Electron 版的认证互通测试（本地信令服务器 127.0.0.1:8877） |
+| `tests/interop-auth.mjs` | Electron 控制端 → Rust 被控端的认证互通测试（本地信令服务器 127.0.0.1:8877） |
+| `tests/rs-to-electron.mjs` | Rust 控制端 → Electron 被控端：认证、画面、输入、剪贴板、文件、断开（经 `PPDESK_E2E_DIR` 的 cmd.jsonl 驱动 WebView） |
+| `tests/auth-crosscheck.mjs` | `ppdesk-auth` 与 `auth.js` 的随机交叉验证（真随机握手双向互跑 + 随机输入比对，不需要网络） |
 
 ## 常用命令（在 `desktop/` 下）
 
@@ -22,12 +24,16 @@ cargo run -p ppdesk                                      # 开发运行（用正
 PPDESK_USER_DATA=/tmp/pp-a PPDESK_SERVER=ws://127.0.0.1:8877 cargo run -p ppdesk --features dev-flags
 node scripts/sync-ui.mjs                                 # 改了 src/renderer 之后同步界面
 node tests/interop-auth.mjs                              # 互通测试（先在仓库根目录 npm ci、npm ci --prefix server）
+node tests/rs-to-electron.mjs                            # Rust 控制端连 Electron 被控端（同上）
+node tests/auth-crosscheck.mjs 300                       # 与 auth.js 随机交叉验证
 cargo build --release -p ppdesk --features custom-protocol   # 正式配置的可执行文件
 npx tauri build --bundles dmg                            # 打安装包（M5 完善签名与体积检查）
 ```
 
 环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）正式包也认；
 `PPDESK_AUTO_ACCEPT`、`PPDESK_FAKE_SCREEN`、`PPDESK_FAKE_INPUT`、`PPDESK_E2E_DIR` 只在 `--features dev-flags` 构建里生效。
+`PPDESK_E2E_DIR` 下：`state.json`（AppState）、`cmd.jsonl` → `result.jsonl`（在指定窗口执行脚本）、
+`clipboard.txt` / `clipboard-writes.jsonl`（剪贴板打桩，测试不碰系统剪贴板）。
 
 ## 许可与自查
 
