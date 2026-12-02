@@ -158,6 +158,8 @@ struct PresentDiag {
     timeouts: u64,
     not_shown: std::sync::Arc<std::sync::atomic::AtomicU64>,
     handlers: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// presentedTime > 0 的次数：为 0 说明这台机器不报告上屏时刻（CI 虚拟机、锁屏），这时以回调时刻代替
+    shown: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 // SAFETY: 只在呈现线程里使用；Metal 对象线程安全
@@ -362,18 +364,23 @@ impl Presenter for MetalPresenter {
             }
         }
         enc.endEncoding();
-        let (not_shown, handlers) = (self.diag.not_shown.clone(), self.diag.handlers.clone());
+        let (not_shown, handlers, shown) = (self.diag.not_shown.clone(), self.diag.handlers.clone(), self.diag.shown.clone());
         let handler = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             // SAFETY: 回调期间 drawable 有效；presentedTime 是 CACurrentMediaTime 时基
             let t = unsafe { d.as_ref() }.presentedTime();
-            handlers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if t <= 0.0 {
-                // 没真正上屏（被合成器丢掉）：不算上屏
-                not_shown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return;
-            }
+            use std::sync::atomic::Ordering::Relaxed;
+            handlers.fetch_add(1, Relaxed);
             let now = Instant::now();
-            let ago = (CACurrentMediaTime() - t).clamp(0.0, 1.0);
+            let ago = if t > 0.0 {
+                shown.fetch_add(1, Relaxed);
+                (CACurrentMediaTime() - t).clamp(0.0, 1.0)
+            } else {
+                not_shown.fetch_add(1, Relaxed);
+                if shown.load(Relaxed) > 0 {
+                    return; // 这台机器报告上屏时刻，0 表示这帧被合成器丢掉：不算上屏
+                }
+                0.0 // 不报告上屏时刻（虚拟机 / 锁屏）：以回调时刻代替
+            };
             done(now.checked_sub(std::time::Duration::from_secs_f64(ago)).unwrap_or(now));
         });
         let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
@@ -397,6 +404,7 @@ impl Presenter for MetalPresenter {
             "timeouts": d.timeouts,
             "handlers": d.handlers.load(std::sync::atomic::Ordering::Relaxed),
             "notShown": d.not_shown.load(std::sync::atomic::Ordering::Relaxed),
+            "shown": d.shown.load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 }
