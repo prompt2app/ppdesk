@@ -39,6 +39,14 @@ jobs:
           git diff --exit-code -- testdata/
       - name: desktop/ui 与 src/renderer 同步
         run: node scripts/sync-ui.mjs --check
+      - name: Rust 工具链（版本由 desktop/rust-toolchain.toml 决定）
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: auth-crosscheck
+      - name: ppdesk-auth 与 auth.js 随机交叉验证（真随机握手双向互跑 + normalize/SDP/群元素随机输入）
+        run: node tests/auth-crosscheck.mjs 300
 
   rust:
     name: cargo test / clippy / release 构建（${{ matrix.os }}）

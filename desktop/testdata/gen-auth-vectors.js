@@ -71,6 +71,12 @@ const cases = [
   // w 的 hex 只有 126 位（高位为 0，toString(16) 不补零），检查 K 输入里 w 不补零
   { name: 'temp-ok-short-w', hostId: '835948575', viewerId: '123456789', nonce: 'DEADBEEFDEADBEEFDEADBEEFDEADBEEF',
     candidates: [{ type: 'temp', code: 'NGAAAAAA' }], viewerCode: 'ngaaaaaa' },
+  // 固定密码首尾的 Unicode 空白（全角空格、NBSP、BOM）要去掉、中间的保留；hostId/viewerId 为空串
+  { name: 'fixed-unicode-trim-empty-ids', hostId: '', viewerId: '', nonce: '5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a',
+    candidates: [{ type: 'fixed', code: '\u3000Pä ss!密\u3000' }], viewerCode: '\u00a0Pä ss!密\ufeff' },
+  // ß 大写成 SS：临时码 STRASSE 与输入 straße 规整后相同；两种方式都能匹配时 temp 优先
+  { name: 'both-match-eszett-temp-first', hostId: '400000004', viewerId: '500000005', nonce: '0123456789abcdef0123456789abcdef',
+    candidates: [{ type: 'temp', code: 'STRASSE' }, { type: 'fixed', code: 'straße' }], viewerCode: ' straße ' },
 ];
 
 const vectors = [];

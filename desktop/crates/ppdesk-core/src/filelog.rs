@@ -100,7 +100,15 @@ impl FileLogger {
                 g.file = None;
                 let _ = std::fs::rename(&path, path.with_file_name("ppdesk.old.log"));
             }
-            match OpenOptions::new().create(true).append(true).open(&path) {
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                // 日志里有设备 ID、对端 ID 等，只给本人读
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
                 Ok(f) => {
                     g.size = f.metadata().map(|m| m.len()).unwrap_or(0);
                     g.file = Some(f);

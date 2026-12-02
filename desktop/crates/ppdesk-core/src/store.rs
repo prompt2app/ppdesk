@@ -422,6 +422,12 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
+    // mode 只在新建时生效：文件已存在（残留的 tmp、直接写入的回退路径）时也收紧成仅本人可读写
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     f.write_all(data)?;
     f.sync_all().ok();
     Ok(())

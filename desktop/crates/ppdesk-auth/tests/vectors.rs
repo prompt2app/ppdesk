@@ -97,7 +97,7 @@ fn parse_element_cases() {
 fn spake2_full_vectors() {
     let v = vectors();
     let list = v["vectors"].as_array().unwrap();
-    assert_eq!(list.len(), 6);
+    assert_eq!(list.len(), 8);
     for vec in list {
         let name = s(vec, "name");
         let ctx = Ctx { nonce: s(vec, "nonce").into(), host_id: s(vec, "hostId").into(), viewer_id: s(vec, "viewerId").into() };

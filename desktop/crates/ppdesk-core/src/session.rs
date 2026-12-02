@@ -949,11 +949,12 @@ impl SessionManager {
     fn record_failure(&mut self, peer_id: &str) -> Option<&'static str> {
         let now = self.now();
         let mut list: Vec<u64> = self.failures.get(peer_id).cloned().unwrap_or_default();
-        list.retain(|t| now - t < FAIL_WINDOW_MS);
+        // 系统时间被往回调时 t 可能大于 now：saturating_sub 视为「刚刚失败」，不会因减法溢出 panic 或提前清掉计数
+        list.retain(|t| now.saturating_sub(*t) < FAIL_WINDOW_MS);
         list.push(now);
         let n = list.len();
         self.failures.insert(peer_id.into(), list);
-        self.global_failures.retain(|t| now - t < FAIL_WINDOW_MS);
+        self.global_failures.retain(|t| now.saturating_sub(*t) < FAIL_WINDOW_MS);
         self.global_failures.push(now);
         if self.global_failures.len() >= GLOBAL_FAIL_LIMIT {
             self.global_failures.clear();

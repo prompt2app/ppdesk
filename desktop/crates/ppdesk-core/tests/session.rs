@@ -320,6 +320,29 @@ fn peer_lock_after_ten_failures_and_global_lock() {
 }
 
 #[test]
+fn clock_moving_backwards_keeps_failure_count() {
+    // 系统时间被往回调（NTP 校时、手动改时间）：之前的失败记录时间戳在「未来」，不能 panic，也不能被当成过期清掉
+    let clock = Arc::new(FakeClock(AtomicU64::new(10_000_000)));
+    let mut a = node("111111111", "A", &clock);
+    let mut b = node("222222222", "B", &clock);
+    let mut srv = Server::default();
+    let label = open(&mut srv, &mut a, &mut b);
+    for _ in 0..5 {
+        b.sm.viewer_submit_code(&label, "WRONG234");
+        srv.pump(&mut [&mut a, &mut b]);
+    }
+    b.sm.viewer_window_closed(&label);
+    srv.pump(&mut [&mut a, &mut b]);
+    clock.0.store(5_000_000, Ordering::SeqCst);
+    let label = open(&mut srv, &mut a, &mut b);
+    for _ in 0..5 {
+        b.sm.viewer_submit_code(&label, "WRONG234");
+        srv.pump(&mut [&mut a, &mut b]);
+    }
+    assert!(viewer_msgs(&b, &label).iter().any(|m| m == &json!({"kind": "bye", "reason": "locked"})), "累计 10 次仍应锁定");
+}
+
+#[test]
 fn disabled_busy_and_pending_limits() {
     let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
     let mut a = node("111111111", "A", &clock);
