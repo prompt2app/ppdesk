@@ -356,11 +356,15 @@ async function main() {
 
   stepLog('页面不能导航到外部网址、不能 window.open（与 Electron 版 setupSecurity 相同）');
   await rsEval('main', `window.open('https://example.invalid/x', '_blank'); location.href = 'https://example.invalid/y';`);
-  await sleep(800);
+  // 不能固定等一会儿就读日志：CI 的 macOS 虚拟机上 WebView 处理导航请求偶尔超过 800ms，改为轮询日志
+  await waitFor(
+    () => /已阻止页面导航到 https:\/\/example\.invalid/.test(fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8')),
+    '日志应记录阻止导航',
+    10000,
+  );
+  await sleep(300);
   const where = await rsEval('main', `return location.href;`);
   assert(/\/app\/index\.html/.test(where) && !where.includes('example.invalid'), '主窗口应仍在本应用页面：' + where);
-  const rsLog = fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8');
-  assert(/已阻止页面导航到 https:\/\/example\.invalid/.test(rsLog), '日志应记录阻止导航');
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
