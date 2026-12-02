@@ -1,0 +1,17 @@
+{
+  "name": "ppdesk-desktop-rs",
+  "private": true,
+  "version": "0.2.0",
+  "description": "PP远程 Rust 版桌面端（Tauri 2）",
+  "license": "MIT",
+  "scripts": {
+    "sync-ui": "node scripts/sync-ui.mjs",
+    "tauri": "tauri",
+    "build:mac": "tauri build --bundles dmg",
+    "build:win": "tauri build --bundles nsis",
+    "interop-auth": "node tests/interop-auth.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

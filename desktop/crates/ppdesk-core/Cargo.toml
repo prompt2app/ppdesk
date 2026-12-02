@@ -1,0 +1,14 @@
+[package]
+name = "ppdesk-core"
+description = "PP远程核心：配置、日志、会话状态机（移植自 Electron 主进程）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ppdesk-auth.workspace = true
+ppdesk-signal.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+log.workspace = true
+uuid.workspace = true

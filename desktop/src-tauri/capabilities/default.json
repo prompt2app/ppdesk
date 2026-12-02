@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ppdesk-windows",
+  "description": "PP远程各窗口只需要事件订阅和窗口拖动；应用命令在 Rust 里按窗口 label 再校验一次（main 只能调 app_*，viewer-* 只能调 viewer_*/session_*/clip_*，overlay 只能调 overlay_*）",
+  "windows": ["main", "viewer-*", "overlay"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging"
+  ]
+}

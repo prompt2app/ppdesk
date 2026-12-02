@@ -1,0 +1,27 @@
+[package]
+name = "ppdesk"
+description = "PP远程（PPDesk）Rust 版桌面端"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "ppdesk"
+
+[build-dependencies]
+tauri-build = { version = "=2.8.0", features = [] }
+
+[dependencies]
+ppdesk-core.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+log.workspace = true
+dirs.workspace = true
+tauri = { version = "=2.13.0", features = ["tray-icon"] }
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-dialog = "=2.9.0"
+arboard = { version = "=3.7.0", default-features = false }
+
+[features]
+# tauri build 时由 CLI 打开：从内嵌资源加载页面
+custom-protocol = ["tauri/custom-protocol"]
+# 测试开关（PPDESK_AUTO_ACCEPT / PPDESK_E2E_DIR / PPDESK_FAKE_*）只在此特性下编译进去，正式安装包没有
+dev-flags = []

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>PP远程需要录制屏幕，才能把本机画面发送给正在协助你的伙伴。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>PP远程需要控制键盘和鼠标，伙伴才能远程操作本机。</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>PP远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。</string>
+</dict>
+</plist>

@@ -1,0 +1,1362 @@
+//! 会话管理：逐条移植 Electron 版 `src/main/session-manager.js` 的规则。
+//!
+//! 控制端（viewer）与被控端（host）会话表、挑战-应答（SPAKE2）、失败计数与锁定、requireConfirm、
+//! signal 路由、presence、历史设备。
+//!
+//! 与 Electron 版的差别只在「副作用怎么落地」：这里的方法都是同步的，窗口、计时器、对话框、
+//! 被控端媒体管线等副作用记成 [`Effect`]，由外层（Tauri 壳 / 测试）按顺序执行。
+//! 信令发送需要返回值（是否发出），所以通过 [`Transport`] 同步调用。
+
+use crate::store::{js_len, js_slice, Store};
+use ppdesk_auth as auth;
+use ppdesk_auth::{HostSecret, SessionKey, VerifyType};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub const MAX_HOST_SESSIONS: usize = 3;
+pub const MAX_HOST_PENDING: usize = 10;
+pub const MAX_PENDING_PER_PEER: usize = 2;
+pub const MAX_CONTROLLER_PENDING: usize = 5;
+pub const MAX_ATTEMPTS_PER_CONN: u32 = 5;
+pub const FAIL_WINDOW_MS: u64 = 10 * 60 * 1000;
+pub const FAIL_LIMIT: usize = 10;
+pub const LOCK_MS: u64 = 10 * 60 * 1000;
+pub const GLOBAL_FAIL_LIMIT: usize = 20;
+pub const GLOBAL_LOCK_MS: u64 = 10 * 60 * 1000;
+pub const CONFIRM_TIMEOUT_MS: u64 = 30 * 1000;
+pub const AUTH_TIMEOUT_MS: u64 = 2 * 60 * 1000;
+pub const CONNECT_TIMEOUT_MS: u64 = 30 * 1000;
+pub const PRESENCE_INTERVAL_MS: u64 = 30 * 1000;
+pub const MAX_QUEUE: usize = 500;
+pub const MAX_SIGNAL_BYTES: usize = 60 * 1024;
+
+const RESERVED_KINDS: [&str; 3] = ["challenge", "auth", "auth-result"];
+pub const VIEWER_KINDS: [&str; 3] = ["answer", "ice", "hangup"];
+pub const HOST_KINDS: [&str; 3] = ["offer", "ice", "hangup"];
+
+/// 信令发送（同步：返回是否已交给已打开的 WebSocket）
+pub trait Transport: Send + Sync {
+    fn send(&self, msg: &Value) -> bool;
+    fn online(&self) -> bool;
+    fn ice_servers(&self) -> Value;
+}
+
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
+}
+
+/// 计时器到期后由外层调用 [`SessionManager::on_timer`]；到期时按状态判断是否仍然有效（等价于 clearTimeout）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Timer {
+    ControllerConnect(String),
+    HostAuth(String),
+    Confirm(String, u64),
+    GlobalLock,
+}
+
+/// 由外层执行的副作用
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    Schedule(u64, Timer),
+    /// AppState 变化（主界面、托盘刷新）
+    Changed,
+    /// 历史设备 / 在线状态变化
+    Devices,
+    /// 投递给控制端窗口的 `session:signal`
+    ViewerSignal {
+        label: String,
+        data: Value,
+    },
+    OpenViewer {
+        label: String,
+        conn_id: String,
+        peer_id: String,
+        title: String,
+    },
+    FocusViewer {
+        label: String,
+    },
+    CloseViewerWindow {
+        label: String,
+    },
+    /// 远控进行中关闭窗口：询问是否断开，结果交给 viewer_close_prompt_result
+    AskViewerClose {
+        label: String,
+        message: String,
+        detail: String,
+    },
+    /// 被控端会话认证通过：启动原生媒体管线（M2 起出画面）
+    HostStart {
+        conn_id: String,
+        peer_id: String,
+        peer_platform: String,
+        ice_servers: Value,
+        quality: String,
+    },
+    /// 投递给被控端管线（answer / ice / hangup / toast）
+    HostSignal {
+        conn_id: String,
+        data: Value,
+    },
+    HostStop {
+        conn_id: String,
+    },
+    /// requireConfirm：询问本机用户，结果交给 confirm_result
+    AskConfirm {
+        conn_id: String,
+        seq: u64,
+        title: String,
+        message: String,
+        detail: String,
+    },
+    CancelConfirm {
+        conn_id: String,
+    },
+    /// 悬浮条会话列表（空表示关闭悬浮条）
+    Overlay(Vec<Value>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CState {
+    Connecting,
+    Auth,
+    Active,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HState {
+    Challenge,
+    Confirming,
+    Active,
+    Ended,
+}
+
+pub struct Controller {
+    pub conn_id: String,
+    /// 窗口 label（重连换 connId 时不变）
+    pub label: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_platform: String,
+    pub state: CState,
+    nonce: Option<String>,
+    ys: Option<Value>,
+    pake_keys: Option<Vec<(VerifyType, SessionKey)>>,
+    key: Option<SessionKey>,
+    pub started_at: u64,
+    queue: Vec<Value>,
+    subscribed: bool,
+    loads: u32,
+    allow_close: bool,
+    close_prompt: bool,
+}
+
+pub struct Host {
+    pub conn_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_platform: String,
+    pub state: HState,
+    nonce: Option<String>,
+    pake: Option<Vec<HostSecret>>,
+    key: Option<SessionKey>,
+    pub attempts: u32,
+    pub started_at: u64,
+    pub ready: bool,
+    confirm_seq: u64,
+    pending: Option<auth::HostVerified>,
+}
+
+pub struct Options {
+    /// 'mac' | 'win' | 'linux'
+    pub platform: String,
+    /// 测试模式：requireConfirm 自动同意（仅 dev-flags 构建）
+    pub auto_accept: bool,
+}
+
+pub struct SessionManager {
+    pub store: Store,
+    transport: Arc<dyn Transport>,
+    clock: Arc<dyn Clock>,
+    opts: Options,
+    controllers: Vec<Controller>,
+    hosts: Vec<Host>,
+    failures: HashMap<String, Vec<u64>>,
+    locks: HashMap<String, u64>,
+    global_failures: Vec<u64>,
+    pub global_lock_until: u64,
+    pending_byes: Vec<Value>,
+    presence: HashMap<String, bool>,
+    effects: Vec<Effect>,
+}
+
+pub fn fmt_id(id: &str) -> String {
+    if id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{} {} {}", &id[0..3], &id[3..6], &id[6..9])
+    } else {
+        id.to_string()
+    }
+}
+
+fn valid_peer_platform(p: Option<&Value>) -> String {
+    match p.and_then(|v| v.as_str()) {
+        Some(s @ ("mac" | "win" | "linux")) => s.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// JS strOr(v, max, def)
+fn str_or(v: Option<&Value>, max: usize, def: &str) -> String {
+    match v.and_then(|v| v.as_str()) {
+        Some(s) => js_slice(s, max),
+        None => def.to_string(),
+    }
+}
+
+fn is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()).unwrap_or(true),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+/// signal.data 里的 sdp：字符串，或 `{sdp: 字符串}`（与 auth.js sdpFingerprints 的入参规则相同）
+fn sdp_text(v: Option<&Value>) -> &str {
+    match v {
+        Some(Value::String(s)) => s,
+        Some(Value::Object(o)) => o.get("sdp").and_then(|s| s.as_str()).unwrap_or(""),
+        _ => "",
+    }
+}
+
+/// 发出的 signal.data 是否合法：普通对象、kind ≤32、非保留类型、在允许列表内、序列化 ≤60KB
+pub fn valid_outgoing(data: &Value, allowed: &[&str]) -> bool {
+    let Some(o) = data.as_object() else { return false };
+    let Some(kind) = o.get("kind").and_then(|k| k.as_str()) else { return false };
+    if js_len(kind) > 32 || RESERVED_KINDS.contains(&kind) || !allowed.contains(&kind) {
+        return false;
+    }
+    data.to_string().len() <= MAX_SIGNAL_BYTES
+}
+
+fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+impl SessionManager {
+    pub fn new(store: Store, transport: Arc<dyn Transport>, clock: Arc<dyn Clock>, opts: Options) -> SessionManager {
+        SessionManager {
+            store,
+            transport,
+            clock,
+            opts,
+            controllers: vec![],
+            hosts: vec![],
+            failures: HashMap::new(),
+            locks: HashMap::new(),
+            global_failures: vec![],
+            global_lock_until: 0,
+            pending_byes: vec![],
+            presence: HashMap::new(),
+            effects: vec![],
+        }
+    }
+
+    /// 取走累积的副作用（外层在释放锁之前取走，按顺序执行）
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    pub fn transport(&self) -> &Arc<dyn Transport> {
+        &self.transport
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    fn fx(&mut self, e: Effect) {
+        self.effects.push(e);
+    }
+
+    fn changed(&mut self) {
+        self.fx(Effect::Changed);
+    }
+
+    fn device_id(&self) -> String {
+        self.store.data.device_id.clone().unwrap_or_default()
+    }
+
+    // =================== 公共：状态 ===================
+
+    pub fn get_active_sessions(&self) -> Vec<Value> {
+        let mut list = vec![];
+        for h in self.hosts.iter().filter(|h| h.state == HState::Active) {
+            list.push(
+                json!({"connId": h.conn_id, "role": "host", "peerId": h.peer_id, "peerName": h.peer_name, "startedAt": h.started_at}),
+            );
+        }
+        for c in self.controllers.iter().filter(|c| c.state == CState::Active) {
+            list.push(
+                json!({"connId": c.conn_id, "role": "controller", "peerId": c.peer_id, "peerName": c.peer_name, "startedAt": c.started_at}),
+            );
+        }
+        list
+    }
+
+    /// 被控端全局锁定截止时间（未锁定为 0）
+    pub fn host_locked_until(&self) -> u64 {
+        if self.global_lock_until > self.now() {
+            self.global_lock_until
+        } else {
+            0
+        }
+    }
+
+    pub fn host_count(&self, states: &[HState]) -> usize {
+        self.hosts.iter().filter(|h| states.contains(&h.state)).count()
+    }
+
+    pub fn host(&self, conn_id: &str) -> Option<&Host> {
+        self.hosts.iter().find(|h| h.conn_id == conn_id)
+    }
+
+    pub fn controller_by_label(&self, label: &str) -> Option<&Controller> {
+        self.controllers.iter().find(|c| c.label == label)
+    }
+
+    fn send_signal(&self, conn_id: &str, data: Value) -> bool {
+        self.transport.send(&json!({"type": "signal", "connId": conn_id, "data": data}))
+    }
+
+    fn send_bye(&mut self, conn_id: &str, reason: &str) -> bool {
+        let reason = if reason.is_empty() { "closed" } else { reason };
+        let msg = json!({"type": "bye", "connId": conn_id, "reason": reason});
+        if self.transport.send(&msg) {
+            return true;
+        }
+        // 信令暂时离线：记下来，重新上线后补发，避免服务器和对端残留会话
+        if self.pending_byes.len() < 100 {
+            self.pending_byes.push(msg);
+        }
+        false
+    }
+
+    pub fn pending_byes(&self) -> usize {
+        self.pending_byes.len()
+    }
+
+    // =================== 服务器消息入口 ===================
+
+    pub fn on_server_message(&mut self, msg: &Value) {
+        match msg.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "incoming" => self.on_incoming(msg),
+            "connect-error" => self.on_connect_error(msg),
+            "signal" => self.on_signal(msg),
+            "bye" => self.on_bye(msg),
+            "presence" => self.on_presence(msg),
+            "kicked" => self.end_all("kicked", false),
+            "error" => log::warn!("[session] 服务器错误：{}", msg.get("message").map(|m| m.to_string()).unwrap_or_default()),
+            _ => {}
+        }
+    }
+
+    /// 信令断开：还没建立的会话直接结束；已建立的会话走 P2P，保留
+    pub fn on_signaling_offline(&mut self) {
+        let ids: Vec<String> =
+            self.controllers.iter().filter(|c| c.state != CState::Ended && c.state != CState::Active).map(|c| c.conn_id.clone()).collect();
+        for id in ids {
+            self.deliver_viewer(&id, json!({"kind": "connect-error", "reason": "server-offline"}));
+            self.end_controller(&id, "server-offline", false);
+        }
+        let ids: Vec<String> = self.hosts.iter().filter(|h| h.state != HState::Active).map(|h| h.conn_id.clone()).collect();
+        for id in ids {
+            self.end_host(&id, "server-offline", false);
+        }
+    }
+
+    /// 信令重新上线（已注册）：补发离线期间的 bye，并告诉服务器哪些会话仍然有效
+    pub fn on_signaling_online(&mut self) {
+        let byes = std::mem::take(&mut self.pending_byes);
+        for m in byes {
+            self.transport.send(&m);
+        }
+        for h in self.hosts.iter().filter(|h| h.state == HState::Active) {
+            self.transport.send(&json!({"type": "session-active", "connId": h.conn_id}));
+        }
+    }
+
+    /// 关闭「允许他人远程协助」：立即结束所有被控会话
+    pub fn on_allow_remote_disabled(&mut self) {
+        let list: Vec<(String, HState)> = self.hosts.iter().map(|h| (h.conn_id.clone(), h.state)).collect();
+        for (id, st) in list {
+            if st == HState::Active {
+                self.end_host(&id, "host-disabled", true);
+            } else {
+                self.send_signal(&id, json!({"kind": "auth-result", "ok": false, "reason": "disabled"}));
+                self.end_host(&id, "disabled", true);
+            }
+        }
+    }
+
+    pub fn end_all(&mut self, reason: &str, send_bye: bool) {
+        let ids: Vec<String> = self.controllers.iter().filter(|c| c.state != CState::Ended).map(|c| c.conn_id.clone()).collect();
+        for id in ids {
+            if send_bye {
+                self.send_bye(&id, reason);
+            }
+            self.end_controller(&id, reason, true);
+        }
+        let ids: Vec<String> = self.hosts.iter().map(|h| h.conn_id.clone()).collect();
+        for id in ids {
+            self.end_host(&id, reason, send_bye);
+        }
+    }
+
+    // =================== 控制端（viewer） ===================
+
+    fn ctl_idx(&self, conn_id: &str) -> Option<usize> {
+        self.controllers.iter().position(|c| c.conn_id == conn_id)
+    }
+
+    fn ctl_idx_label(&self, label: &str) -> Option<usize> {
+        self.controllers.iter().position(|c| c.label == label)
+    }
+
+    /// 主窗口发起连接：生成 connId、创建 viewer 窗口、发 connect。返回 {ok, error?}
+    pub fn connect(&mut self, target_id: &str) -> Value {
+        let id: String = target_id.chars().filter(|c| !auth::is_js_space(*c)).collect();
+        if !crate::store::is_device_id(&id) {
+            return json!({"ok": false, "error": "设备 ID 应为 9 位数字"});
+        }
+        if Some(&id) == self.store.data.device_id.as_ref() {
+            return json!({"ok": false, "error": "不能远程控制本机"});
+        }
+        if !self.transport.online() {
+            return json!({"ok": false, "error": "尚未连接到服务器，请稍后再试"});
+        }
+        if let Some(c) = self.controllers.iter().find(|c| c.peer_id == id && c.state != CState::Ended) {
+            let label = c.label.clone();
+            self.fx(Effect::FocusViewer { label });
+            return json!({"ok": true});
+        }
+        let pending = self.controllers.iter().filter(|c| matches!(c.state, CState::Connecting | CState::Auth)).count();
+        if pending >= MAX_CONTROLLER_PENDING {
+            return json!({"ok": false, "error": "同时发起的连接过多，请稍后再试"});
+        }
+        let known = self.store.find_device(&id).cloned();
+        let conn_id = new_uuid();
+        let label = format!("viewer-{conn_id}");
+        self.controllers.push(Controller {
+            conn_id: conn_id.clone(),
+            label: label.clone(),
+            peer_id: id.clone(),
+            peer_name: known.as_ref().map(|d| d.name.clone()).unwrap_or_default(),
+            peer_platform: known.as_ref().map(|d| d.platform.clone()).unwrap_or_default(),
+            state: CState::Connecting,
+            nonce: None,
+            ys: None,
+            pake_keys: None,
+            key: None,
+            started_at: 0,
+            queue: vec![],
+            subscribed: false,
+            loads: 0,
+            allow_close: false,
+            close_prompt: false,
+        });
+        self.fx(Effect::OpenViewer {
+            label, conn_id: conn_id.clone(), peer_id: id.clone(), title: format!("远程控制 {}", fmt_id(&id))
+        });
+        self.start_controller_connect(&conn_id);
+        json!({"ok": true})
+    }
+
+    fn start_controller_connect(&mut self, conn_id: &str) {
+        let Some(i) = self.ctl_idx(conn_id) else { return };
+        let c = &mut self.controllers[i];
+        c.state = CState::Connecting;
+        c.nonce = None;
+        c.ys = None;
+        c.pake_keys = None;
+        c.key = None;
+        c.started_at = 0;
+        let peer = c.peer_id.clone();
+        self.fx(Effect::Schedule(CONNECT_TIMEOUT_MS, Timer::ControllerConnect(conn_id.into())));
+        if !self.transport.send(&json!({"type": "connect", "targetId": peer, "connId": conn_id})) {
+            self.deliver_viewer(conn_id, json!({"kind": "connect-error", "reason": "server-offline"}));
+            self.end_controller(conn_id, "server-offline", false);
+        }
+    }
+
+    /// viewer 页面重新加载（「重新连接」）→ 用新 connId 重新发起
+    fn restart_controller(&mut self, i: usize) {
+        let old = self.controllers[i].conn_id.clone();
+        if self.controllers[i].state != CState::Ended {
+            self.send_bye(&old, "reconnect");
+        }
+        let mut c = self.controllers.remove(i);
+        c.conn_id = new_uuid();
+        let conn_id = c.conn_id.clone();
+        self.controllers.push(c);
+        if !self.transport.online() {
+            let i = self.controllers.len() - 1;
+            self.controllers[i].state = CState::Ended;
+            self.deliver_viewer(&conn_id, json!({"kind": "connect-error", "reason": "server-offline"}));
+            self.changed();
+            return;
+        }
+        self.start_controller_connect(&conn_id);
+        self.changed();
+    }
+
+    fn deliver_viewer(&mut self, conn_id: &str, data: Value) {
+        let Some(i) = self.ctl_idx(conn_id) else { return };
+        let c = &mut self.controllers[i];
+        if c.subscribed {
+            let label = c.label.clone();
+            self.fx(Effect::ViewerSignal { label, data });
+        } else if c.queue.len() < MAX_QUEUE {
+            c.queue.push(data);
+        }
+    }
+
+    fn end_controller(&mut self, conn_id: &str, reason: &str, notify: bool) {
+        let Some(i) = self.ctl_idx(conn_id) else { return };
+        if self.controllers[i].state == CState::Ended {
+            return;
+        }
+        self.controllers[i].state = CState::Ended;
+        if notify {
+            let r = if reason.is_empty() { "closed" } else { reason };
+            self.deliver_viewer(conn_id, json!({"kind": "bye", "reason": r}));
+        }
+        self.changed();
+    }
+
+    fn on_connect_error(&mut self, msg: &Value) {
+        let conn_id = msg.get("connId").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(i) = self.ctl_idx(conn_id) else { return };
+        if self.controllers[i].state == CState::Ended {
+            return;
+        }
+        let reason = str_or(msg.get("reason"), 32, "invalid");
+        self.deliver_viewer(conn_id, json!({"kind": "connect-error", "reason": reason}));
+        self.end_controller(conn_id, &reason, false);
+    }
+
+    fn on_controller_signal(&mut self, i: usize, data: &Value) {
+        let conn_id = self.controllers[i].conn_id.clone();
+        if self.controllers[i].state == CState::Ended {
+            return;
+        }
+        let kind = data.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        match kind {
+            "challenge" => {
+                let Some(nonce) = data.get("nonce").and_then(|n| n.as_str()) else { return };
+                if !(16..=128).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return;
+                }
+                let c = &mut self.controllers[i];
+                if c.state != CState::Connecting && c.state != CState::Auth {
+                    return;
+                }
+                c.nonce = Some(nonce.to_string());
+                c.ys = data.get("ys").filter(|v| v.is_object()).cloned();
+                c.pake_keys = None;
+                if let Some(n) = data.get("hostName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    c.peer_name = js_slice(n, 64);
+                }
+                let pf = valid_peer_platform(data.get("hostPlatform"));
+                if !pf.is_empty() {
+                    c.peer_platform = pf;
+                }
+                if c.state == CState::Connecting {
+                    c.state = CState::Auth;
+                }
+                let out = json!({"kind": "challenge", "nonce": nonce, "hostName": c.peer_name, "hostPlatform": c.peer_platform});
+                self.deliver_viewer(&conn_id, out);
+            }
+            "auth-result" => {
+                let ok = data.get("ok") == Some(&Value::Bool(true));
+                let mut out = Map::new();
+                out.insert("kind".into(), json!("auth-result"));
+                out.insert("ok".into(), json!(ok));
+                if !ok {
+                    out.insert("reason".into(), json!(str_or(data.get("reason"), 32, "bad-code")));
+                    if let Some(r) = data.get("remaining").filter(|r| r.is_number()) {
+                        out.insert("remaining".into(), r.clone());
+                    }
+                    self.controllers[i].pake_keys = None;
+                } else {
+                    if self.controllers[i].state != CState::Auth {
+                        return;
+                    }
+                    // 被控端必须证明自己也知道验证码（SPAKE2 确认值），否则可能是冒充的被控端
+                    let keys = self.controllers[i].pake_keys.take().unwrap_or_default();
+                    let via = data.get("via").and_then(|v| v.as_str()).unwrap_or("");
+                    let confirm = data.get("confirm").and_then(|v| v.as_str()).unwrap_or("");
+                    let Some(key) = auth::viewer_finish(&keys, via, confirm) else {
+                        log::warn!("[session] 被控端确认值校验失败，可能遭到中间人攻击 {conn_id}");
+                        self.send_bye(&conn_id, "insecure");
+                        self.end_controller(&conn_id, "insecure", true);
+                        return;
+                    };
+                    let now = self.now();
+                    let c = &mut self.controllers[i];
+                    c.key = Some(key);
+                    c.state = CState::Active;
+                    c.started_at = now;
+                    log::info!("[session] 控制端认证通过 {conn_id} via {via}");
+                    self.changed();
+                }
+                self.deliver_viewer(&conn_id, Value::Object(out));
+            }
+            "offer" => {
+                let c = &self.controllers[i];
+                let (CState::Active, Some(key)) = (c.state, c.key) else { return };
+                let fmac = data.get("fmac").and_then(|v| v.as_str()).unwrap_or("");
+                if !auth::verify_fingerprint_mac(&key, "offer", sdp_text(data.get("sdp")), fmac) {
+                    log::warn!("[session] offer 的 DTLS 指纹校验失败，可能遭到中间人攻击 {conn_id}");
+                    self.send_bye(&conn_id, "insecure");
+                    self.end_controller(&conn_id, "insecure", true);
+                    return;
+                }
+                let sdp = data.get("sdp").cloned().unwrap_or(Value::Null);
+                self.deliver_viewer(&conn_id, json!({"kind": "offer", "sdp": sdp}));
+            }
+            _ => {
+                // 其余消息（ice / hangup / toast 等）只在认证通过后转给 viewer
+                if self.controllers[i].state != CState::Active {
+                    return;
+                }
+                self.deliver_viewer(&conn_id, data.clone());
+            }
+        }
+    }
+
+    // ---- viewer 窗口 / IPC（按窗口 label 找会话） ----
+
+    pub fn viewer_get_session(&self, label: &str) -> Option<Value> {
+        let c = self.controller_by_label(label)?;
+        Some(json!({
+            "connId": c.conn_id,
+            "peerId": c.peer_id,
+            "peerName": c.peer_name,
+            "peerPlatform": c.peer_platform,
+            "iceServers": self.transport.ice_servers(),
+            "defaultQuality": self.store.data.default_quality,
+        }))
+    }
+
+    pub fn viewer_subscribe(&mut self, label: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        let c = &mut self.controllers[i];
+        c.subscribed = true;
+        let q = std::mem::take(&mut c.queue);
+        let conn_id = c.conn_id.clone();
+        for d in q {
+            self.deliver_viewer(&conn_id, d);
+        }
+    }
+
+    pub fn viewer_submit_code(&mut self, label: &str, code: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        let c = &self.controllers[i];
+        let (CState::Auth, Some(nonce)) = (c.state, c.nonce.clone()) else { return };
+        let ctx = auth::Ctx { nonce, host_id: c.peer_id.clone(), viewer_id: self.device_id() };
+        let ys = c.ys.clone().unwrap_or(Value::Null);
+        let r = auth::viewer_respond(|t| ys.get(t.as_str()).and_then(|v| v.as_str()), code, &ctx);
+        let conn_id = c.conn_id.clone();
+        let c = &mut self.controllers[i];
+        c.nonce = None; // 每个 challenge 只提交一次，失败后被控端会发新的
+        let (mut xs, mut tags) = (Map::new(), Map::new());
+        if let Some(r) = &r {
+            for (t, v) in &r.xs {
+                xs.insert(t.as_str().into(), json!(v));
+            }
+            for (t, v) in &r.tags {
+                tags.insert(t.as_str().into(), json!(v));
+            }
+        }
+        // 对方没有可用的验证方式时也发一次空的 auth，让对方按失败处理并提示
+        c.pake_keys = r.map(|r| r.keys);
+        self.send_signal(&conn_id, json!({"kind": "auth", "xs": xs, "tags": tags}));
+    }
+
+    pub fn viewer_send_signal(&mut self, label: &str, data: &Value) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        let c = &self.controllers[i];
+        if c.state == CState::Ended || !valid_outgoing(data, &VIEWER_KINDS) {
+            return;
+        }
+        let kind = data["kind"].as_str().unwrap_or("");
+        let out = if kind == "answer" {
+            let (CState::Active, Some(key)) = (c.state, c.key) else { return };
+            let Some(fmac) = auth::fingerprint_mac(&key, "answer", sdp_text(data.get("sdp"))) else { return };
+            json!({"kind": "answer", "sdp": data.get("sdp").cloned().unwrap_or(Value::Null), "fmac": fmac})
+        } else if kind != "hangup" && c.state != CState::Active {
+            return;
+        } else {
+            data.clone()
+        };
+        let conn_id = c.conn_id.clone();
+        self.send_signal(&conn_id, out);
+    }
+
+    /// viewer 自己判定会话结束（ICE 失败、超时等）：通知对方并结束，窗口保留以便「重新连接」
+    pub fn viewer_ended(&mut self, label: &str, reason: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        if self.controllers[i].state == CState::Ended {
+            return;
+        }
+        let conn_id = self.controllers[i].conn_id.clone();
+        self.send_bye(&conn_id, reason);
+        self.end_controller(&conn_id, reason, false);
+    }
+
+    pub fn viewer_close(&mut self, label: &str, reason: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        self.controllers[i].allow_close = true;
+        if self.controllers[i].state != CState::Ended {
+            let conn_id = self.controllers[i].conn_id.clone();
+            self.send_bye(&conn_id, reason);
+            self.end_controller(&conn_id, reason, false);
+        }
+        self.fx(Effect::CloseViewerWindow { label: label.into() });
+    }
+
+    pub fn viewer_remember(&mut self, label: &str, dev: &Value) {
+        let Some(c) = self.controller_by_label(label) else { return };
+        let id = dev.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if id != c.peer_id {
+            return;
+        }
+        let name = dev.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or(c.peer_name.clone());
+        let mut platform = valid_peer_platform(dev.get("platform"));
+        if platform.is_empty() {
+            platform = c.peer_platform.clone();
+        }
+        let now = self.now() as f64;
+        self.store.upsert_device(id, &name, &platform, now);
+        self.fx(Effect::Devices);
+    }
+
+    /// 窗口开始加载（首次加载保留排队消息，重载时丢弃旧会话消息）
+    pub fn viewer_page_load_started(&mut self, label: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        let c = &mut self.controllers[i];
+        c.subscribed = false;
+        if c.loads > 0 {
+            c.queue.clear();
+        }
+    }
+
+    /// 页面加载完成：第二次及以后视为「重新连接」
+    pub fn viewer_page_loaded(&mut self, label: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        self.controllers[i].loads += 1;
+        if self.controllers[i].loads > 1 {
+            self.restart_controller(i);
+        }
+    }
+
+    /// 用户点窗口关闭按钮：返回 true 表示阻止关闭（远控进行中先确认）
+    pub fn viewer_close_requested(&mut self, label: &str) -> bool {
+        let Some(i) = self.ctl_idx_label(label) else { return false };
+        let c = &mut self.controllers[i];
+        if c.state != CState::Active || c.allow_close {
+            return false;
+        }
+        if !c.close_prompt {
+            c.close_prompt = true;
+            let who = if c.peer_name.is_empty() { fmt_id(&c.peer_id) } else { format!("{}（{}）", c.peer_name, fmt_id(&c.peer_id)) };
+            let detail = if self.opts.platform == "win" {
+                "Alt+F4 等系统快捷键会作用在本机窗口；要关闭对方的窗口，请用工具栏「快捷键」菜单发送。".to_string()
+            } else {
+                String::new()
+            };
+            self.fx(Effect::AskViewerClose { label: label.into(), message: format!("要断开与 {who} 的远程控制吗？"), detail });
+        }
+        true
+    }
+
+    pub fn viewer_close_prompt_result(&mut self, label: &str, disconnect: bool) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        self.controllers[i].close_prompt = false;
+        if disconnect {
+            self.viewer_close(label, "user");
+        }
+    }
+
+    /// 窗口已销毁
+    pub fn viewer_window_closed(&mut self, label: &str) {
+        let Some(i) = self.ctl_idx_label(label) else { return };
+        let conn_id = self.controllers[i].conn_id.clone();
+        if self.controllers[i].state != CState::Ended {
+            self.send_bye(&conn_id, "closed");
+        }
+        self.controllers.remove(i);
+        self.changed();
+    }
+
+    // =================== 被控端（host） ===================
+
+    fn host_idx(&self, conn_id: &str) -> Option<usize> {
+        self.hosts.iter().position(|h| h.conn_id == conn_id)
+    }
+
+    fn reject_incoming(&mut self, conn_id: &str, reason: &str) {
+        self.send_signal(conn_id, json!({"kind": "auth-result", "ok": false, "reason": reason}));
+        self.send_bye(conn_id, reason);
+    }
+
+    fn on_incoming(&mut self, msg: &Value) {
+        let Some(conn_id) = msg.get("connId").and_then(|v| v.as_str()) else { return };
+        if conn_id.is_empty() || js_len(conn_id) > 128 {
+            return;
+        }
+        let Some(from) = msg.get("from").and_then(|v| v.as_str()) else { return };
+        if !crate::store::is_device_id(from) {
+            return;
+        }
+        if self.host_idx(conn_id).is_some() || self.ctl_idx(conn_id).is_some() {
+            return;
+        }
+        if !self.store.data.allow_remote {
+            self.reject_incoming(conn_id, "disabled");
+            return;
+        }
+        if self.is_locked(from) {
+            self.reject_incoming(conn_id, "locked");
+            return;
+        }
+        if self.host_count(&[HState::Active]) >= MAX_HOST_SESSIONS {
+            self.reject_incoming(conn_id, "busy");
+            return;
+        }
+        // 同一控制端最多 MAX_PENDING_PER_PEER 个待验证会话：再来新的就结束它最早的那个
+        let same: Vec<String> =
+            self.hosts.iter().filter(|x| x.peer_id == from && x.state == HState::Challenge).map(|x| x.conn_id.clone()).collect();
+        if same.len() >= MAX_PENDING_PER_PEER {
+            self.evict_pending(&same[0]);
+        }
+        // 总名额满时淘汰最早的、还没提交过验证码的会话，而不是拒绝新来的
+        if self.host_count(&[HState::Challenge, HState::Confirming]) >= MAX_HOST_PENDING {
+            let victim = self.hosts.iter().find(|x| x.state == HState::Challenge && x.attempts == 0).map(|x| x.conn_id.clone());
+            match victim {
+                None => {
+                    self.reject_incoming(conn_id, "busy");
+                    return;
+                }
+                Some(v) => self.evict_pending(&v),
+            }
+        }
+        self.hosts.push(Host {
+            conn_id: conn_id.into(),
+            peer_id: from.into(),
+            peer_name: str_or(msg.get("fromName"), 64, ""),
+            peer_platform: valid_peer_platform(msg.get("fromPlatform")),
+            state: HState::Challenge,
+            nonce: None,
+            pake: None,
+            key: None,
+            attempts: 0,
+            started_at: 0,
+            ready: false,
+            confirm_seq: 0,
+            pending: None,
+        });
+        log::info!("[session] 收到连接请求 {conn_id} 来自 {}", fmt_id(from));
+        self.fx(Effect::Schedule(AUTH_TIMEOUT_MS, Timer::HostAuth(conn_id.into())));
+        self.send_challenge(conn_id);
+    }
+
+    fn evict_pending(&mut self, conn_id: &str) {
+        self.send_signal(conn_id, json!({"kind": "auth-result", "ok": false, "reason": "busy"}));
+        self.end_host(conn_id, "busy", true);
+    }
+
+    /// 当前可用的验证码
+    fn candidate_codes(&self) -> Vec<(VerifyType, String)> {
+        let mode = self.store.data.verify_mode.as_str();
+        let mut list = vec![];
+        if mode == "temp" || mode == "both" {
+            let t = &self.store.data.temp_code;
+            if !t.is_empty() {
+                list.push((VerifyType::Temp, t.clone()));
+            }
+        }
+        if mode == "fixed" || mode == "both" {
+            let pw = self.store.get_fixed_password();
+            if !pw.is_empty() {
+                list.push((VerifyType::Fixed, pw));
+            }
+        }
+        list
+    }
+
+    fn send_challenge(&mut self, conn_id: &str) {
+        let Some(i) = self.host_idx(conn_id) else { return };
+        let nonce = auth::new_nonce();
+        let hs = auth::host_start(&self.candidate_codes());
+        let h = &mut self.hosts[i];
+        h.nonce = Some(nonce.clone());
+        h.pake = Some(hs.secrets);
+        let mut ys = Map::new();
+        for (t, y) in hs.ys {
+            ys.insert(t.as_str().into(), json!(y));
+        }
+        let msg = json!({
+            "kind": "challenge",
+            "nonce": nonce,
+            "ys": ys,
+            "hostName": self.store.data.device_name,
+            "hostPlatform": self.opts.platform,
+        });
+        self.send_signal(conn_id, msg);
+    }
+
+    fn is_locked(&mut self, peer_id: &str) -> bool {
+        let now = self.now();
+        if self.global_lock_until > now {
+            return true;
+        }
+        match self.locks.get(peer_id).copied() {
+            Some(until) if until > now => true,
+            Some(_) => {
+                self.locks.remove(peer_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// 记录一次失败；返回 Some("peer" | "global") 表示触发了锁定
+    fn record_failure(&mut self, peer_id: &str) -> Option<&'static str> {
+        let now = self.now();
+        let mut list: Vec<u64> = self.failures.get(peer_id).cloned().unwrap_or_default();
+        list.retain(|t| now - t < FAIL_WINDOW_MS);
+        list.push(now);
+        let n = list.len();
+        self.failures.insert(peer_id.into(), list);
+        self.global_failures.retain(|t| now - t < FAIL_WINDOW_MS);
+        self.global_failures.push(now);
+        if self.global_failures.len() >= GLOBAL_FAIL_LIMIT {
+            self.global_failures.clear();
+            self.global_lock_until = now + GLOBAL_LOCK_MS;
+            log::warn!("[session] 验证失败次数过多，暂停接受远程连接 10 分钟");
+            self.fx(Effect::Schedule(GLOBAL_LOCK_MS + 500, Timer::GlobalLock));
+            self.lock_out(None);
+            self.changed();
+            return Some("global");
+        }
+        if n >= FAIL_LIMIT {
+            self.locks.insert(peer_id.into(), now + LOCK_MS);
+            self.failures.remove(peer_id);
+            self.lock_out(Some(peer_id));
+            return Some("peer");
+        }
+        None
+    }
+
+    /// 锁定后结束对应（None 为全部）还在验证中的会话
+    fn lock_out(&mut self, peer_id: Option<&str>) {
+        let ids: Vec<String> = self
+            .hosts
+            .iter()
+            .filter(|x| matches!(x.state, HState::Challenge | HState::Confirming))
+            .filter(|x| peer_id.map(|p| x.peer_id == p).unwrap_or(true))
+            .map(|x| x.conn_id.clone())
+            .collect();
+        for id in ids {
+            self.send_signal(&id, json!({"kind": "auth-result", "ok": false, "reason": "locked"}));
+            self.end_host(&id, "locked", true);
+        }
+    }
+
+    fn host_fail(&mut self, conn_id: &str, reason: &'static str) {
+        self.send_signal(conn_id, json!({"kind": "auth-result", "ok": false, "reason": reason}));
+        self.end_host(conn_id, reason, true);
+    }
+
+    fn on_host_auth(&mut self, conn_id: &str, data: &Value) {
+        let Some(i) = self.host_idx(conn_id) else { return };
+        if self.hosts[i].state != HState::Challenge {
+            return;
+        }
+        let (Some(xs), Some(tags)) = (data.get("xs").filter(|v| v.is_object()), data.get("tags").filter(|v| v.is_object())) else {
+            return;
+        };
+        let h = &mut self.hosts[i];
+        let (Some(nonce), Some(pake)) = (h.nonce.take(), h.pake.take()) else { return };
+        h.attempts += 1;
+        let attempts = h.attempts;
+        let peer_id = h.peer_id.clone();
+
+        if !self.store.data.allow_remote {
+            return self.host_fail(conn_id, "disabled");
+        }
+        if self.is_locked(&peer_id) {
+            return self.host_fail(conn_id, "locked");
+        }
+        let ctx = auth::Ctx { nonce, host_id: self.device_id(), viewer_id: peer_id.clone() };
+        let mut result = auth::host_verify(
+            &pake,
+            |t| xs.get(t.as_str()).and_then(|v| v.as_str()),
+            |t| tags.get(t.as_str()).and_then(|v| v.as_str()),
+            &ctx,
+        );
+        // 发出 challenge 之后验证码被刷新或验证方式被修改：旧码作废
+        if let Some(r) = &result {
+            if !self.candidate_codes().iter().any(|(t, c)| *t == r.t && *c == r.code) {
+                result = None;
+            }
+        }
+        let Some(result) = result else {
+            if self.record_failure(&peer_id).is_some() {
+                if let Some(i) = self.host_idx(conn_id) {
+                    if self.hosts[i].state != HState::Ended {
+                        self.host_fail(conn_id, "locked");
+                    }
+                }
+                return;
+            }
+            let remaining = MAX_ATTEMPTS_PER_CONN.saturating_sub(attempts);
+            log::info!("[session] 验证码错误 {conn_id} 剩余 {remaining} 次");
+            self.send_signal(conn_id, json!({"kind": "auth-result", "ok": false, "reason": "bad-code", "remaining": remaining}));
+            if remaining == 0 {
+                self.end_host(conn_id, "too-many", true);
+                return;
+            }
+            self.send_challenge(conn_id);
+            return;
+        };
+
+        self.failures.remove(&peer_id);
+        if self.host_count(&[HState::Active]) >= MAX_HOST_SESSIONS {
+            return self.host_fail(conn_id, "busy");
+        }
+        if self.store.data.require_confirm && !self.opts.auto_accept {
+            let i = self.host_idx(conn_id).unwrap();
+            let h = &mut self.hosts[i];
+            h.state = HState::Confirming;
+            h.confirm_seq += 1;
+            h.pending = Some(result);
+            let seq = h.confirm_seq;
+            let who = format!(
+                "设备 {}{}",
+                fmt_id(&h.peer_id),
+                if h.peer_name.is_empty() { String::new() } else { format!("（{}）", h.peer_name) }
+            );
+            self.fx(Effect::AskConfirm {
+                conn_id: conn_id.into(),
+                seq,
+                title: "远程控制请求".into(),
+                message: format!("{who} 请求远程控制本机，是否允许？"),
+                detail: "30 秒内未响应将自动拒绝。".into(),
+            });
+            self.fx(Effect::Schedule(CONFIRM_TIMEOUT_MS, Timer::Confirm(conn_id.into(), seq)));
+            return;
+        }
+        self.activate_host(conn_id, result);
+    }
+
+    /// requireConfirm 的结果（用户点击或 30 秒超时）
+    pub fn confirm_result(&mut self, conn_id: &str, seq: u64, allowed: bool) {
+        let Some(i) = self.host_idx(conn_id) else { return };
+        let h = &mut self.hosts[i];
+        if h.state != HState::Confirming || h.confirm_seq != seq {
+            return; // 等待期间会话已结束
+        }
+        let pending = h.pending.take();
+        if !allowed {
+            h.state = HState::Challenge;
+            return self.host_fail(conn_id, "rejected");
+        }
+        if !self.store.data.allow_remote {
+            return self.host_fail(conn_id, "disabled");
+        }
+        if self.host_count(&[HState::Active]) >= MAX_HOST_SESSIONS {
+            return self.host_fail(conn_id, "busy");
+        }
+        if let Some(r) = pending {
+            self.activate_host(conn_id, r);
+        }
+    }
+
+    fn activate_host(&mut self, conn_id: &str, result: auth::HostVerified) {
+        let Some(i) = self.host_idx(conn_id) else { return };
+        let now = self.now();
+        let h = &mut self.hosts[i];
+        h.state = HState::Active;
+        h.key = Some(result.key);
+        h.started_at = now;
+        let (peer_id, peer_platform) = (h.peer_id.clone(), h.peer_platform.clone());
+        self.send_signal(
+            conn_id,
+            json!({"kind": "auth-result", "ok": true, "via": result.t.as_str(), "confirm": auth::host_confirm(&result.key)}),
+        );
+        // 告诉服务器会话已建立（不再计入控制端「未完成会话」上限；信令短暂掉线时保留）
+        self.transport.send(&json!({"type": "session-active", "connId": conn_id}));
+        log::info!("[session] 被控会话已建立 {conn_id} 来自 {} via {}", fmt_id(&peer_id), result.t.as_str());
+        self.fx(Effect::HostStart {
+            conn_id: conn_id.into(),
+            peer_id,
+            peer_platform,
+            ice_servers: self.transport.ice_servers(),
+            quality: self.store.data.default_quality.clone(),
+        });
+        self.changed();
+    }
+
+    fn deliver_host(&mut self, conn_id: &str, data: Value) {
+        self.fx(Effect::HostSignal { conn_id: conn_id.into(), data });
+    }
+
+    fn on_host_signal(&mut self, i: usize, data: &Value) {
+        let conn_id = self.hosts[i].conn_id.clone();
+        let kind = data.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        if kind == "auth" {
+            self.on_host_auth(&conn_id, data);
+            return;
+        }
+        let st = self.hosts[i].state;
+        if kind == "hangup" && st != HState::Active {
+            // 控制端在验证阶段放弃：立即释放待验证名额
+            let mut r = str_or(data.get("reason"), 64, "peer-closed");
+            if r.is_empty() {
+                r = "peer-closed".into();
+            }
+            self.end_host(&conn_id, &r, true);
+            return;
+        }
+        if st != HState::Active || RESERVED_KINDS.contains(&kind) {
+            return;
+        }
+        let out = if kind == "answer" {
+            let fmac = data.get("fmac").and_then(|v| v.as_str()).unwrap_or("");
+            let ok =
+                self.hosts[i].key.map(|k| auth::verify_fingerprint_mac(&k, "answer", sdp_text(data.get("sdp")), fmac)).unwrap_or(false);
+            if !ok {
+                log::warn!("[session] answer 的 DTLS 指纹校验失败，可能遭到中间人攻击 {conn_id}");
+                self.end_host(&conn_id, "insecure", true);
+                return;
+            }
+            json!({"kind": "answer", "sdp": data.get("sdp").cloned().unwrap_or(Value::Null)})
+        } else if kind == "offer" {
+            return; // 被控端不接受 offer
+        } else {
+            data.clone()
+        };
+        self.deliver_host(&conn_id, out);
+    }
+
+    pub fn end_host(&mut self, conn_id: &str, reason: &str, send_bye: bool) {
+        let Some(i) = self.host_idx(conn_id) else { return };
+        if self.hosts[i].state == HState::Ended {
+            return;
+        }
+        let was_active = self.hosts[i].state == HState::Active;
+        let confirming = self.hosts[i].state == HState::Confirming;
+        self.hosts[i].state = HState::Ended;
+        if confirming {
+            self.fx(Effect::CancelConfirm { conn_id: conn_id.into() });
+        }
+        if send_bye {
+            self.send_bye(conn_id, reason);
+        }
+        if was_active {
+            self.fx(Effect::HostStop { conn_id: conn_id.into() });
+        }
+        self.hosts.remove(i);
+        if was_active && self.store.data.refresh_after_session {
+            self.store.refresh_temp_code();
+        }
+        self.update_overlay();
+        self.changed();
+        log::info!("[session] 被控会话结束 {conn_id} {reason}");
+    }
+
+    // ---- 被控端原生管线回调 ----
+
+    pub fn host_get_session(&self, conn_id: &str) -> Option<Value> {
+        let h = self.host(conn_id)?;
+        Some(json!({
+            "connId": h.conn_id,
+            "peerId": h.peer_id,
+            "peerName": h.peer_name,
+            "peerPlatform": h.peer_platform,
+            "iceServers": self.transport.ice_servers(),
+            "quality": self.store.data.default_quality,
+        }))
+    }
+
+    /// 管线发出的 signal（offer 由这里附 fmac）
+    pub fn host_send_signal(&mut self, conn_id: &str, data: &Value) {
+        let Some(i) = self.host_idx(conn_id) else { return };
+        if self.hosts[i].state != HState::Active || !valid_outgoing(data, &HOST_KINDS) {
+            return;
+        }
+        let out = if data["kind"] == "offer" {
+            // 用会话密钥给本端 DTLS 指纹做 MAC，控制端校验后才会接受这个 offer
+            let fmac = self.hosts[i].key.and_then(|k| auth::fingerprint_mac(&k, "offer", sdp_text(data.get("sdp"))));
+            let Some(fmac) = fmac else {
+                log::warn!("[session] offer 缺少 DTLS 指纹，已拒绝发送 {conn_id}");
+                self.end_host(conn_id, "insecure", true);
+                return;
+            };
+            json!({"kind": "offer", "sdp": data.get("sdp").cloned().unwrap_or(Value::Null), "fmac": fmac})
+        } else {
+            data.clone()
+        };
+        self.send_signal(conn_id, out);
+    }
+
+    pub fn host_session_ready(&mut self, conn_id: &str) {
+        let Some(i) = self.host_idx(conn_id) else { return };
+        if self.hosts[i].state != HState::Active {
+            return;
+        }
+        self.hosts[i].ready = true;
+        self.update_overlay();
+    }
+
+    pub fn host_close(&mut self, conn_id: &str, reason: &str) {
+        self.end_host(conn_id, if reason.is_empty() { "host-closed" } else { reason }, true);
+    }
+
+    // =================== 悬浮条 ===================
+
+    pub fn get_overlay_sessions(&self) -> Vec<Value> {
+        self.hosts
+            .iter()
+            .filter(|h| h.state == HState::Active && h.ready)
+            .map(|h| json!({"connId": h.conn_id, "peerId": h.peer_id, "peerName": h.peer_name, "peerPlatform": h.peer_platform, "startedAt": h.started_at}))
+            .collect()
+    }
+
+    pub fn overlay_disconnect(&mut self, target: &str) {
+        if target == "all" {
+            let ids: Vec<String> = self.hosts.iter().filter(|h| h.state == HState::Active).map(|h| h.conn_id.clone()).collect();
+            for id in ids {
+                self.end_host(&id, "host-disconnected", true);
+            }
+            return;
+        }
+        self.end_host(target, "host-disconnected", true);
+    }
+
+    fn update_overlay(&mut self) {
+        let list = self.get_overlay_sessions();
+        self.fx(Effect::Overlay(list));
+    }
+
+    // =================== 计时器 ===================
+
+    pub fn on_timer(&mut self, t: &Timer) {
+        match t {
+            Timer::ControllerConnect(id) => {
+                if self.ctl_idx(id).map(|i| self.controllers[i].state == CState::Connecting).unwrap_or(false) {
+                    self.send_bye(id, "timeout");
+                    self.deliver_viewer(id, json!({"kind": "connect-error", "reason": "timeout"}));
+                    self.end_controller(id, "timeout", false);
+                }
+            }
+            Timer::HostAuth(id) => {
+                if self.host(id).map(|h| matches!(h.state, HState::Challenge | HState::Confirming)).unwrap_or(false) {
+                    self.end_host(id, "timeout", true);
+                }
+            }
+            Timer::Confirm(id, seq) => self.confirm_result(id, *seq, false),
+            Timer::GlobalLock => self.changed(),
+        }
+    }
+
+    // =================== 路由 ===================
+
+    fn on_signal(&mut self, msg: &Value) {
+        let Some(data) = msg.get("data").filter(|d| d.is_object()) else { return };
+        if !data.get("kind").map(|k| k.is_string()).unwrap_or(false) {
+            return;
+        }
+        let conn_id = msg.get("connId").and_then(|v| v.as_str()).unwrap_or("");
+        let from = msg.get("from").cloned().unwrap_or(Value::Null);
+        let from_ok = |peer: &str| !is_truthy(&from) || from.as_str() == Some(peer);
+        if let Some(i) = self.ctl_idx(conn_id) {
+            if from_ok(&self.controllers[i].peer_id) {
+                self.on_controller_signal(i, data);
+            }
+            return;
+        }
+        if let Some(i) = self.host_idx(conn_id) {
+            if from_ok(&self.hosts[i].peer_id) {
+                self.on_host_signal(i, data);
+            }
+        }
+    }
+
+    fn on_bye(&mut self, msg: &Value) {
+        let mut reason = str_or(msg.get("reason"), 64, "peer-closed");
+        if reason.is_empty() {
+            reason = "peer-closed".into();
+        }
+        let conn_id = msg.get("connId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if self.ctl_idx(&conn_id).is_some() {
+            self.end_controller(&conn_id, &reason, true);
+            return;
+        }
+        if self.host_idx(&conn_id).is_some() {
+            self.end_host(&conn_id, &reason, false);
+        }
+    }
+
+    // =================== 历史设备 / presence ===================
+
+    /// 发一次 presence 查询；没有历史设备或离线时返回 false
+    pub fn poll_presence(&mut self) -> bool {
+        let ids: Vec<&String> = self.store.data.devices.iter().map(|d| &d.id).take(200).collect();
+        if ids.is_empty() || !self.transport.online() {
+            return false;
+        }
+        self.transport.send(&json!({"type": "presence", "ids": ids}))
+    }
+
+    fn on_presence(&mut self, msg: &Value) {
+        let Some(online) = msg.get("online").and_then(|v| v.as_object()) else { return };
+        for (id, v) in online {
+            if crate::store::is_device_id(id) {
+                self.presence.insert(id.clone(), *v == Value::Bool(true));
+            }
+        }
+        self.fx(Effect::Devices);
+    }
+
+    pub fn devices_with_presence(&self) -> Vec<Value> {
+        let online = self.transport.online();
+        self.store
+            .data
+            .devices
+            .iter()
+            .map(|d| {
+                let mut v = d.to_json();
+                let p = if online { self.presence.get(&d.id).map(|b| json!(b)).unwrap_or(Value::Null) } else { Value::Null };
+                v["online"] = p;
+                v
+            })
+            .collect()
+    }
+}

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/ppdesk-auth",
+  "crates/ppdesk-signal",
+  "crates/ppdesk-core",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+ppdesk-auth = { path = "crates/ppdesk-auth" }
+ppdesk-signal = { path = "crates/ppdesk-signal" }
+ppdesk-core = { path = "crates/ppdesk-core" }
+
+num-bigint = "0.4.6"
+num-traits = "0.2"
+sha2 = "0.10.9"
+hmac = "0.12.1"
+subtle = "2.6"
+hex = "0.4.3"
+getrandom = "0.2.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "=0.7.1"
+log = "0.4"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+
+# 大数运算在 debug/test 下也要快（SPAKE2 2048 位 modpow），否则单测很慢
+[profile.dev.package.num-bigint]
+opt-level = 3
+[profile.dev.package.ppdesk-auth]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

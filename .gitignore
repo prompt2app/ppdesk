@@ -5,3 +5,7 @@ server/data/
 .DS_Store
 test-results/
 deploy/.env
+desktop/target/
+desktop/node_modules/
+desktop/src-tauri/gen/
+desktop/tests/screenshots/

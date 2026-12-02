@@ -1,0 +1,15 @@
+[package]
+name = "ppdesk-signal"
+description = "PP远程信令客户端（移植自 src/main/signaling.js）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde_json.workspace = true
+log.workspace = true

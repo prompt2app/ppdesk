@@ -1,0 +1,105 @@
+name: Rust 版桌面端
+
+# 只在 feat/rust 分支（以及手动触发）运行；不影响现有的 release.yml（它只在 v* tag 触发）
+on:
+  push:
+    branches: [feat/rust]
+    paths:
+      - 'desktop/**'
+      - 'src/renderer/**'
+      - 'src/main/auth.js'
+      - 'server/**'
+      - '.github/workflows/desktop-rs.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-rs-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    working-directory: desktop
+
+jobs:
+  vectors:
+    name: 测试向量 / 界面同步检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 用 Electron 源码重新生成认证向量，应与提交的一致
+        run: |
+          node testdata/gen-auth-vectors.js "$GITHUB_WORKSPACE" testdata/auth-vectors.json
+          git diff --exit-code -- testdata/
+      - name: desktop/ui 与 src/renderer 同步
+        run: node scripts/sync-ui.mjs --check
+
+  rust:
+    name: cargo test / clippy / release 构建（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 工具链（版本由 desktop/rust-toolchain.toml 决定）
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: cargo fmt --check
+        if: runner.os == 'macOS'
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --features ppdesk/dev-flags -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace
+      - name: cargo build --release（正式包配置，不含 dev-flags）
+        run: cargo build --release -p ppdesk --features custom-protocol
+      - name: 可执行文件体积
+        shell: bash
+        run: |
+          for x in target/release/ppdesk target/release/ppdesk.exe; do
+            if [ -f "$x" ]; then echo "### ${{ runner.os }} $x：$(( $(wc -c < "$x") / 1024 )) KB" | tee -a "$GITHUB_STEP_SUMMARY"; fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppdesk-rs-${{ runner.os }}
+          path: |
+            desktop/target/release/ppdesk
+            desktop/target/release/ppdesk.exe
+          if-no-files-found: warn
+
+  interop-mac:
+    name: 与 Electron 版认证互通（macOS）
+    runs-on: macos-latest
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: 安装 Electron 版与信令服务器依赖
+        working-directory: .
+        run: |
+          npm ci
+          npm ci --prefix server
+      - name: 认证互通测试（信令服务器 127.0.0.1:8877）
+        run: node tests/interop-auth.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: interop-screenshots
+          path: desktop/tests/screenshots/
+          if-no-files-found: ignore

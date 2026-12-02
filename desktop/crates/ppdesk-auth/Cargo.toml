@@ -1,0 +1,18 @@
+[package]
+name = "ppdesk-auth"
+description = "PP远程 SPAKE2 验证码认证与 DTLS 指纹绑定（与 src/main/auth.js 字节级兼容）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+num-bigint.workspace = true
+num-traits.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
