@@ -35,6 +35,9 @@ function stepLog(name) {
   step++;
   log(`步骤 ${step}：${name}`);
 }
+// webrtc-rs / Tauri 的无害 ERROR：发往不可达网卡（VPN、Hyper-V 虚拟网卡）的包、对端 mDNS 候选解析超时（其它候选可用）、
+// WebView2 自动请求 favicon.ico
+const BENIGN_ERROR = /Failed to write packet to|mDNS Query \d+ timed out|asset not found: favicon\.ico/;
 function assert(cond, msg) {
   if (!cond) throw new Error('断言失败：' + msg);
 }
@@ -96,7 +99,7 @@ async function startRust() {
     for (const line of String(d).split('\n')) {
       if (process.env.E2E_VERBOSE && line.trim()) console.log('  [rust] ' + line);
       // ICE 连通性检查会试所有候选对，发往不可达地址（VPN / 虚拟网卡）的包失败是正常的
-      if (/ (ERROR|FATAL) /.test(line) && !/Failed to write packet to/.test(line)) errors.push('[rust] ' + line);
+      if (/ (ERROR|FATAL) /.test(line) && !BENIGN_ERROR.test(line)) errors.push('[rust] ' + line);
     }
   });
   const stop = () => proc.exitCode === null && proc.kill('SIGTERM');
