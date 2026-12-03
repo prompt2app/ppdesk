@@ -66,7 +66,8 @@ function checkNativeDir(dir, bad) {
     if (!lic || !allowed(lic)) bad.push(`vcpkg 的 libvpx 许可变成了 ${lic}`);
     if (!/^1\./.test(String(pkg.versionInfo))) bad.push(`vcpkg 的 libvpx 版本 ${pkg.versionInfo} 不是 1.x（结构体布局按 1.x 手写，需核对 vpx.rs 的 ABI 版本）`);
     const want = NATIVE.find((n) => n.name === 'libvpx').winVersion;
-    if (String(pkg.versionInfo) !== want) bad.push(`vcpkg 的 libvpx 版本 ${pkg.versionInfo} 与第三方声明登记的 Windows 版本 ${want} 不同：请改 check-licenses.mjs 的 winVersion 并重新生成 THIRD_PARTY_NOTICES.txt`);
+    // vcpkg 的 versionInfo 带移植修订号（如 1.16.0#3），只比上游版本
+    if (String(pkg.versionInfo).replace(/#\d+$/, '') !== want) bad.push(`vcpkg 的 libvpx 版本 ${pkg.versionInfo} 与第三方声明登记的 Windows 版本 ${want} 不同：请改 check-licenses.mjs 的 winVersion 并重新生成 THIRD_PARTY_NOTICES.txt`);
     return;
   }
   const lic = path.join(dir, 'LICENSE');
