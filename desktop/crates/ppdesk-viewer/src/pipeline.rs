@@ -354,6 +354,7 @@ fn video_thread(codec: Codec, rx: mpsc::Receiver<RtpIn>, sh: &Shared, ev: &Event
     }
     let fake_decode_fail = crate::fake_fail() == Some("decode");
     let mut asm = Assembler::new(codec);
+    let mut guard = DecodeGuard::new(codec);
     let mut size = (0u32, 0u32);
     let mut key_fail = 0u32;
     let mut last_stats = Instant::now();
@@ -407,9 +408,25 @@ fn video_thread(codec: Codec, rx: mpsc::Receiver<RtpIn>, sh: &Shared, ev: &Event
             ev(PipeEvent::Pli);
         }
         for f in frames {
+            if let Err(e) = guard.before(&f) {
+                log::warn!("[viewer] {e}，请求关键帧");
+                asm.on_decode_error(Instant::now());
+                if asm.take_pli() {
+                    ev(PipeEvent::Pli);
+                }
+                break;
+            }
             let t0 = Instant::now();
             let r = decode_checked(dec.as_mut(), &f, fake_decode_fail);
             let decoded = Instant::now();
+            if r.is_ok() && guard.after(matches!(r, Ok(Some(_)))) {
+                log::warn!("[viewer] 连续 {STARVE_FRAMES} 帧解码器没有输出，请求关键帧");
+                asm.on_decode_error(Instant::now());
+                if asm.take_pli() {
+                    ev(PipeEvent::Pli);
+                }
+                break;
+            }
             match r {
                 Ok(Some(frame)) => {
                     key_fail = 0;
@@ -470,6 +487,54 @@ fn video_thread(codec: Codec, rx: mpsc::Receiver<RtpIn>, sh: &Shared, ev: &Event
 }
 
 const OVERSIZE: &str = "画面尺寸超限";
+
+/// 连续这么多帧交给解码器都没有输出（约 1 秒）：当作解码器卡住，请求关键帧
+const STARVE_FRAMES: u32 = 30;
+
+/// 解码前后的兜底检查（组帧器只保证包齐，保证不了解码器真能出帧）：
+/// - H.264：关键帧的第一个包（SPS/PPS）丢了、等重传时放弃了，组帧器会从 IDR slice 开始组出一个没有参数集的关键帧；
+///   解码器从没见过参数集时（新建的 MF 解码器）只会一直要更多输入、不报错，画面就永远不出来——这时直接按解码失败请求关键帧；
+/// - 任何解码器连续 [`STARVE_FRAMES`] 帧没有输出：同样请求关键帧（不计入关键帧连续失败次数）
+struct DecodeGuard {
+    codec: Codec,
+    have_params: bool,
+    starved: u32,
+}
+
+impl DecodeGuard {
+    fn new(codec: Codec) -> Self {
+        Self { codec, have_params: false, starved: 0 }
+    }
+
+    /// 能不能交给解码器
+    fn before(&mut self, f: &AssembledFrame) -> Result<(), String> {
+        if self.codec != Codec::H264 || !f.key {
+            return Ok(());
+        }
+        let nals = depack::annexb_nals(&f.data);
+        let has = |t: u8| nals.iter().any(|n| n[0] & 0x1f == t);
+        if has(depack::NAL_SPS) && has(depack::NAL_PPS) {
+            self.have_params = true;
+        } else if !self.have_params {
+            return Err("关键帧缺 SPS/PPS（参数集的包丢了），解码器还没见过参数集".into());
+        }
+        Ok(())
+    }
+
+    /// 解完一帧：有没有输出。返回 true 表示解码器卡住了
+    fn after(&mut self, got: bool) -> bool {
+        if got {
+            self.starved = 0;
+            return false;
+        }
+        self.starved += 1;
+        if self.starved >= STARVE_FRAMES {
+            self.starved = 0;
+            return true;
+        }
+        false
+    }
+}
 
 /// 解一帧，前后检查尺寸：VP8 关键帧先看帧头（不让 libvpx 按超大尺寸分配），解出来的帧再统一检查一次
 fn decode_checked(dec: &mut dyn decode::Decoder, f: &AssembledFrame, fake_fail: bool) -> Result<Option<DecodedFrame>, String> {
@@ -753,6 +818,31 @@ mod tests {
             wait: Duration::ZERO,
             recovered: false,
         }
+    }
+
+    /// 关键帧的 SPS/PPS 包丢了：解码器没见过参数集时不交给它（否则 MF 一直要输入、画面永远不出来），见过之后照常解；
+    /// 解码器长时间没有输出也要请求关键帧
+    #[test]
+    fn decode_guard_needs_params_and_output() {
+        let h = |key: bool, nals: &[u8]| {
+            let mut f = af(key, 1);
+            f.codec = Codec::H264;
+            for &t in nals {
+                f.data.extend_from_slice(&[0, 0, 0, 1, 0x60 | t, 0x88, 0x84]);
+            }
+            f
+        };
+        let mut g = DecodeGuard::new(Codec::H264);
+        assert!(g.before(&h(true, &[5])).is_err(), "没见过参数集、关键帧只有 IDR");
+        assert!(g.before(&h(true, &[7, 5])).is_err(), "只有 SPS 没有 PPS");
+        assert!(g.before(&h(true, &[7, 8, 5])).is_ok());
+        assert!(g.before(&h(true, &[5])).is_ok(), "见过参数集之后单独的 IDR 可以解");
+        assert!(g.before(&h(false, &[1])).is_ok());
+        assert!(DecodeGuard::new(Codec::Vp8).before(&af(true, 1)).is_ok());
+        let stuck = (0..STARVE_FRAMES).map(|_| g.after(false)).filter(|&x| x).count();
+        assert_eq!(stuck, 1);
+        assert!(!g.after(true));
+        assert!(!g.after(false), "有输出后重新计数");
     }
 
     #[test]

@@ -692,7 +692,14 @@ async function main() {
       '| 播放 | 命中 | p50 ms | p90 ms | max ms | 事件→抓到 / 抓屏→上屏 p50 | 连续移动 fps | 卡顿 | CPU / 内存 | 画面 | RTT |',
       '|---|---|---|---|---|---|---|---|---|---|---|', ...rows, ''].join('\n'));
   }
-  if (!process.env.LAT_KEEP) fs.rmSync(TMP, { recursive: true, force: true });
+  // Windows 上 WebView2 子进程退出稍晚，临时目录可能还被占用：重试，仍删不掉只提示（不影响测量结果）
+  if (!process.env.LAT_KEEP) {
+    try {
+      fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    } catch (e) {
+      console.warn(`临时目录没删掉（${e.code}）：${TMP}`);
+    }
+  }
   else log("临时目录保留", TMP);
   const bad = result.modes.filter((m) => m.errors.length || m.summary.hits < m.summary.n * 0.8);
   if (bad.length) {
