@@ -1,7 +1,8 @@
-//! PP远程（PPDesk）Rust 版：Tauri 2 应用壳。
+//! PP远程（PPDesk）Rust 版（发布名「PP远程 Rust预览版」，与 Electron 版并存，见 brand.rs）：Tauri 2 应用壳。
 //! 核心逻辑在 ppdesk-core；这里只负责窗口、托盘、菜单、对话框、剪贴板等原生能力和 window.ppdesk 桥接命令。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brand;
 mod commands;
 mod devflags;
 mod e2e;
@@ -15,8 +16,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Manager;
 
-/// userData：PPDESK_USER_DATA 覆盖；否则沿用 Electron 版目录（mac ~/Library/Application Support/PP远程，
-/// Windows %APPDATA%\PP远程），升级后设备 ID、历史设备、设置都不变
+/// userData：PPDESK_USER_DATA 覆盖；否则用预览版自己的目录（mac ~/Library/Application Support/dev.prompt2app.ppdesk.rs，
+/// Windows %APPDATA%\dev.prompt2app.ppdesk.rs），**不与 Electron 版的「PP远程」目录共用**：两者同时运行时设备 ID、配置、日志互不干扰
 fn user_data_dir() -> (PathBuf, bool) {
     if let Some(p) = std::env::var_os("PPDESK_USER_DATA").filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
@@ -24,16 +25,18 @@ fn user_data_dir() -> (PathBuf, bool) {
         return (p, true);
     }
     let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
-    (base.join("PP远程"), false)
+    (brand::default_user_data(&base), false)
 }
 
 fn main() {
     let (user_data, overridden) = user_data_dir();
     let log_file = filelog::init(&user_data);
-    let version = env!("CARGO_PKG_VERSION").to_string();
+    let version = brand::display_version();
     let env_server = std::env::var("PPDESK_SERVER").ok().filter(|s| !s.trim().is_empty());
     log::info!(
-        "[main] PP远程 Rust 版 {version} 启动：{} {}，userData {}，日志 {}{}",
+        "[main] {} {version}（{}）启动：{} {}，userData {}，日志 {}{}",
+        brand::PRODUCT_NAME,
+        brand::IDENTIFIER,
         std::env::consts::OS,
         std::env::consts::ARCH,
         user_data.display(),

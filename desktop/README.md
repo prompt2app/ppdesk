@@ -24,6 +24,8 @@
 | `scripts/check-licenses.mjs` | 依赖许可检查（全部平台的 cargo 依赖与静态链接的 libvpx 都须与 AGPL-3.0-only 兼容）；生成 / 核对 `THIRD_PARTY_NOTICES.txt`（CI 里跑） |
 | `THIRD_PARTY_NOTICES.txt`、`licenses/` | 第三方版权与许可声明（libvpx 的 LICENSE / PATENTS + 每个 Rust 依赖的许可文本），由 `check-licenses.mjs --notices` 生成，经 `bundle.resources` 打进安装包 |
 | `tests/latency-rs.mjs` | 鼠标事件 → 画面变化延迟（WebView 播放与原生同一把尺子：探针块亮度 + rVFC / 原生上屏时刻）；本机或 `--ssh gwin` |
+| `tests/package-check.mjs` | 安装包检查：dmg（挂载核对 Info.plist、第三方声明、签名、架构）/ NSIS（静默安装 → 文件、卸载项、快捷方式 → 静默卸载），`--launch` 启动一次核对用的是预览版自己的配置目录、Electron 版配置没被动；`release-rs.yml` 里跑 |
+| `RELEASE-NOTES-RS.md` | GitHub Release 说明（与 Electron 版的区别、安装与首次打开方法） |
 | `tests/auth-crosscheck.mjs` | `ppdesk-auth` 与 `auth.js` 的随机交叉验证（真随机握手双向互跑 + 随机输入比对，不需要网络） |
 
 ## 常用命令（在 `desktop/` 下）
@@ -33,7 +35,7 @@ cargo test --workspace                                   # 单元测试（含全
 cargo clippy --workspace --all-targets --features ppdesk/dev-flags -- -D warnings
 cargo xwin clippy --target x86_64-pc-windows-msvc --workspace --all-targets --features ppdesk/dev-flags -- -D warnings   # 在 mac 上检查 Windows 代码
 node scripts/check-licenses.mjs --list                   # 依赖许可检查
-cargo run -p ppdesk                                      # 开发运行（用正式 userData，会和已安装的 Electron 版共用设备 ID，测试请设 PPDESK_USER_DATA）
+cargo run -p ppdesk                                      # 开发运行（用预览版的 userData dev.prompt2app.ppdesk.rs，不与 Electron 版共用；会与已安装的预览版共用，测试请设 PPDESK_USER_DATA）
 PPDESK_USER_DATA=/tmp/pp-a PPDESK_SERVER=ws://127.0.0.1:8877 cargo run -p ppdesk --features dev-flags
 node scripts/sync-ui.mjs                                 # 改了 src/renderer 之后同步界面
 node tests/interop-auth.mjs                              # 互通测试（先在仓库根目录 npm ci、npm ci --prefix server）
@@ -47,7 +49,8 @@ cargo run -p ppdesk-media --example probe 3              # 探测本机屏幕录
 cargo run -p ppdesk-media --example cursor 5             # 打印光标位置与形状 5 秒（mac 另打印标准光标特征）
 node tests/auth-crosscheck.mjs 300                       # 与 auth.js 随机交叉验证
 cargo build --release -p ppdesk --features custom-protocol   # 正式配置的可执行文件
-npx tauri build --bundles dmg                            # 打安装包（M6 完善签名与体积检查）
+PPDESK_REQUIRE_VPX=1 npx tauri build --bundles dmg       # 打安装包（发版用 release-rs.yml，见下面「发布」）
+node tests/package-check.mjs --dmg target/release/bundle/dmg/*.dmg --launch   # 检查安装包
 ```
 
 环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）、`PPDESK_VIEWER=webview`（控制端不用原生播放，回到 WebView 播放）正式包也认；
@@ -67,8 +70,32 @@ Windows 原生控制端的排障变量（正式包也认）：`PPDESK_WIN_SURFAC
 ## 代理软件
 
 开了 Clash 等代理（尤其 TUN / 增强模式）时，PP远程的 UDP 直连会被代理接管，表现为连不上或只能走中转、延迟高。
-请在代理规则里让 PP远程直连：Clash 规则加 `PROCESS-NAME,PPDesk,DIRECT`（Windows 写 `PROCESS-NAME,PPDesk.exe,DIRECT`；
-开发版进程名是 `ppdesk` / `ppdesk.exe`），放在其它规则前面。
+请在代理规则里让 PP远程直连：Rust 预览版安装后的进程名是 `PPDeskRS`，Clash 规则加 `PROCESS-NAME,PPDeskRS,DIRECT`
+（Windows 写 `PROCESS-NAME,PPDeskRS.exe,DIRECT`；Electron 版是 `PP远程` / `PP远程.exe`；开发版进程名是 `ppdesk` / `ppdesk.exe`），放在其它规则前面。
+
+## 发布（PP远程 Rust预览版，SPEC-RS §19）
+
+与已安装的 Electron 版「PP远程」**并存、互不覆盖**：
+
+| | Electron 版 | Rust 预览版 |
+|---|---|---|
+| productName（.app 名、Windows 安装目录 / 快捷方式 / 卸载项） | `PP远程` | `PP远程 Rust预览版` |
+| identifier（Bundle ID、单实例锁、mac 权限、WebKit 数据、AppUserModelID） | `dev.prompt2app.ppdesk` | `dev.prompt2app.ppdesk.rs` |
+| 可执行文件 / 进程名 | `PP远程` / `PP远程.exe` | `PPDeskRS` / `PPDeskRS.exe` |
+| userData（config.json、logs/ppdesk.log、WebView 数据） | `<配置目录>/PP远程` | `<配置目录>/dev.prompt2app.ppdesk.rs` |
+| Windows 安装位置 / 卸载项 | `%LOCALAPPDATA%\Programs\ppdesk`、`Uninstall\{GUID}` | `%LOCALAPPDATA%\PP远程 Rust预览版`、`Uninstall\PP远程 Rust预览版` |
+| 开机自启 | Login Items / 注册表 Run | 未实现（默认关） |
+
+名字集中在 `src-tauri/src/brand.rs`，单测核对它与 `tauri.conf.json` 一致、与根目录 `package.json` 的 Electron 配置都不同。
+不注册 URL scheme、不建计划任务。mac 的屏幕录制 / 辅助功能按新 Bundle ID 单独授权；ad-hoc 签名下每次更新可能要重新勾选。
+
+- 版本号取 `tauri.conf.json` 的 `version`（与 Cargo 工作区一致），界面与信令里显示为 `0.2.0 Rust预览版`；
+- **tag 用 `rs-v<版本>`（例如 `rs-v0.2.0`），不能用 `v*`**（会触发 Electron 版的 `release.yml`）；
+- `.github/workflows/release-rs.yml`：rs-v* tag → 打 mac arm64 / x64 dmg、Windows x64 NSIS（内嵌 WebView2 引导器），文件名
+  `PPDeskRS-<版本>-preview-{mac-arm64,mac-x64}.dmg`、`PPDeskRS-<版本>-preview-win-x64-setup.exe`，各附 `.sha256`，
+  `package-check.mjs` 检查后建 GitHub Release：**`--prerelease --latest=false`**，发布后核对 latest 没变（Electron 版的 latest 链接不受影响）；
+- 在分支上 `gh workflow run release-rs.yml --ref feat/rust` = 试运行，只产出 artifacts；推 tag 后 2 分钟没看到运行就 `gh workflow run release-rs.yml --ref rs-v0.2.0` 补跑；
+- 签名与 Electron 版一致：mac ad-hoc、Windows 不签名；首次打开方法写在 `RELEASE-NOTES-RS.md`。
 
 ## 许可与自查
 

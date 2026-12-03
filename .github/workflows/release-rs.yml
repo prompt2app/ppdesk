@@ -1,0 +1,208 @@
+name: Rust 预览版打包发布
+
+# PP远程 Rust预览版（desktop/，Tauri）的安装包。与 Electron 版的 release.yml 完全分开：
+# - rs-v* tag（例如 rs-v0.2.0）：打包 → 建 GitHub Release，**prerelease 且不成为 latest**（Electron 版的下载链接、官网、README 都指向 latest）；
+#   tag 不能用 v* 开头（会触发 release.yml）。
+# - workflow_dispatch 在分支上运行（例如 feat/rust）= 试运行：只产出 artifacts，不建 Release；
+#   在 rs-v* tag 上运行（推 tag 后 push 事件丢了时补跑：gh workflow run release-rs.yml --ref rs-v0.2.0）= 正式发布。
+# - 改了本文件推到 feat/rust 时也试运行一次（同样只产出 artifacts）。
+# 产物：mac arm64 / x64 dmg、Windows x64 NSIS 安装包（WebView2 引导器内嵌），各附 .sha256；包里有 THIRD_PARTY_NOTICES.txt 与 LICENSE。
+# 签名与 Electron 版一致：mac ad-hoc（没有 Developer ID），Windows 不签名。
+on:
+  push:
+    tags: ['rs-v*']
+    branches: [feat/rust]
+    paths: ['.github/workflows/release-rs.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: release-rs-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # 发版构建必须链接 libvpx（否则原生控制端解不了 Electron 被控端的 VP8 画面）
+  PPDESK_REQUIRE_VPX: '1'
+
+defaults:
+  run:
+    working-directory: desktop
+    shell: bash
+
+jobs:
+  build:
+    name: 打包（${{ matrix.name }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mac-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundle: dmg
+          - name: mac-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundle: dmg
+          - name: win-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: 版本号与 tag 一致（tag 运行时）
+        run: |
+          ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          echo "PPDESK_VERSION=$ver" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [ "$GITHUB_REF_NAME" = "rs-v$ver" ] || { echo "::error::tag $GITHUB_REF_NAME 与 tauri.conf.json 的版本 $ver 不一致（应为 rs-v$ver）"; exit 1; }
+          fi
+          echo "版本 $ver（${{ matrix.name }}）"
+      - name: Rust 工具链（版本由 desktop/rust-toolchain.toml 决定）
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: release-${{ matrix.target }}
+      # ---------------- libvpx（只含 VP8 解码器，BSD-3，SPEC-RS §18.12）
+      - name: libvpx 路径（mac）
+        if: runner.os == 'macOS'
+        run: echo "PPDESK_LIBVPX_DIR=$RUNNER_TEMP/libvpx-1.17.0-${{ matrix.target }}" >> "$GITHUB_ENV"
+      - name: libvpx 缓存（mac）
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/libvpx-1.17.0-${{ matrix.target }}
+          key: libvpx-1.17.0-${{ matrix.target }}-${{ hashFiles('desktop/scripts/build-libvpx.sh') }}
+      - name: nasm（x64 的 libvpx 汇编需要）
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: command -v nasm || brew install nasm
+      - name: 编译 libvpx（mac；已缓存则跳过）
+        if: runner.os == 'macOS'
+        run: bash scripts/build-libvpx.sh ${{ matrix.target }}
+      - name: libvpx 路径（Windows：vcpkg，静态库 + 动态 CRT）
+        if: runner.os == 'Windows'
+        run: |
+          echo "VCPKG_REV=$(git -C "$VCPKG_INSTALLATION_ROOT" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "PPDESK_LIBVPX_DIR=$RUNNER_TEMP\vcpkg-installed\x64-windows-static-md" >> "$GITHUB_ENV"
+      - name: libvpx 缓存（Windows）
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-installed
+          key: vcpkg-libvpx-x64-windows-static-md-${{ env.VCPKG_REV }}
+      - name: 编译 libvpx（Windows，vcpkg；已缓存则跳过）
+        if: runner.os == 'Windows'
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:PPDESK_LIBVPX_DIR\lib\vpx.lib") -and -not (Test-Path "$env:PPDESK_LIBVPX_DIR\lib\vpxmd.lib")) {
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static-md --x-install-root="$env:RUNNER_TEMP\vcpkg-installed"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: 依赖许可与第三方声明是最新的（含实际链接的 libvpx）
+        run: node scripts/check-licenses.mjs --native-dir "$PPDESK_LIBVPX_DIR"
+      - name: 品牌 / 并存单测（名字、标识、目录与 Electron 版不同）
+        run: cargo test -p ppdesk brand
+      # ---------------- 打包
+      - name: 安装 Tauri CLI
+        run: npm ci
+      - name: tauri build
+        run: npx tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }}
+      - name: 改成 ASCII 文件名、算 sha256
+        run: |
+          # 相对路径（desktop/ 下的 ../dist-rs）：Windows 的 Git Bash 与 node 都认
+          out="../dist-rs"
+          mkdir -p "$out"
+          b="target/${{ matrix.target }}/release/bundle"
+          if [ "${{ matrix.bundle }}" = dmg ]; then
+            src=$(ls "$b"/dmg/*.dmg | head -1)
+            name="PPDeskRS-${PPDESK_VERSION}-preview-${{ matrix.name }}.dmg"
+          else
+            src=$(ls "$b"/nsis/*-setup.exe | head -1)
+            name="PPDeskRS-${PPDESK_VERSION}-preview-${{ matrix.name }}-setup.exe"
+          fi
+          [ -f "$src" ] || { echo "::error::找不到打包产物（$b）"; ls -R "$b"; exit 1; }
+          cp "$src" "$out/$name"
+          (cd "$out"
+          if command -v sha256sum >/dev/null; then sha256sum "$name" > "$name.sha256"; else shasum -a 256 "$name" > "$name.sha256"; fi
+          cat "$name.sha256"
+          echo "### ${{ matrix.name }}：\`$name\` $(( $(wc -c < "$name") / 1024 )) KB" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$(cat "$name.sha256")\`" >> "$GITHUB_STEP_SUMMARY")
+          echo "PKG=$out/$name" >> "$GITHUB_ENV"
+      - name: 安装包检查（mac：挂载 dmg 核对 Info.plist / 声明 / 签名，并启动一次核对新配置目录）
+        if: runner.os == 'macOS'
+        run: node tests/package-check.mjs --dmg "$PKG" --arch ${{ matrix.name == 'mac-x64' && 'x64' || 'arm64' }} --launch
+      - name: 安装包检查（Windows：静默安装 → 核对文件、卸载项、快捷方式 → 启动一次 → 静默卸载）
+        if: runner.os == 'Windows'
+        run: node tests/package-check.mjs --nsis "$PKG" --launch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppdesk-rs-release-${{ matrix.name }}
+          path: dist-rs/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release（prerelease，不设为 latest）
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/rs-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-rs
+          pattern: ppdesk-rs-release-*
+          merge-multiple: true
+      - name: 产物齐全、sha256 校验
+        run: |
+          cd dist-rs
+          ls -la
+          ls *-mac-arm64.dmg *-mac-x64.dmg *-win-x64-setup.exe
+          cat *.sha256 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: 记下当前 latest（发布后核对没变）
+        run: |
+          before=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "latest：$before"
+          case "$before" in rs-*) echo "::error::latest 已经是 Rust 预览版 $before"; exit 1;; esac
+          echo "LATEST_BEFORE=$before" >> "$GITHUB_ENV"
+      - name: 创建 / 更新 Release
+        run: |
+          ver="${GITHUB_REF_NAME#rs-v}"
+          { cat desktop/RELEASE-NOTES-RS.md; echo; echo '```'; cat dist-rs/SHA256SUMS.txt; echo '```'; } > notes.md
+          files=(dist-rs/*.dmg dist-rs/*.exe dist-rs/SHA256SUMS.txt)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --prerelease --latest=false --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --prerelease --latest=false \
+              --title "PP远程 Rust预览版 $ver" --notes-file notes.md
+          fi
+      - name: 核对：是 prerelease，latest 没变
+        run: |
+          pre=$(gh release view "$GITHUB_REF_NAME" --json isPrerelease --jq .isPrerelease)
+          after=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "prerelease=$pre latest=$after（发布前 $LATEST_BEFORE）"
+          [ "$pre" = true ] || { echo "::error::Release 不是 prerelease"; exit 1; }
+          [ "$after" = "$LATEST_BEFORE" ] || { echo "::error::latest 从 $LATEST_BEFORE 变成了 $after"; exit 1; }

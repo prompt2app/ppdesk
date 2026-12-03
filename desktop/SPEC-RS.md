@@ -409,7 +409,9 @@ trait Encoder: Send {
 - **开机自启**：tauri-plugin-autostart（mac LaunchAgent，Windows 注册表 Run），对应 `launchAtLogin`。以后做 Windows 服务模式时再处理计划任务启动的情况。
 - **权限引导（mac）**：屏幕录制 `CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess`，辅助功能 `AXIsProcessTrustedWithOptions`；「打开设置」跳 `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` / `?Privacy_Accessibility`。Info.plist 写入与 Electron 版相同的三条用途说明。TCC 授权绑定代码签名：开发期用一个固定的本机自签证书签名，避免每次编译都要重新授权；macOS 15 起系统会定期再次确认屏幕录制，属于正常现象。
 - **权限引导（Windows）**：`checkPermissions` 真抓一帧；RDP 断开等情况给出说明（§4.1）。
-- **userData 与配置迁移**：**沿用 Electron 的 userData 目录**（mac `~/Library/Application Support/PP远程`，Windows `%APPDATA%\PP远程`，M1 在两台真机上确认实际路径），直接读写同一个 `config.json`，升级后**设备 ID、deviceKey、历史设备、设置都不变**。字段与默认值完全相同。
+- **userData 与配置迁移**：~~沿用 Electron 的 userData 目录~~（**2026-12-03 改**：Rust 先以「PP远程 Rust预览版」与 Electron 版并存发布，
+  userData 改为预览版自己的 `<配置目录>/dev.prompt2app.ppdesk.rs`，不读写 Electron 的 `PP远程` 目录，预览版有自己的设备 ID，见 §19；
+  以后 Rust 版接替 Electron 版时再决定是否做一次性导入。以下是原设计，供接替时参考）**沿用 Electron 的 userData 目录**（mac `~/Library/Application Support/PP远程`，Windows `%APPDATA%\PP远程`，M1 在两台真机上确认实际路径），直接读写同一个 `config.json`，升级后**设备 ID、deviceKey、历史设备、设置都不变**。字段与默认值完全相同。
   - `fixedPassword` 为 `plain:` 前缀时直接用；为 `enc:`（Electron safeStorage 加密）时 Rust 不解密，视为未设置，主界面提示「升级后请重新设置固定密码」。Rust 写入时用系统凭据存储（mac Keychain、Windows DPAPI），在 config 里记 `kc:` / `dpapi:` 前缀；降级回 Electron 时它不认这两个前缀，相当于没有固定密码（临时码不受影响）。
   - WebView 自己的数据目录放 `<userData>/webview/`，不和 Electron 的 Chromium 数据混在一起。
 
@@ -481,7 +483,7 @@ trait Encoder: Send {
   panic = "abort"
   ```
   `dev-flags` 特性默认关；CI 的 e2e 用 `--features dev-flags` 另编一份，发布包不带。
-- **mac**：分架构出 `aarch64-apple-darwin`、`x86_64-apple-darwin` 两个 dmg（与 Electron 版一样分架构，下载更小）；文件名沿用 `PPDesk-${version}-mac-arm64.dmg` / `-mac-x64.dmg`，网站下载页无需改规则。universal dmg 作为可选产物。最低系统 macOS 12.3（SCK 要求）。签名：有 Developer ID 就签名 + 公证，否则沿用 Electron 版的 ad-hoc（`identity: "-"`）并在 README 说明首次打开方法；hardened runtime + entitlements 与 build/entitlements.mac.plist 对齐。
+- **mac**：分架构出 `aarch64-apple-darwin`、`x86_64-apple-darwin` 两个 dmg（与 Electron 版一样分架构，下载更小）；文件名沿用 `PPDesk-${version}-mac-arm64.dmg` / `-mac-x64.dmg`，网站下载页无需改规则（**预览版并存发布期间改用 `PPDeskRS-<版本>-preview-…`，见 §19**）。universal dmg 作为可选产物。最低系统 macOS 12.3（SCK 要求）。签名：有 Developer ID 就签名 + 公证，否则沿用 Electron 版的 ad-hoc（`identity: "-"`）并在 README 说明首次打开方法；hardened runtime + entitlements 与 build/entitlements.mac.plist 对齐。
 - **Windows**：NSIS（`PPDesk-${version}-win-x64.exe`，每用户安装、可改目录、桌面和开始菜单快捷方式，与现有 nsis 配置一致）；WebView2 用 `embedBootstrapper`（+约 1.8MB，Win10 没装 WebView2 时自动装，需联网）；MSI 作为可选产物给企业部署。
 - **体积预算**（CI 强制检查，超了失败）：
 
@@ -1059,3 +1061,36 @@ M3 完成后的代码审查列出 14 条（含 1 blocker、6 major），逐条�
 | 13 | libvpx 等静态链接的原生库不在许可检查范围，安装包没附第三方声明 | 成立 | `check-licenses.mjs` 登记原生依赖（版本须与构建脚本一致），`--native-dir` 核对实际链接的 libvpx（vcpkg 看 spdx 的版本与许可）；生成 `THIRD_PARTY_NOTICES.txt`（libvpx LICENSE / PATENTS + 全部 Rust 依赖的许可文本，相同文本合并）提交进仓库，`bundle.resources` 打进安装包，依赖变了没重新生成时 CI 失败。vcpkg 端口仍未锁版本（manifest baseline 要改 CI 的 vcpkg 用法，留到 M6） |
 | 14 | RTP 通道无界（与 #7、#8 同源） | 成立 | 见 #7、#8 |
 | 15 | （处理后 CI 新发现）Windows 原生 5% 丢包步骤 30 秒不出画面：接收 30fps、解码 0 | 成立 | 开局关键帧第一个包（SPS/PPS）丢了时，组帧器会从 IDR slice 组出没有参数集的关键帧；新建的 MF 解码器只会一直要输入、不报错，也没人再请求关键帧（VT 会报错所以 mac 能恢复）。解码前检查：H.264 解码器还没见过参数集时，缺 SPS/PPS 的关键帧按解码失败请求关键帧；任何解码器连续 30 帧没有输出也请求关键帧。CI 复跑：Windows 丢包 5 秒解码 155 帧、恢复 35 包、放弃 0 |
+
+## 19. 预览版发布：与 Electron 版并存（2026-12-03）
+
+用户要求：Rust 版先以预览版发布，**和已安装的 Electron 版 PP远程 必须能并存、互不覆盖**；发 GitHub Release 时是 prerelease、不能成为 latest。
+
+### 19.1 名字与标识（`src-tauri/src/brand.rs`，单测核对与 tauri.conf.json 一致、与根目录 package.json 的 Electron 配置不同）
+
+| 项 | Electron 版 | Rust 预览版 | 由什么决定 |
+|---|---|---|---|
+| productName | `PP远程` | `PP远程 Rust预览版` | mac .app 名 / CFBundleName / 菜单名；NSIS 安装目录、卸载项键名、开始菜单与桌面快捷方式名 |
+| identifier | `dev.prompt2app.ppdesk` | `dev.prompt2app.ppdesk.rs` | CFBundleIdentifier（TCC 授权、~/Library/WebKit 与 Caches）、单实例锁（mac `/tmp/<id>_…_si.sock`，Windows 互斥量 `<id>-sim`）、快捷方式 AppUserModelID |
+| mainBinaryName | `PP远程(.exe)` | `PPDeskRS(.exe)` | 进程名（Clash PROCESS-NAME 规则）、NSIS 安装 / 卸载时检查「程序是否在运行」 |
+| userData | `<配置目录>/PP远程` | `<配置目录>/dev.prompt2app.ppdesk.rs` | config.json（设备 ID、deviceKey、历史设备、设置）、`logs/ppdesk.log`、WebView2 数据 `webview/`；NSIS 卸载勾「删除应用数据」删的正是它 |
+| Windows 安装 | `%LOCALAPPDATA%\Programs\ppdesk`，`HKCU\…\Uninstall\{GUID}` | `%LOCALAPPDATA%\PP远程 Rust预览版`，`HKCU\…\Uninstall\PP远程 Rust预览版`、`HKCU\Software\prompt2app\PP远程 Rust预览版` | Tauri NSIS 模板（currentUser） |
+| 开机自启 | Login Items / Run | **未实现**（`launchAtLogin` 只记设置），默认关 | — |
+| URL scheme / 计划任务 | 无 | 无 | — |
+| 界面显示的版本 | `0.1.9` | `0.2.0 Rust预览版`（也上报信令 `register.version`，≤ 32 字符） | `brand::display_version` |
+
+托盘提示、主窗口 / 悬浮条标题、mac 应用菜单（关于 / 隐藏 / 退出）都用 productName；Info.plist 的权限用途说明以「PP远程 Rust预览版」开头，系统授权弹窗里能分清两个版本。
+界面（`ui/`，从 Electron 同步的生成物）里的「PP远程」文案不改。环境变量 `PPDESK_SERVER` / `PPDESK_USER_DATA` 与 Electron 版同名（只在显式设置时生效）。
+
+### 19.2 打包与发布（`.github/workflows/release-rs.yml`）
+
+- 触发：`rs-v*` tag（**不用 `v*`**，那会触发 Electron 的 release.yml）→ 打包 + 建 Release；在分支上 workflow_dispatch、或改了 release-rs.yml 推到 feat/rust → 试运行，只产出 artifacts；
+  在 tag 上 workflow_dispatch（push 事件丢了时补跑）= 正式发布。
+- 构建：mac arm64、mac x64（arm64 runner 交叉编译，libvpx 用 nasm）、Windows x64；`PPDESK_REQUIRE_VPX=1` 找不到 libvpx 就失败；`check-licenses.mjs --native-dir` 核对第三方声明是最新的；
+  `cargo test -p ppdesk brand`；`tauri build --target … --bundles dmg|nsis`；文件名改成 ASCII `PPDeskRS-<版本>-preview-{mac-arm64,mac-x64}.dmg`、`…-win-x64-setup.exe`，各附 `.sha256`。
+- 检查（`tests/package-check.mjs`）：mac 挂载 dmg 核对 .app 名、Info.plist、`Resources/THIRD_PARTY_NOTICES.txt`（含 libvpx LICENSE / PATENTS）与 `LICENSE`、架构、ad-hoc 签名，
+  复制到临时目录启动一次（`--hidden`，信令指向不存在的本机端口，不在线上注册设备），核对日志写在新 userData、Electron 的 config.json 没被改；
+  Windows 静默安装到临时目录 → 核对文件、卸载项、快捷方式名、Electron 卸载项不变 → 启动一次 → 静默卸载 → 核对删干净。
+- Release：`gh release create --prerelease --latest=false`，说明取 `RELEASE-NOTES-RS.md` + SHA256SUMS；发布前后各查一次 `releases/latest`，变了就报错。
+  Electron 0.1.9 自身没有在线检查更新（src/main 里没有 releases/latest、api.github.com），受影响的只会是指向 latest 的网页链接，`--latest=false` 保证不变。
+- 签名：与 Electron 版一致（mac ad-hoc，Windows 不签名）。ad-hoc 签名下 TCC 按代码签名记授权，每次更新预览版可能要重新勾选屏幕录制 / 辅助功能。

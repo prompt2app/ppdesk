@@ -1,0 +1,125 @@
+//! 发布名与标识（SPEC-RS §19）：Rust 预览版要和已安装的 Electron 版 PP远程 **并存、互不覆盖**，
+//! 所以产品名、Bundle ID、可执行文件名、用户数据目录都和 Electron 版不同。
+//!
+//! 由这里的名字派生、与 Electron 版不冲突的东西：
+//! - mac：`/Applications/PP远程 Rust预览版.app`、CFBundleIdentifier、屏幕录制 / 辅助功能授权（TCC 按 Bundle ID 单独记）、
+//!   WKWebView 数据（~/Library/WebKit、~/Library/Caches 按 Bundle ID）、单实例锁（/tmp/<identifier>_…_si.sock）；
+//! - Windows：NSIS 安装目录 `%LOCALAPPDATA%\PP远程 Rust预览版`、卸载项 `HKCU\…\Uninstall\PP远程 Rust预览版`、
+//!   开始菜单 / 桌面快捷方式名、AppUserModelID、单实例互斥量（`<identifier>-sim`）、进程名 `PPDeskRS.exe`；
+//! - 两个平台：用户数据目录 `<系统配置目录>/<identifier>`（设备 ID、配置、日志、WebView2 数据都在里面，
+//!   与 Electron 版的 `PP远程` 目录分开，所以预览版有自己的设备 ID）；NSIS 卸载时勾选「删除应用数据」删的也正是这个目录。
+//!
+//! 不注册 URL scheme、不建计划任务；开机自启尚未实现（`launchAtLogin` 只记设置，见 commands.rs），默认关。
+//! 这里的常量必须与 tauri.conf.json 一致（单测核对）。
+use std::path::{Path, PathBuf};
+
+/// tauri.conf.json 的 productName：mac 的 .app 名 / CFBundleName、Windows 安装目录与快捷方式名
+pub const PRODUCT_NAME: &str = "PP远程 Rust预览版";
+/// tauri.conf.json 的 identifier（Bundle ID）
+pub const IDENTIFIER: &str = "dev.prompt2app.ppdesk.rs";
+/// tauri.conf.json 的 mainBinaryName：安装后的进程名（mac `PPDeskRS`，Windows `PPDeskRS.exe`；Clash 直连规则按它写）。
+/// 开发构建的进程名仍是 cargo 包名 `ppdesk`，所以程序里不用它，只在单测里核对
+#[allow(dead_code)]
+pub const MAIN_BINARY: &str = "PPDeskRS";
+/// 用户数据目录名：与 identifier 相同（Tauri 的 app_config_dir 约定；NSIS 卸载「删除应用数据」删 `%APPDATA%\<identifier>`）
+pub const DATA_DIR_NAME: &str = IDENTIFIER;
+
+/// 界面上显示的版本（主界面角落、「关于」、上报给信令服务器的 version，≤ 32 字符）
+pub fn display_version() -> String {
+    format!("{} Rust预览版", env!("CARGO_PKG_VERSION"))
+}
+
+/// 默认用户数据目录：`<系统配置目录>/<DATA_DIR_NAME>`（mac `~/Library/Application Support/…`，Windows `%APPDATA%\…`）
+pub fn default_user_data(config_dir: &Path) -> PathBuf {
+    config_dir.join(DATA_DIR_NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// Electron 版（根目录 package.json 的 build 段）用的名字：Rust 预览版一个都不能撞
+    const ELECTRON_PRODUCT: &str = "PP远程";
+    const ELECTRON_APP_ID: &str = "dev.prompt2app.ppdesk";
+
+    fn read(rel: &str) -> String {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读 {} 失败：{e}", p.display()))
+    }
+
+    fn tauri_conf() -> Value {
+        serde_json::from_str(&read("tauri.conf.json")).unwrap()
+    }
+
+    #[test]
+    fn consts_match_tauri_conf() {
+        let c = tauri_conf();
+        assert_eq!(c["productName"], PRODUCT_NAME);
+        assert_eq!(c["identifier"], IDENTIFIER);
+        assert_eq!(c["mainBinaryName"], MAIN_BINARY);
+        assert_eq!(c["version"], env!("CARGO_PKG_VERSION"), "tauri.conf.json 与 Cargo 版本号一致");
+    }
+
+    #[test]
+    fn differs_from_electron() {
+        let pkg: Value = serde_json::from_str(&read("../../package.json")).unwrap();
+        let b = &pkg["build"];
+        assert_eq!(b["appId"], ELECTRON_APP_ID, "Electron 版的 appId 变了，更新本测试");
+        assert_eq!(b["productName"], ELECTRON_PRODUCT, "Electron 版的 productName 变了，更新本测试");
+        let nsis_short = b["nsis"]["shortcutName"].as_str().unwrap_or(ELECTRON_PRODUCT);
+        for (what, rs) in [("productName", PRODUCT_NAME), ("identifier", IDENTIFIER), ("mainBinaryName", MAIN_BINARY)] {
+            for el in [ELECTRON_PRODUCT, ELECTRON_APP_ID, nsis_short, "PPDesk", "ppdesk"] {
+                assert!(!rs.eq_ignore_ascii_case(el), "{what} = {rs} 与 Electron 版的 {el} 相同");
+            }
+        }
+        // Bundle ID 不能是 Electron 的前缀扩展之外的同名（单实例 / TCC / WebKit 数据都按它）
+        assert_ne!(IDENTIFIER, ELECTRON_APP_ID);
+        assert_ne!(DATA_DIR_NAME, ELECTRON_PRODUCT);
+    }
+
+    #[test]
+    fn user_data_dir_is_separate() {
+        let base = Path::new("/cfg");
+        let d = default_user_data(base);
+        assert_eq!(d, base.join("dev.prompt2app.ppdesk.rs"));
+        assert_ne!(d, base.join(ELECTRON_PRODUCT), "不能与 Electron 版共用 userData");
+    }
+
+    #[test]
+    fn display_version_fits_signal_limit() {
+        let v = display_version();
+        assert!(v.starts_with(env!("CARGO_PKG_VERSION")) && v.contains("预览版"));
+        assert!(v.chars().count() <= 32, "信令服务器 version 最多 32 字符：{v}");
+    }
+
+    #[test]
+    fn bundle_conf_is_side_by_side() {
+        let c = tauri_conf();
+        let b = &c["bundle"];
+        // 第三方声明与许可证打进安装包
+        assert_eq!(b["resources"]["../THIRD_PARTY_NOTICES.txt"], "THIRD_PARTY_NOTICES.txt");
+        assert_eq!(b["resources"]["../../LICENSE"], "LICENSE");
+        // Windows：每用户安装；没装 WebView2 的机器也能装（引导器）
+        assert_eq!(b["windows"]["nsis"]["installMode"], "currentUser");
+        let wv = b["windows"]["webviewInstallMode"]["type"].as_str().unwrap();
+        assert!(wv == "embedBootstrapper" || wv == "downloadBootstrapper", "webviewInstallMode = {wv}");
+        // 不设 licenseFile：设了 dmg 会带「软件许可协议」点击同意（hdiutil 静默挂载也被拦）、NSIS 多一页，与 Electron 版不一致；
+        // AGPL 不是要用户同意的协议，LICENSE 作为资源文件随包附带
+        assert!(b.get("licenseFile").is_none(), "不要设 bundle.licenseFile");
+        // 不注册 URL scheme（没有 deep-link 插件配置）
+        assert!(c.get("plugins").and_then(|p| p.get("deep-link")).is_none());
+    }
+
+    #[test]
+    fn info_plist_uses_new_name() {
+        let plist = read("Info.plist");
+        for key in ["NSScreenCaptureUsageDescription", "NSAccessibilityUsageDescription", "NSAppleEventsUsageDescription"] {
+            let i = plist.find(key).unwrap_or_else(|| panic!("Info.plist 缺 {key}"));
+            let s = &plist[i..];
+            let text = &s[s.find("<string>").unwrap() + 8..s.find("</string>").unwrap()];
+            assert!(text.starts_with(PRODUCT_NAME), "{key} 应以「{PRODUCT_NAME}」开头（系统授权弹窗里区分两个版本）：{text}");
+        }
+        assert!(!plist.contains("CFBundleIdentifier"), "Bundle ID 由 tauri.conf.json 决定，Info.plist 不要覆盖");
+    }
+}
