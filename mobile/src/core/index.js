@@ -6,7 +6,7 @@
 const auth = require('../../../src/main/auth.js');
 const { Signaling } = require('../../../src/main/signaling.js');
 const { Controller } = require('./controller.js');
-const { createStore, validServerUrl, DEFAULT_SERVER } = require('./store.js');
+const { createStore, validServerUrl, DEFAULT_SERVER, DEV_BUILD } = require('./store.js');
 const { randomUUID } = require('../shims/crypto.js');
 
-module.exports = { auth, Signaling, Controller, createStore, validServerUrl, DEFAULT_SERVER, uuid: randomUUID };
+module.exports = { auth, Signaling, Controller, createStore, validServerUrl, DEFAULT_SERVER, DEV_BUILD, uuid: randomUUID };

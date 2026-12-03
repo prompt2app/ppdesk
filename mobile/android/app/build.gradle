@@ -7,6 +7,37 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+// 正式签名：证书和密码都不进仓库（.gitignore 排除了 *.jks / *.keystore / *-release.properties 等）。按顺序找：
+//   1. 环境变量 PPDESK_KEYSTORE（证书路径）、PPDESK_KEYSTORE_PASSWORD、PPDESK_KEY_ALIAS（默认 ppdesk）、PPDESK_KEY_PASSWORD（默认同证书密码）
+//   2. properties 文件：环境变量 PPDESK_SIGNING_PROPERTIES 指定，默认 ~/.ppdesk-signing/ppdesk-mobile-release.properties
+//      （storeFile / storePassword / keyAlias / keyPassword；storeFile 写相对路径时相对 properties 文件所在目录）
+// 找不到或不完整时，release 构建（assembleRelease / bundleRelease）直接失败——不会悄悄打出未签名包。调试版不受影响。
+def ppdeskSigning = { ->
+    def env = System.getenv()
+    def c = [:]
+    if (env.PPDESK_KEYSTORE) {
+        c = [storeFile: env.PPDESK_KEYSTORE, storePassword: env.PPDESK_KEYSTORE_PASSWORD, keyAlias: env.PPDESK_KEY_ALIAS ?: 'ppdesk',
+             keyPassword: env.PPDESK_KEY_PASSWORD ?: env.PPDESK_KEYSTORE_PASSWORD, from: '环境变量 PPDESK_KEYSTORE']
+    } else {
+        def pf = new File(env.PPDESK_SIGNING_PROPERTIES ?: new File(System.getProperty('user.home'), '.ppdesk-signing/ppdesk-mobile-release.properties').path)
+        c.from = pf.path
+        if (pf.isFile()) {
+            def p = new Properties()
+            pf.withInputStream { p.load(it) }
+            def sf = p.getProperty('storeFile')
+            if (sf && !new File(sf).isAbsolute()) sf = new File(pf.parentFile, sf).path
+            c += [storeFile: sf, storePassword: p.getProperty('storePassword'), keyAlias: p.getProperty('keyAlias') ?: 'ppdesk',
+                  keyPassword: p.getProperty('keyPassword') ?: p.getProperty('storePassword')]
+        }
+    }
+    def missing = []
+    if (!c.storeFile) missing << '证书路径（storeFile / PPDESK_KEYSTORE）'
+    else if (!new File(c.storeFile).isFile()) missing << ('证书文件不存在：' + c.storeFile)
+    if (!c.storePassword) missing << '证书密码（storePassword / PPDESK_KEYSTORE_PASSWORD）'
+    c.problem = missing ? ('找不到正式签名配置（' + c.from + '）：' + missing.join('；')) : null
+    return c
+}()
+
 android {
     namespace = "dev.prompt2app.ppdesk.mobile"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -22,10 +53,26 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            if (!ppdeskSigning.problem) {
+                storeFile file(ppdeskSigning.storeFile)
+                storePassword ppdeskSigning.storePassword
+                keyAlias ppdeskSigning.keyAlias
+                keyPassword ppdeskSigning.keyPassword
+                // minSdk 26：v2 / v3 签名即可（v1 只给安卓 7.0 以前用）
+                enableV1Signing false
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            debuggable false
+            if (!ppdeskSigning.problem) signingConfig signingConfigs.release
         }
     }
 }
@@ -57,7 +104,16 @@ def checkReleaseWebAssets = tasks.register('checkReleaseWebAssets') {
         }
     }
 }
-tasks.matching { it.name == 'preReleaseBuild' }.configureEach { dependsOn checkReleaseWebAssets }
+// 发版检查：没有正式签名配置时直接失败（否则 AGP 会悄悄打出 app-release-unsigned.apk）
+def checkReleaseSigning = tasks.register('checkReleaseSigning') {
+    def problem = ppdeskSigning.problem
+    doLast {
+        if (problem) {
+            throw new GradleException(problem + '\n正式包必须签名，见 mobile/README.md「签名与发版」。只想自己装着试，请用 npm run android:debug。')
+        }
+    }
+}
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach { dependsOn checkReleaseWebAssets, checkReleaseSigning }
 
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')

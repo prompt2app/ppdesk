@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# 手机端（mobile/，Capacitor 安卓）：单元测试 + 三语检查 + 构建调试版 APK（作为构建产物上传）；
+# 手机端（mobile/，Capacitor 安卓）：单元测试 + 三语检查 + 构建调试版 APK（作为构建产物上传，只用于检查能否构建，不给用户装）；
 # 浏览器端到端（真实 viewer 页面 + 桌面端 Electron 假屏幕被控端 + 无界面 Chromium 模拟手机）与中间人构造安全用例。
 # 只在手机端代码、它打包的共享代码（viewer / rtc-common / auth / signaling）或端到端用到的被控端 / 服务器变化时运行。
 name: 手机端
@@ -82,6 +82,15 @@ jobs:
       - name: 构建调试版 APK
         working-directory: mobile/android
         run: ./gradlew assembleDebug --no-daemon --console=plain
+
+      - name: 没有签名配置时正式包构建必须失败（不能悄悄打出未签名包）
+        working-directory: mobile/android
+        run: |
+          if ./gradlew assembleRelease --no-daemon --console=plain > release-check.log 2>&1; then
+            cat release-check.log; echo '没有签名配置，正式包却构建成功了'; exit 1
+          fi
+          grep -q '找不到正式签名配置' release-check.log || { cat release-check.log; echo '失败原因不是缺签名配置'; exit 1; }
+          echo '符合预期：缺签名配置时 release 构建失败'
 
       - name: 上传 APK
         uses: actions/upload-artifact@v4

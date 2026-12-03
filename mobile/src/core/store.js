@@ -12,6 +12,10 @@ const PROD_SERVER = 'wss://desk.prompt2app.dev';
 /* global __PPDESK_DEV_SERVER__ */
 const DEV_SERVER = typeof __PPDESK_DEV_SERVER__ === 'string' ? __PPDESK_DEV_SERVER__ : '';
 const DEFAULT_SERVER = DEV_SERVER || PROD_SERVER;
+// 本地联调构建（sync.mjs --dev，打包时定义 __PPDESK_DEV_BUILD__ = true）才接受明文 ws:// 信令服务器与 ?server= 测试入口；
+// 正式包只认 wss://（明文信令能被同一网络里的人看到 / 篡改设备 ID 与认证往来），以前存下的 ws:// 地址读出时换回默认服务器。
+/* global __PPDESK_DEV_BUILD__ */
+const DEV_BUILD = (typeof __PPDESK_DEV_BUILD__ === 'boolean' && __PPDESK_DEV_BUILD__) || !!DEV_SERVER;
 
 const DEFAULTS = {
   deviceId: null,
@@ -25,7 +29,9 @@ const DEFAULTS = {
 };
 
 function validServerUrl(u) {
-  return typeof u === 'string' && /^wss?:\/\/[^\s/?#]+(\/[^\s]*)?$/i.test(u.trim());
+  if (typeof u !== 'string') return false;
+  const s = u.trim();
+  return /^wss?:\/\/[^\s/?#]+(\/[^\s]*)?$/i.test(s) && (DEV_BUILD || /^wss:/i.test(s));
 }
 
 /**
@@ -43,6 +49,7 @@ function createStore(storage) {
     /* 损坏就用默认值 */
   }
   if (!Array.isArray(data.devices)) data.devices = [];
+  if (!validServerUrl(data.serverUrl)) data.serverUrl = DEFAULT_SERVER;
 
   function save() {
     try {
@@ -87,4 +94,4 @@ function createStore(storage) {
   };
 }
 
-module.exports = { createStore, validServerUrl, DEFAULT_SERVER, PROD_SERVER };
+module.exports = { createStore, validServerUrl, DEFAULT_SERVER, PROD_SERVER, DEV_BUILD };

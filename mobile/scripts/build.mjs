@@ -81,7 +81,7 @@ export function checkViewerContract() {
 }
 
 /**
- * @param {{devServer?: string}} [opts] devServer：本地联调构建的默认信令服务器（如 ws://10.0.2.2:8878），只能由 sync.mjs --dev 传入；
+ * @param {{dev?: boolean, devServer?: string}} [opts] dev：本地联调构建（允许 ws://、?server=）；devServer：本地联调构建的默认信令服务器（如 ws://10.0.2.2:8878），只能由 sync.mjs --dev 传入；
  *   正式构建不传，默认服务器是 wss://desk.prompt2app.dev
  */
 export async function build(opts = {}) {
@@ -106,7 +106,8 @@ export async function build(opts = {}) {
     format: 'iife',
     globalName: 'PPCore',
     outfile: path.join(WWW, 'js', 'core.js'),
-    define: devServer ? { __PPDESK_DEV_SERVER__: JSON.stringify(devServer) } : {},
+    // 正式构建：__PPDESK_DEV_BUILD__ = false，只认 wss://、忽略 ?server=（src/core/store.js）
+    define: { __PPDESK_DEV_BUILD__: String(dev), ...(devServer ? { __PPDESK_DEV_SERVER__: JSON.stringify(devServer) } : {}) },
   });
   if (devServer) console.log(`[build] 本地联调构建：默认信令服务器 ${devServer}`);
 
@@ -150,7 +151,11 @@ export async function build(opts = {}) {
   write(path.join(WWW, 'viewer', 'viewer.html'), html);
 
   // 4. 主界面（error.html：系统 WebView 低于 minWebViewVersion 时 Capacitor 显示的页面，即 server.errorPath）
-  for (const f of ['index.html', 'app.css', 'error.html']) copy(path.join(SRC, 'app', f), path.join(WWW, f));
+  for (const f of ['app.css', 'error.html']) copy(path.join(SRC, 'app', f), path.join(WWW, f));
+  // 正式构建的内容安全策略不允许页面连明文 ws://（联调构建要连本机测试服务器，保留 ws:）
+  let index = fs.readFileSync(path.join(SRC, 'app', 'index.html'), 'utf8');
+  if (!dev) index = mustReplace(index, "connect-src 'self' ws: wss:;", "connect-src 'self' wss:;", rel(path.join(SRC, 'app', 'index.html')));
+  write(path.join(WWW, 'index.html'), index);
   copy(path.join(ROOT, 'src', 'renderer', 'assets', 'logo.svg'), path.join(WWW, 'assets', 'logo.svg'));
   for (const p of ['mac', 'win', 'linux']) copy(path.join(DESKTOP, 'assets', `platform-${p}.svg`), path.join(WWW, 'assets', `platform-${p}.svg`));
 

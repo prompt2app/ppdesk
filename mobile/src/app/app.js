@@ -24,10 +24,10 @@ const BACKGROUND_DISCONNECT_MS = 60 * 1000;
 const platform = createPlatform();
 const store = Core.createStore(window.localStorage);
 
-// 开发 / 测试：?server=ws://10.0.2.2:8878 指定信令服务器（与设置里修改等价，会记住）
+// 开发 / 测试：?server=ws://10.0.2.2:8878 指定信令服务器（与设置里修改等价，会记住）；只在本地联调构建里有效，正式包忽略
 try {
   const q = new URLSearchParams(location.search);
-  if (q.get('server') && Core.validServerUrl(q.get('server'))) store.set({ serverUrl: q.get('server') });
+  if (Core.DEV_BUILD && q.get('server') && Core.validServerUrl(q.get('server'))) store.set({ serverUrl: q.get('server') });
   if (q.get('lang')) store.set({ lang: q.get('lang') });
 } catch (_) { /* ignore */ }
 

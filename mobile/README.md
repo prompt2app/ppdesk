@@ -35,7 +35,9 @@ PPDESK_DEV_SERVER=ws://10.0.2.2:8879 npm run android:dev  # 同上，并把新�
 npm run e2e              # 端到端：本地信令 + 桌面端假屏幕被控端 + 无界面 Chromium 模拟手机（需先在仓库根目录 npm ci）
 npm run test:security    # 400+ 种 SDP 篡改构造，验证手机端打包的 auth.js 同样拒绝中间人
 node test/android/run.mjs  # 模拟器 / 真机验收（先 npm run android:dev，adb 只连一台设备）
-npm run android:release  # 正式包：先做正式同步，再出 AAB（上架）和未签名 APK
+# 验收签名正式包（连正式服务器；页面状态靠 WebView 调试接口读，只有 userdebug 系统的模拟器对正式包也开着）
+PPDESK_ANDROID_APK=android/app/build/outputs/apk/release/app-release.apk PPDESK_ANDROID_SERVER=wss://desk.prompt2app.dev node test/android/run.mjs
+npm run android:release  # 正式包：先做正式同步，再出签名的 AAB 与 APK（需要签名配置，见下文）
 node scripts/icons.mjs   # 由桌面端 logo 重新生成安卓图标与启动画面
 ```
 
@@ -43,7 +45,30 @@ node scripts/icons.mjs   # 由桌面端 logo 重新生成安卓图标与启动�
 
 **发版只能用 `npm run android:release`。** `android:dev` / `sync --dev` 会把 WebView 远程调试、明文 `ws://`、默认连 `10.0.2.2`
 的联调页面写进安卓工程（这些文件在 `.gitignore` 里，`git status` 看不出来）；`app/build.gradle` 的 `checkReleaseWebAssets`
-在任何 release 构建前检查，发现联调配置就让构建失败。签名配置不进仓库（见下文「上架」）。
+在任何 release 构建前检查，发现联调配置就让构建失败。签名配置不进仓库（见下文「签名与发版」）。
+正式构建只认 `wss://` 信令服务器（设置里填 `ws://` 会被拒绝，以前存下的 `ws://` 读出时换回正式服务器）、忽略 `?server=` 测试入口，
+主界面的内容安全策略也不允许连 `ws:`；这些只在 `sync --dev` 的联调构建里放开。
+
+**CI 上传的 `ppdesk-mobile-debug-apk` 只用于检查能否构建，不要拿给用户安装**：它是调试版，用每台构建机临时生成的调试证书签名
+（每次都不一样，装上后无法覆盖升级到正式包，必须先卸载、本机数据会丢）、可被调试。给人装的只有下面用正式证书签名的包。
+
+## 签名与发版
+
+- 正式证书：`~/.ppdesk-signing/ppdesk-mobile-release.jks`（PKCS12，RSA 4096，别名 `ppdesk`，有效期到 2059 年），
+  密码在同目录的 `ppdesk-mobile-release.properties`（目录 700、文件 600）。**两者都不进仓库，务必另外备份**：
+  丢了证书以后发的包就不能覆盖升级已装的 App（用户只能卸载重装、丢失本机 ID）；上架应用商店后也换不了。
+- 证书指纹（公开信息，可用来核对安装包是不是我们发的）：
+  - SHA-256 `83:77:34:9B:48:4D:C5:AC:5F:89:2C:35:C6:67:38:7C:C2:C3:29:90:02:E5:FA:53:FE:4D:FE:AF:FA:CD:6E:01`
+  - SHA-1 `9B:FE:1D:F4:27:5F:C9:B1:06:81:02:87:9F:A2:0D:DD:34:32:24:A6`
+- `app/build.gradle` 读取签名配置的顺序：环境变量 `PPDESK_KEYSTORE`（证书路径）+ `PPDESK_KEYSTORE_PASSWORD`
+  （可选 `PPDESK_KEY_ALIAS`，默认 `ppdesk`；`PPDESK_KEY_PASSWORD`，默认同证书密码）；否则读 `PPDESK_SIGNING_PROPERTIES`
+  指向的 properties 文件，默认 `~/.ppdesk-signing/ppdesk-mobile-release.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）。
+  **找不到就让 release 构建失败**（`checkReleaseSigning`），不会再悄悄打出 `app-release-unsigned.apk`。
+- 出包：`npm run android:release` → `android/app/build/outputs/apk/release/app-release.apk`（v2 + v3 签名，minSdk 26 不需要 v1）
+  与 `bundle/release/app-release.aab`。核对签名：`apksigner verify --verbose --print-certs app-release.apk`，指纹应与上面一致。
+- 版本号在 `app/build.gradle`（`versionCode` 每次发版加 1，`versionName` 与 `package.json` 的 `version` 一致）。
+- 正式包：`debuggable=false`、WebView 远程调试关闭、不允许明文流量、不带联调默认服务器、`allowBackup=false`、R8 压缩
+  （Capacitor 自带混淆保留规则；正式包已在模拟器上跑完整验收确认插件都能用）。
 
 ## 安全与隐私（手机端特有）
 

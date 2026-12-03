@@ -101,6 +101,9 @@ const EXACT = [
   ['正在切换显示器…', 'Switching display…', 'ディスプレイを切り替えています…'],
   ['剪贴板同步已开启', 'Clipboard sync on', 'クリップボード同期をオンにしました'],
   ['剪贴板同步已关闭', 'Clipboard sync off', 'クリップボード同期をオフにしました'],
+  ['画面已平静，已恢复清晰度', 'Screen settled, resolution restored', '画面が落ち着いたので解像度を戻しました'],
+  ['画面变化太快，已临时降低清晰度，停下后自动恢复', 'Screen changing too fast, resolution lowered for now. It recovers when you stop',
+    '画面の変化が速いため一時的に解像度を下げました。止まると自動で戻ります'],
   // 组合键（桌面端快捷键菜单）
   ['Win 键（开始菜单）', 'Win key (Start menu)', 'Win キー（スタートメニュー）'],
   ['Win + D 显示桌面', 'Win + D Show desktop', 'Win + D デスクトップを表示'],
@@ -132,6 +135,8 @@ const PATTERNS = [
   [/^发送到对方（(.*)）$/, 'Send to $1', '$1 に送信'],
   [/^提交失败：(.*)$/s, 'Failed to submit: $1', '送信に失敗しました：$1'],
   [/^剪贴板内容过大（超过 (.*)），未同步到对方$/, 'Clipboard is too large (over $1), not synced', 'クリップボードが大きすぎるため（$1 超）同期しませんでした'],
+  [/^画面变化太快，已临时降低清晰度到 (.*)，停下后自动恢复$/, 'Screen changing too fast, resolution lowered to $1 for now. It recovers when you stop',
+    '画面の変化が速いため一時的に解像度を $1 に下げました。止まると自動で戻ります'],
   [/^网络不佳，被控端已自动把码率上限降到 (.*)$/s, 'Poor network: bitrate limit lowered to $1', '通信状態が悪いため、ビットレート上限を $1 に下げました'],
   [/^双方在同一局域网，但直连失败，已改走中转（延迟更高）。.*$/s,
     'Both devices are on the same LAN, but the direct connection failed, so traffic is relayed (higher latency). A proxy (TUN mode) or firewall may be blocking LAN connections.',

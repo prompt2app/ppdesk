@@ -9,3 +9,12 @@ test/latency/results/
 
 # 打包前由 scripts/gen-third-party-notices.js 生成
 build/THIRD_PARTY_NOTICES.txt
+
+# 安卓签名证书与签名配置（手机端正式证书放在仓库外 ~/.ppdesk-signing/，见 mobile/README.md）
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+signing.properties
+*-release.properties

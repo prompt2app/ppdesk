@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- FileProvider 能对外授权的目录，只留 Capacitor 自己用到的那一个：网页 <input type="file" capture> 拍照时
+     BridgeWebChromeClient 把照片临时存在 getExternalFilesDir(Pictures) 再授权给相机 App。
+     模板默认的 external-path "."（整个共享存储）和 cache-path "."（整个缓存目录，含 WebView 缓存）不需要，去掉。 -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="my_images" path="." />
-    <cache-path name="my_cache_images" path="." />
+    <external-files-path name="capacitor_camera" path="Pictures/" />
 </paths>

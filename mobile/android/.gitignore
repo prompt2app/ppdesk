@@ -52,10 +52,14 @@ captures/
 # Comment next line if keeping position of elements in Navigation Editor is relevant for you
 .idea/navEditor.xml
 
-# Keystore files
-# Uncomment the following lines if you do not want to check your keystore files in.
-#*.jks
-#*.keystore
+# 签名证书与签名配置：绝不进仓库（正式证书在仓库外 ~/.ppdesk-signing/，见 mobile/README.md「签名与发版」）
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+signing.properties
+*-release.properties
 
 # External native build folder generated in Android Studio 2.2 and later
 .externalNativeBuild

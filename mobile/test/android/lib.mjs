@@ -13,9 +13,14 @@ export const MOBILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 export const ROOT = path.resolve(MOBILE, '..');
 export const SDK = process.env.ANDROID_HOME || path.join(os.homedir(), 'Library', 'Android', 'sdk');
 export const ADB = path.join(SDK, 'platform-tools', 'adb');
-export const APK = path.join(MOBILE, 'android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+// PPDESK_ANDROID_APK：验收指定的安装包（如签名正式包 android/app/build/outputs/apk/release/app-release.apk），默认联调调试版
+export const APK = process.env.PPDESK_ANDROID_APK ? path.resolve(process.env.PPDESK_ANDROID_APK)
+  : path.join(MOBILE, 'android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+// PPDESK_ANDROID_SERVER：用外部信令服务器（如正式服务器 wss://desk.prompt2app.dev，正式包只认 wss://），不在本机起测试服务器
+export const EXTERNAL_SERVER = process.env.PPDESK_ANDROID_SERVER || '';
 export const PKG = 'dev.prompt2app.ppdesk.mobile';
-export const SHOTS = path.join(MOBILE, 'test', 'screenshots');
+// PPDESK_ANDROID_SHOTS：截图目录（默认 mobile/test/screenshots，已在 .gitignore 里）
+export const SHOTS = process.env.PPDESK_ANDROID_SHOTS ? path.resolve(process.env.PPDESK_ANDROID_SHOTS) : path.join(MOBILE, 'test', 'screenshots');
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const log = (...a) => console.log(`[android ${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -62,18 +67,20 @@ export function apkDevServer() {
  * 本机信令服务器 + 桌面端开发版被控端（假屏幕、假输入：注入的事件写进 input-log.jsonl）。
  * mode：假屏幕内容 anim / desktop / desktop-cursor（默认 desktop-cursor：静止桌面 + 可拖动窗口，打字会出现在窗口里，光标画进画面）
  */
-export async function startHost({ port, tmp, cleanups, mode = 'desktop-cursor', displays = 2 }) {
+export async function startHost({ port, tmp, cleanups, mode = 'desktop-cursor', displays = 2, server: serverUrl = '' }) {
   const { _electron: electron } = createRequire(path.join(ROOT, 'package.json'))('playwright');
-  const server = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_FILE: path.join(tmp, 'devices.json'), ICE_SERVERS: '[]' },
-    stdio: 'ignore',
-  });
-  cleanups.push(() => server.kill('SIGTERM'));
-  await waitFor(async () => (await fetch(`http://127.0.0.1:${port}/health`)).ok, '信令服务器');
+  if (!serverUrl) {
+    const server = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
+      env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_FILE: path.join(tmp, 'devices.json'), ICE_SERVERS: '[]' },
+      stdio: 'ignore',
+    });
+    cleanups.push(() => server.kill('SIGTERM'));
+    await waitFor(async () => (await fetch(`http://127.0.0.1:${port}/health`)).ok, '信令服务器');
+  }
   const dir = path.join(tmp, 'host');
   const env = {
     ...process.env,
-    PPDESK_SERVER: `ws://127.0.0.1:${port}`,
+    PPDESK_SERVER: serverUrl || `ws://127.0.0.1:${port}`,
     PPDESK_USER_DATA: dir,
     PPDESK_FAKE_SCREEN: '1',
     PPDESK_FAKE_SCREEN_MODE: mode,
@@ -168,7 +175,17 @@ export async function cdpConnect(port) {
 
 /** 安装（可选）并冷启动 App，接上 WebView 调试接口。返回 P（js / fjs） */
 export async function launchApp({ cdpPort, cleanups, install = true, clear = true }) {
-  if (install) adb('install', '-r', APK);
+  if (install) {
+    try {
+      adb('install', '-r', APK);
+    } catch (e) {
+      // 已装的是另一把证书签的包（调试版 ↔ 正式版）：先卸载再装
+      if (!/INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match/i.test(String(e.stderr || e.message))) throw e;
+      log('已装的包签名不同，先卸载');
+      adb('uninstall', PKG);
+      adb('install', APK);
+    }
+  }
   if (clear) adb('shell', 'pm', 'clear', PKG);
   else adb('shell', 'am', 'force-stop', PKG);
   try { adb('shell', 'pm', 'grant', PKG, 'android.permission.ACCESS_LOCAL_NETWORK'); } catch (_) { /* 安卓 17 以下没有这个权限 */ }
@@ -180,7 +197,7 @@ export async function launchApp({ cdpPort, cleanups, install = true, clear = tru
   const sock = await waitFor(() => {
     const m = adb('shell', 'cat', '/proc/net/unix').match(new RegExp(`@(webview_devtools_remote_${pid})`));
     return m && m[1];
-  }, 'WebView 调试接口（需 --dev 构建）');
+  }, 'WebView 调试接口（需 --dev 构建；正式包只在 userdebug 系统的模拟器上有）');
   try { adb('forward', '--remove', `tcp:${cdpPort}`); } catch (_) { /* ignore */ }
   adb('forward', `tcp:${cdpPort}`, `localabstract:${sock}`);
   cleanups.push(() => { try { adb('forward', '--remove', `tcp:${cdpPort}`); } catch (_) { /* ignore */ } });

@@ -37,3 +37,30 @@ test('本地联调构建：新装 App 默认连测试服务器，用户在设置
   S.createStore(storage).set({ serverUrl: 'wss://example.test' });
   assert.equal(S.createStore(storage).get('serverUrl'), 'wss://example.test');
 });
+
+test('正式构建只认 wss://：明文 ws:// 设置不进去，以前存下的 ws:// 读出时换回正式服务器', () => {
+  const S = bundleStore({ __PPDESK_DEV_BUILD__: 'false' });
+  assert.equal(S.DEV_BUILD, false);
+  assert.equal(S.validServerUrl('wss://desk.prompt2app.dev'), true);
+  assert.equal(S.validServerUrl('WSS://example.test:8443/ws'), true);
+  assert.equal(S.validServerUrl('ws://10.0.2.2:8879'), false);
+  assert.equal(S.validServerUrl('http://example.test'), false);
+  const storage = mem();
+  const st = S.createStore(storage);
+  st.set({ serverUrl: 'ws://192.168.1.5:8080' });
+  assert.equal(st.get('serverUrl'), 'wss://desk.prompt2app.dev');
+  storage.setItem('ppdesk.mobile.config', JSON.stringify({ serverUrl: 'ws://192.168.1.5:8080' }));
+  assert.equal(S.createStore(storage).get('serverUrl'), 'wss://desk.prompt2app.dev');
+  // 没有定义（单元测试直接 require 源码）时也按正式构建处理
+  assert.equal(bundleStore({}).validServerUrl('ws://10.0.2.2:8879'), false);
+});
+
+test('本地联调构建（sync --dev）允许 ws://', () => {
+  const S = bundleStore({ __PPDESK_DEV_BUILD__: 'true' });
+  assert.equal(S.DEV_BUILD, true);
+  assert.equal(S.DEFAULT_SERVER, 'wss://desk.prompt2app.dev');
+  assert.equal(S.validServerUrl('ws://10.0.2.2:8879'), true);
+  const st = S.createStore(mem());
+  st.set({ serverUrl: 'ws://10.0.2.2:8879' });
+  assert.equal(st.get('serverUrl'), 'ws://10.0.2.2:8879');
+});

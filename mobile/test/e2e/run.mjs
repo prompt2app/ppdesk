@@ -233,7 +233,7 @@ async function connectFromHome(P, id, code) {
 // ================================================================ 主流程
 async function main() {
   stepLog('构建手机端 www/（打包共享的 viewer / rtc-common / auth / signaling）');
-  await build();
+  await build({ dev: true }); // 联调构建：页面要连本机明文 ws:// 测试服务器、用 ?server= 指定它（正式构建只认 wss://）
 
   const port = await pickPort();
   const serverUrl = `ws://127.0.0.1:${port}`;

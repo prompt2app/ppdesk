@@ -8,13 +8,16 @@
 // 运行：node test/android/run.mjs        端口只用 8877–8879 里空闲的（信令一个、调试转发一个）
 //   PPDESK_ANDROID_SKIP_NET=1  跳过「飞行模式断网 → 自动重连」（要 20～40 秒）
 //   PPDESK_ANDROID_SKIP_BG=1   跳过「切到后台超过 1 分钟 → 自动断开」（要 65 秒）
+// 验收签名正式包（只认 wss://，连正式服务器；页面状态仍经 WebView 调试接口读取——正式包关了 WebView 调试，
+// 只有 userdebug 系统的模拟器（Google APIs 镜像）会对所有 App 打开，真机上没有）：
+//   PPDESK_ANDROID_APK=android/app/build/outputs/apk/release/app-release.apk PPDESK_ANDROID_SERVER=wss://desk.prompt2app.dev node test/android/run.mjs
 // 会临时切到手势导航（测边缘滑动不触发返回），结束时还原。
 // 多指手势（双指右键 / 滚动、捏合缩放、三指平移 / 轻点）要能写触摸屏设备：模拟器上脚本会 adb root；做不到就跳过这几项。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  APK, PKG, adb, apkDevServer, assert, createDevice, freePorts, launchApp, log, screencap, sleep, startHost, waitFor,
+  APK, EXTERNAL_SERVER, PKG, SHOTS, adb, apkDevServer, assert, createDevice, freePorts, launchApp, log, screencap, sleep, startHost, waitFor,
 } from './lib.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-android-'));
@@ -41,8 +44,19 @@ async function main() {
   // APK 里写进去的联调服务器端口优先（新装 App 直接连本机，不用进设置改）
   const devServer = apkDevServer();
   const devPort = devServer && Number((/:(\d+)$/.exec(devServer) || [])[1]);
-  const [port, cdpPort] = await freePorts(2, devPort);
-  const serverInApk = devPort === port;
+  let port = 0;
+  let cdpPort;
+  let serverInApk;
+  if (EXTERNAL_SERVER) {
+    // 外部服务器（正式服务器）：只要一个调试转发端口；APK 默认服务器就是它时不用进设置改
+    [cdpPort] = await freePorts(1);
+    serverInApk = (devServer || 'wss://desk.prompt2app.dev') === EXTERNAL_SERVER;
+  } else {
+    [port, cdpPort] = await freePorts(2, devPort);
+    serverInApk = devPort === port;
+  }
+  const appServer = EXTERNAL_SERVER || `ws://10.0.2.2:${port}`;
+  log('安装包', path.relative(process.cwd(), APK), '信令服务器', EXTERNAL_SERVER || `本机 ${port}`);
 
   // 多指手势要直接写触摸屏设备：模拟器上切到 root adbd（只影响模拟器；要在接调试接口之前做，adbd 会重启）
   if (emulator) {
@@ -61,8 +75,8 @@ async function main() {
   adb('shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0');
   adb('shell', 'settings', 'put', 'system', 'user_rotation', '0');
 
-  stepLog(`本机信令服务器（端口 ${port}）+ 桌面端被控端（假屏幕 desktop-cursor、两台显示器、假输入）`);
-  const H = await startHost({ port, tmp: TMP, cleanups });
+  stepLog(`${EXTERNAL_SERVER ? '信令服务器 ' + EXTERNAL_SERVER : `本机信令服务器（端口 ${port}）`} + 桌面端被控端（假屏幕 desktop-cursor、两台显示器、假输入）`);
+  const H = await startHost({ port, tmp: TMP, cleanups, server: EXTERNAL_SERVER });
   pass(`被控端 ID ${H.id}`);
   let before = 0;
   const since = () => H.readInputLog().slice(before);
@@ -87,13 +101,13 @@ async function main() {
       await D.tapEl(false, '#btn-settings');
       return P.js("return !document.getElementById('settings').hidden");
     }, '打开设置', 8000, 500);
-    await P.js(`document.getElementById('set-server').value = ${JSON.stringify(`ws://10.0.2.2:${port}`)};`);
+    await P.js(`document.getElementById('set-server').value = ${JSON.stringify(appServer)};`);
     await D.tapEl(false, '#btn-save');
   }
   await waitFor(async () => String(await P.js("return document.getElementById('status-id').textContent")).replace(/\D/g, '').length === 9, '手机注册上本机服务器');
   const idLines = await P.js("return document.getElementById('status-id').getClientRects().length");
   assert(idLines === 1, '底部「我的 ID」不应折行：' + idLines);
-  pass(serverInApk ? '联调构建直接连本机服务器' : '设置里改成本机服务器', screencap('01-home'));
+  pass(EXTERNAL_SERVER ? (serverInApk ? '默认就连 ' + EXTERNAL_SERVER : '设置里改成 ' + EXTERNAL_SERVER) : serverInApk ? '联调构建直接连本机服务器' : '设置里改成本机服务器', screencap('01-home'));
 
   stepLog('错误验证码：主界面填 ID + 错误验证码 → 自动提交被拒，提示剩余次数');
   await D.tapEl(false, '#partner-id');
@@ -665,7 +679,7 @@ async function main() {
 let failed = false;
 try {
   await main();
-  log(`安卓 APK 验收通过（${step} 个步骤），截图在 mobile/test/screenshots/android-*.png`);
+  log(`安卓 APK 验收通过（${step} 个步骤），截图在 ${path.join(SHOTS, "android-*.png")}`);
 } catch (e) {
   failed = true;
   console.error(`安卓验收失败（步骤 ${step}：${current}）：`, e && e.stack ? e.stack : e);
