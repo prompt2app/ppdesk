@@ -536,6 +536,8 @@ jobs:
 - 控制端 PeerConnection 移到 Rust，webrtc-rs 收视频轨，自写组帧与 NACK/PLI，VideoToolbox / Media Foundation 硬件解码（VP8 用 libvpx），Metal / D3D11 直接渲染在透明 WebView 下面，收到完整一帧立即显示；被控端不再把光标画进画面，本机系统光标即对方指针、形状同步。
 - 分三段：A 许可改 AGPL + M2 遗留必修项（含 release 版出错整个程序退出）+ 被控端去光标与形状同步 + 注入线程核查；B mac 原生收流解码渲染 + 本地指针 + 测量钩子；C Windows 原生解码渲染 + CI。步骤与验收见 §18.15。
 - 验收以 main `docs/field-notes.md` 顶部「最终目标与验收标准」为准（鼠标 → 画面中位数 ≤ RTT + 80ms 等），并与 Electron 控制端、Rust webview 模式同场对比。
+- 进度（2026-12-03）：A、B、C 三段代码完成，CI 两平台原生模式 e2e 通过；审查问题已处理（§18.17）。**验收数据未齐**：真实桌面、跨公网的成对延迟数据还没有（§17 末行），
+  「端到端延迟质的下降」目前只在测试画面、同机条件下成立。
 
 **M4 键鼠 / 剪贴板 / 文件真机完整**（原 M3）
 - 主体已在 M2 完成（CGEvent / SendInput 注入、keymap 全表、修饰键互换、双击、滚轮、combo、release-all；FakeInput 日志；剪贴板同步；文件接收与落盘；确认窗口；悬浮条）。剩下的是真机验证与补漏：UAC 之外的全部 toast、mac 真机手动验收（打字、快捷键、拖动、双击、滚动方向）、Windows 滚轮单位对齐。
@@ -600,12 +602,14 @@ jobs:
 | M3-A：mac 光标形状 | 13 种标准光标 + macOS 15 起 24 个窗口边框调整光标按热点 / 尺寸 / 图像摘要比对；箭头与「禁止」同尺寸同热点靠图像区分；没有 NSApplication 的进程取不到（单测里不同步形状） | M5 Max，macOS 27 | `examples/cursor.rs` |
 | M3-B：原生控制端回环（同进程） | 抓屏 → 上屏 中位约 10ms（NullPresenter，不含合成）；VT 解码 1280×720 平均约 2ms；建立原生会话约 130ms | Rust 被控端测试画面 ↔ 原生控制端，debug | `ppdesk-viewer/tests/loopback.rs` |
 | M3-B：被控端出口丢包下的恢复 | 5%：缺 15 包全部经 NACK 补回、放弃 0、冻结 0；20%：缺 72 包补回 69、放弃 3 次（PLI）、冻结 1 次 | 同上，`fake_net_loss` | 同上 |
-| M3-B：原生 vs WebView 播放延迟（GUI） | 抓屏 → 显示：原生 p50 22ms / p95 57ms（42 帧；首包 14、组帧 0、解码 3、提交 → 完成 2）；WebView 播放（rVFC）p50 45ms / p95 56ms（90 帧）；原生在被控端出口丢包 5% 时 p50 20ms / p95 45ms | macos-latest 虚拟机，同机，测试画面 1280×720 约 10fps，debug + dev-flags；本机测时 Mac 锁屏未取得 | `tests/rs-native.mjs`（CI interop-mac） |
+| M3-B：原生 vs WebView 播放延迟（GUI；**仅测试画面、同机**，不代表真实桌面 / 跨公网） | 抓屏 → 显示：原生 p50 22ms / p95 57ms（42 帧；首包 14、组帧 0、解码 3、提交 → 完成 2）；WebView 播放（rVFC）p50 45ms / p95 56ms（90 帧）；原生在被控端出口丢包 5% 时 p50 20ms / p95 45ms | macos-latest 虚拟机，同机，测试画面 1280×720 约 10fps，debug + dev-flags；本机测时 Mac 锁屏未取得 | `tests/rs-native.mjs`（CI interop-mac） |
 | M3-B：CI 虚拟机上的 Metal 呈现 | `presentedTime` 恒为 0，presentedHandler 晚到约 1s 且之后不再回调；整屏截图确认画面层在透明 WebView 下正常显示 | macos-latest | 这类机器改用命令缓冲完成时刻作「上屏」时刻（比真正上屏早不到一个刷新周期），真机仍用 presentedTime |
 | M3-C：Windows 原生控制端回环（同进程） | MF 软件 H.264 解码；抓屏 → 上屏中位 5ms（NullPresenter；首包 3、解码 2）；被控端出口丢包 5%：4 秒 120 帧、缺 33 包恢复 32、PLI 0、冻结 0；20%：缺 156 恢复 152、放弃 1、PLI 2、冻结 5 | windows-latest，无 GPU，debug | `ppdesk-viewer/tests/loopback.rs` |
-| M3-C：Windows 原生 vs WebView2 播放延迟（GUI） | 抓屏 → 显示：原生（MF 软件解码 + D3D11 WARP + DComp）p50 26ms / p95 36ms（123 帧；首包 3、组帧 0、解码 2、解码 → 上屏 20）；WebView2 播放（rVFC）p50 36ms / p95 50ms；原生在丢包 5% 时 p50 27ms / p95 59ms，NACK 恢复平均 0.8ms | windows-latest（Server 2025，Basic Render Driver），同机，测试画面 1280×720 约 30fps，debug + dev-flags | `tests/rs-native.mjs`（CI interop-win） |
+| M3-C：Windows 原生 vs WebView2 播放延迟（GUI；**仅测试画面、同机**；原生的「上屏」当时取可等待对象置位时刻，比 rVFC 的预计显示时刻早约一个刷新周期，§18.17 已改） | 抓屏 → 显示：原生（MF 软件解码 + D3D11 WARP + DComp）p50 26ms / p95 36ms（123 帧；首包 3、组帧 0、解码 2、解码 → 上屏 20）；WebView2 播放（rVFC）p50 36ms / p95 50ms；原生在丢包 5% 时 p50 27ms / p95 59ms，NACK 恢复平均 0.8ms | windows-latest（Server 2025，Basic Render Driver），同机，测试画面 1280×720 约 30fps，debug + dev-flags | `tests/rs-native.mjs`（CI interop-win） |
 | M3-C：C1 实验（H-W1） | DComp 视觉 `topmost=FALSE` + 窗口模糊透明（默认 `dcomp`）、不做模糊透明（`dcomp-noblur`）：读合成后的屏幕像素，画面层时间条码与页面品红方块都读得到；子窗口方案（`child`）：页面可见、画面层不可见（黑） | windows-latest；gwin（Server 2022）整屏截图同样确认画面透出、工具栏把手在画面上方 | 默认用 `dcomp`；`PPDESK_WIN_SURFACE` 保留三种方式便于真机排查 |
 | M3-C：gwin 原生控制端（真机，无 GPU） | Rust 被控端测试画面（H.264，MF 软件解码）：抓屏 → 上屏 p50 32ms / p95 48ms（185 帧；首包 7、解码 5、解码 → 上屏 18），同机 WebView2 播放 p50 54ms / p95 70ms，`PPDESK_VSYNC=0` 时原生 p50 28ms / p95 52ms；控制端 CPU 约 1.1 核（1280×720 30fps）。Electron 被控端真实桌面 1920×1080（VP8 → libvpx）：约 27–29fps，解码平均 8–11ms，解码 → 上屏平均 45–50ms，约 20% 的帧在 50ms 内没等到合成（不计入已上屏），控制端 CPU 约 1.4 核 | gwin：Windows Server 2022、4 核、无 GPU（D3D11 用 Basic Render Driver），同机经正式信令直连；需先装 WebView2 运行时（gwin 原本没有，见 §18.15 C 段完成情况） | CI 产物 `ppdesk-rs-windows-devflags`（debug + dev-flags），经 cmd.jsonl 驱动 |
+| M3 审查后：本机鼠标 → 画面（latency-rs，探针块） | 原生：改前 p50 44ms / p90 59ms（17 次有效），改后 p50 44ms / p90 62ms（22 次有效），inputP50 14–19ms、抓屏 → 上屏 p50 28–29ms；同场 WebView 播放 p50 73ms / p90 105ms（25 次有效）；原生组帧器 RTT 由默认 100ms 变为实测 1ms（来源 ICE） | 本机，Rust 被控端测试画面（探针模式）1280×720 30fps，release + dev-flags；测量时用户在用电脑，测试窗口多数时间不可见（rAF 停），有效次数少、只能说明没有退化，不能作为验收数据 | `tests/latency-rs.mjs`（`tests/results/*before-local*`、`*after-local*`） |
+| 尚缺的成对数据（验收必需） | gwin Electron 被控端真实桌面 1080p（VP8）的 WebView2 与原生对比；跨公网 gwin ↔ Mac 三组（Electron 控制端、Rust WebView、Rust 原生）各 ≥ 60 次，探针 60fps；限速放宽前后真实桌面滚动 / 拖窗口的鼠标 → 画面 | — | 待 gwin 空闲 / 用户不用电脑时补测 |
 
 ## 18. M3 原生收流与显示（控制端）
 
@@ -1033,3 +1037,25 @@ C 段完成情况（2026-12-03，Windows）：
 | 12 | 原生模式的代理问题：Clash TUN 下 Rust 进程同样会被代理 | RTT 变大、丢包 | 文档写 `PROCESS-NAME,PPDesk` 规则；选中候选对是 198.18.0.0/15（fake-ip）或经 TCP 时在统计栏提示「流量被代理」 |
 | 13 | `panic = "unwind"` 增加体积 | 安装包变大 | 预计 +5–10%，在 14MB 可执行文件预算内；超了再看 `cargo bloat` |
 | 14 | gwin 被多个任务共用、Mac 锁屏时窗口不刷新 | 真机测试结果不可信或卡住 | 测前查占用（本机 measure.mjs / connect-remote、gwin 日志、探针窗口），占用就等；锁屏就等解锁或改用 CI，不误判为代码问题 |
+
+### 18.17 审查问题处理（2026-12-03）
+
+M3 完成后的代码审查列出 14 条（含 1 blocker、6 major），逐条核实后处理如下。
+
+| # | 问题 | 结论 | 处理 |
+|---|---|---|---|
+| 1 | 组帧器把「还在按序陆续到达」的大帧当成卡住：超过 `giveup_after` 就放弃参考链并 PLI（blocker；两条审查重复） | 成立（单测复现：200 包的 P 帧 4ms/包按序到达 → 0 帧输出、PLI） | 只在**确实缺包**时计时：起点是最早缺包的发现时刻；没有已知缺口却组不成帧（尾包丢失）时按「最后一个新包之后没有进展」计。新增单测：RTT 2/5/50ms 下 200 包 P 帧、150 包 IDR 慢速到齐都输出且不发 PLI；尾包丢失后 80ms 放弃。「give_up 时保留后面参考链连续的帧」不做：H.264 / VP8 的 RTP 里没有帧依赖信息，缺了一帧之后的 P 帧都不能保证可解，只有关键帧可以接上（原逻辑已会跳到后面完整的关键帧） |
+| 2 | 组帧器的 RTT 从没设置过，一直按默认 100ms | 成立（webrtc-rs 候选对 RTT 常报 0，ctrl ping/pong 没接） | Actor 解析页面 ctrl 通道上的 `pong`（页面每 2 秒 ping）算往返，取最近 4 次最小值，再与候选对 RTT（>0 时）取小；统计加 `ppdeskNative.rttSource`（default / ice / ctrl），`rs-native.mjs` 断言来源不是 default 且同机 < 100ms |
+| 3 | VT：SPS/PPS 变了而会话「能接受」时没换格式描述，新码流按旧参数集解码；-12911 等错误不重建会话 | 成立（代码逻辑；本机 VT 对改尺寸 / 改 level 都回答不能接受，复现不了，但 Chromium 同样先换格式再判断） | 能接受时换上新的格式描述；任何解码错误（调用失败或回调状态非 0）都丢掉会话，下一个关键帧重建。单测：同一解码器依次解 640×360 / 1280×720 / 不同码率 / 640×360 的 IDR、坏数据之后再解 320×240，尺寸都对；改 level 后会话里的格式描述是最新的 |
+| 4 | 呈现线程先取帧再阻塞等 drawable / 可等待对象，画的是等待前的旧帧；超时后帧已取走、不再重画 | 成立 | `Presenter` 拆成 `prepare`（拿 drawable / 等可等待对象）和 `present`：先准备、再从槽里取最新帧；准备失败时帧留在槽里、稍后再试 |
+| 5 | 被控端限速只按目标码率（2.5×，突发 10ms），带宽充足时大帧被人为拉长、后续帧排队 | 成立 | 加链路估计：从 2.5×目标码率起步，RTCP RR 2 秒内无丢包（< 1%）就 ×1.5，上限 50Mbps；有丢包退回 2.5×目标码率。局域网约 8 秒放到上限，100KB 的帧 16ms 发完（原来 5Mbps 档 64ms）。「积压时丢未发送的 P 帧」没做：丢了就要补更大的 IDR，放宽速率后排队已大幅缩短；真实桌面滚动的前后对比待 gwin 补测 |
+| 6 | 「端到端延迟质的下降」结论数据不足 | 成立 | §17 相关行注明「仅测试画面、同机」，§15 M3 写明验收数据未齐；补测清单见 §17 末行 |
+| 7 | VP8 不限分辨率：恶意对端发 16383×16383 关键帧可让控制端分配数 GB | 成立 | 解码前解析 VP8 关键帧头，超过 8192 或面积超过 8192×4352 按解码失败（PLI，连续 3 次结束会话），不交给 libvpx；所有解码结果再查一次；mac 的 libvpx 加 `--size-limit=8192x8192`（Windows 的 vcpkg 版靠 Rust 侧检查）；收包队列改为有界（4096 包，满了丢包、由组帧器 NACK） |
+| 8 | 解码跟不上时积压无上限、延迟一路上涨 | 成立 | 视频线程每批记最老的包排队了多久：≥ 150ms 且手里不止一帧时不追了——非关键帧全跳、请求关键帧（Parsec 的做法）；一批里有关键帧时之前的帧不解；统计 `backlogResyncs / backlogSkipped / queueDrops`。libvpx 线程数仍为 1（§18.12 实验 1：单 token 分区的 VP8 码流多线程没有收益） |
+| 9 | `native_result` 先清状态再核对 conn_id，旧连接的结果会丢掉新连接 Pending 的 offer / ice；NativeStop 只按窗口删会话 | 成立 | 先核对 conn_id 与 Pending 再取走状态；`NativeStop` 带 conn_id，`NativeManager::stop` 只删同一连接的会话；会话建好时先问 `native_pending`，不是当前连接就直接关掉、不进表。新增 core 单测 |
+| 10 | 原生 Windows 的「上屏」取可等待对象置位时刻（比显示早），mac 的完成时刻回退样本与 presentedTime 混在一起 | 成立 | Windows：置位后按 `DwmGetCompositionTimingInfo`（上次垂直同步 + 刷新周期）推到下一次垂直同步，作为显示时刻（与 rVFC expectedDisplayTime 同义），取不到节拍时标为估计值；样本加 `est`，latency-rs 把估计值样本单独统计（`estimated / p50Real / p50Est`）。DComp 交换链不支持 `GetFrameStatistics`，没用 |
+| 11 | 测量钩子在解码后、进槽前同步回读显存（DXVA 路径），拖慢被测路径 | 成立（只影响有 GPU 的 Windows 真机） | 读像素挪到呈现线程、这一帧交出去之后；Windows 只拷包含采样点的最小矩形，暂存纹理按尺寸复用 |
+| 12 | VP8 输出每帧分配并清零、再整帧上传 | 部分成立 | 去掉清零、行宽等于 stride 时整块拷贝；「解码线程直接写进轮转的 GPU 纹理」涉及两平台呈现器的纹理所有权，留到 M3 收尾的性能项（1080p60 实测后再定） |
+| 13 | libvpx 等静态链接的原生库不在许可检查范围，安装包没附第三方声明 | 成立 | `check-licenses.mjs` 登记原生依赖（版本须与构建脚本一致），`--native-dir` 核对实际链接的 libvpx（vcpkg 看 spdx 的版本与许可）；生成 `THIRD_PARTY_NOTICES.txt`（libvpx LICENSE / PATENTS + 全部 Rust 依赖的许可文本，相同文本合并）提交进仓库，`bundle.resources` 打进安装包，依赖变了没重新生成时 CI 失败。vcpkg 端口仍未锁版本（manifest baseline 要改 CI 的 vcpkg 用法，留到 M6） |
+| 14 | RTP 通道无界（与 #7、#8 同源） | 成立 | 见 #7、#8 |
+

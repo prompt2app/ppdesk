@@ -452,6 +452,13 @@ async function main() {
   log(`  ${ps.text.replace(/\s+/g, ' ')}；解码器 ${s0.decoderImplementation}，画面层 ${s0.ppdeskNative.drawable.join('×')}`);
   log(`  呈现诊断 ${JSON.stringify((await nativeStats()).ppdeskNative.presentDiag)}`);
   assert(s0.ppdeskNative.drawable[0] > 0 && s0.ppdeskNative.viewport[2] > 0, '画面层应有可绘制区域和画面落点');
+  // 组帧器用的 RTT 要来自实测（ctrl ping/pong 或 ICE），不能一直是默认的 100ms（审查问题：NACK 重发、放弃期限都按默认值算）
+  const rtt = await waitFor(async () => {
+    const n = (await nativeStats()).ppdeskNative;
+    return n.rttSource && n.rttSource !== 'default' ? n : null;
+  }, '组帧器 RTT 来自实测', 10000, 500);
+  log(`  组帧器 RTT ${rtt.rttMs}ms（来源 ${rtt.rttSource}）`);
+  assert(rtt.rttMs < 100, '同机 RTT 应远小于默认的 100ms：' + rtt.rttMs);
   if (IS_WIN) {
     // H-W1：画面层在 WebView2 下面，透明 WebView2 要能透出它（读合成后的屏幕像素里的时间条码）
     const sb = await screenVisible();

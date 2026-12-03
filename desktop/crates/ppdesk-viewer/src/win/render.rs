@@ -7,8 +7,10 @@
 //!   - `child`：新建一个子窗口放在 WebView2 容器下面（不接收输入），DirectComposition 目标挂在这个子窗口上。
 //! - 呈现线程：NV12（DXVA 纹理的两个平面视图，或系统内存 NV12 上传成 R8 + R8G8）/ I420（三个 R8）→ 一个覆盖视口的三角形，
 //!   像素着色器按帧的矩阵和范围做 YUV → RGB；原始大小 1:1 时用最近邻采样。
-//! - 上屏时刻：Present 之后等交换链的可等待对象（帧被 DWM 取走合成时置位），以那一刻为「上屏」；窗口最小化 / 被遮住时
-//!   等不到就跳过（不计上屏）。着色器运行时用 d3dcompiler_47 编译（Windows 10 自带）。
+//! - 上屏时刻：Present 之后等交换链的可等待对象（帧被 DWM 取走合成时置位），再按 DWM 的合成节拍
+//!   （`DwmGetCompositionTimingInfo` 的上次垂直同步 + 刷新周期）推到**下一次垂直同步**作为显示时刻——与 WebView 播放的
+//!   rVFC expectedDisplayTime 同义（取不到节拍时用置位时刻并标为估计值）；窗口最小化 / 被遮住时等不到就跳过（不计上屏）。
+//!   着色器运行时用 d3dcompiler_47 编译（Windows 10 自带）。
 
 use super::{shared, D3d};
 use crate::decode::{DecodedFrame, Planes};
@@ -24,7 +26,9 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dwm::{DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND};
+use windows::Win32::Graphics::Dwm::{
+    DwmEnableBlurBehindWindow, DwmGetCompositionTimingInfo, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_TIMING_INFO,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -35,6 +39,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, FindWindowExW, GetClientRect, RegisterClassExW, SetWindowPos, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT,
@@ -316,6 +321,8 @@ struct Diag {
     /// Present 之后没等到 DWM 取走（不计上屏）
     not_shown: u64,
     shown: u64,
+    /// 取不到 DWM 合成节拍、上屏时刻用置位时刻（估计值）的次数
+    no_timing: u64,
     uploads: u64,
     upload_ms: f64,
 }
@@ -529,8 +536,34 @@ fn wait(h: HANDLE, ms: u32) -> bool {
     unsafe { WaitForSingleObject(h, ms) == WAIT_OBJECT_0 }
 }
 
+/// DWM 取走这一帧之后它真正显示的时刻：DWM 合成节拍的下一次垂直同步（取不到节拍返回 None）
+fn next_vblank(now: Instant) -> Option<Instant> {
+    // SAFETY: 结构体按文档先填 cbSize；hwnd 传空取全局合成节拍（Windows 8.1 起）；QPC 函数只写出参
+    unsafe {
+        let mut ti = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+        DwmGetCompositionTimingInfo(HWND::default(), &mut ti).ok()?;
+        let (mut qpc, mut freq) = (0i64, 0i64);
+        QueryPerformanceCounter(&mut qpc).ok()?;
+        QueryPerformanceFrequency(&mut freq).ok()?;
+        let (period, vblank) = (ti.qpcRefreshPeriod, ti.qpcVBlank);
+        if period == 0 || freq <= 0 || vblank == 0 {
+            return None;
+        }
+        let qpc = qpc as u64;
+        // 上次垂直同步之后的第一个刷新边界（严格晚于现在）
+        let k = if qpc >= vblank { (qpc - vblank) / period + 1 } else { 0 };
+        let next = vblank + k * period;
+        let ahead = next.checked_sub(qpc)?;
+        // 合成节拍异常（比 3 个刷新周期还远）就不信
+        if ahead > period * 3 {
+            return None;
+        }
+        Some(now + std::time::Duration::from_secs_f64(ahead as f64 / freq as f64))
+    }
+}
+
 impl Presenter for D3dPresenter {
-    fn present(&mut self, frame: Option<&DecodedFrame>, geom: &Geometry, done: PresentDone) -> Result<bool, String> {
+    fn prepare(&mut self, geom: &Geometry) -> Result<bool, String> {
         let surface = self.surface.clone();
         let mut sw = surface.swap.lock().unwrap_or_else(|p| p.into_inner());
         let (dw, dh) = (geom.drawable_w.max(1), geom.drawable_h.max(1));
@@ -570,10 +603,19 @@ impl Presenter for D3dPresenter {
             self.diag.max_wait_ms = self.diag.max_wait_ms.max(ms);
             if !ok {
                 self.diag.timeouts += 1;
-                return Ok(false); // 窗口最小化 / 被遮住：这一帧不画
+                return Ok(false); // 窗口最小化 / 被遮住
             }
             sw.need_wait = false;
         }
+        Ok(true)
+    }
+
+    fn present(&mut self, frame: Option<&DecodedFrame>, geom: &Geometry, done: PresentDone) -> Result<bool, String> {
+        if !self.prepare(geom)? {
+            return Ok(false);
+        }
+        let surface = self.surface.clone();
+        let mut sw = surface.swap.lock().unwrap_or_else(|p| p.into_inner());
         let bound = match frame {
             Some(f) => match geom.place(f.width, f.height) {
                 Some(p) => Some((self.bind_frame(f)?, p, f.color)),
@@ -640,7 +682,14 @@ impl Presenter for D3dPresenter {
         if wait(sw.waitable, 50) {
             sw.need_wait = false;
             self.diag.shown += 1;
-            done(Instant::now());
+            let now = Instant::now();
+            match next_vblank(now) {
+                Some(t) => done(t, false),
+                None => {
+                    self.diag.no_timing += 1;
+                    done(now, true);
+                }
+            }
         } else {
             self.diag.not_shown += 1;
         }
@@ -659,6 +708,7 @@ impl Presenter for D3dPresenter {
             "timeouts": d.timeouts,
             "notShown": d.not_shown,
             "shown": d.shown,
+            "noTiming": d.no_timing,
             "avgUploadMs": if d.uploads > 0 { d.upload_ms / d.uploads as f64 } else { 0.0 },
         })
     }

@@ -643,3 +643,31 @@ fn native_viewer_falls_back_before_answer() {
     b.sm.native_result(&label, "stale", true, "");
     assert!(b.sm.take_effects().iter().all(|e| !matches!(e, Effect::ViewerSignal { .. })));
 }
+
+/// 审查问题：旧连接的原生结果晚到时，不能把新连接 Pending 状态里的 offer / ice 丢掉；NativeStop 只停旧连接
+#[test]
+fn stale_native_result_keeps_current_pending() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let (label, conn) = native_setup(&mut srv, &mut a, &mut b);
+    let _ = b.sm.take_effects();
+    assert!(b.sm.native_pending(&label, &conn));
+    // 旧连接（已被「重新连接」替换）的会话建好了
+    b.sm.native_result(&label, "old-conn", true, "");
+    let fx = b.sm.take_effects();
+    assert!(
+        fx.iter().any(|e| matches!(e, Effect::NativeStop { label: l, conn_id } if l == &label && conn_id == "old-conn")),
+        "只停旧连接：{fx:?}"
+    );
+    assert!(b.sm.native_pending(&label, &conn), "当前连接仍在等结果");
+    assert!(!b.sm.native_pending(&label, "old-conn"));
+    // 当前连接的结果照常生效：页面拿到原生 offer，存着的 ice 交给 Rust
+    b.sm.native_result(&label, &conn, true, "");
+    let fx = b.sm.take_effects();
+    b.fx.extend(fx);
+    assert!(viewer_msgs(&b, &label).iter().any(|m| m == &json!({"kind": "offer", "native": true})));
+    assert_eq!(native_fx(&b).iter().filter(|e| matches!(e, Effect::NativeSignal { .. })).count(), 1);
+    assert!(!native_fx(&b).iter().any(|e| matches!(e, Effect::NativeStop { .. })));
+}

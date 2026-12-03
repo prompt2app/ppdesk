@@ -4,8 +4,10 @@
 //! - 一帧 = 同一 RTP 时间戳、从帧头到 marker 的连续序号；**完整且前一帧已交给解码器就立即输出**，不看时间戳排期；
 //! - 关键帧总是可解码，并清掉它之前所有等待中的帧；非关键帧只在前一帧已输出（参考链连续）时输出；
 //! - 发现序号缺口**立即 NACK**，距上次 NACK ≥ 1.25×RTT + 10ms 仍缺就重发，最多 3 次；单个缺口超过 256 包直接放弃；
-//! - 最老的等待帧等了 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`，或缺的包 3 次 NACK 都没补回 → 放弃这条参考链，请求关键帧（PLI），
-//!   画面冻结在最后一帧直到关键帧；PLI 发出后 `max(2×RTT + 200ms, 500ms)` 内没等到关键帧就再发；
+//! - **只有确实缺包才算卡住**：最早的缺包自发现起过了 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`，或缺的包 3 次 NACK 都没补回
+//!   → 放弃这条参考链，请求关键帧（PLI），画面冻结在最后一帧直到关键帧；PLI 发出后 `max(2×RTT + 200ms, 500ms)` 内没等到关键帧就再发。
+//!   大帧按发送限速陆续到达、没有缺口时不计时（不然慢网下每个大帧、大 IDR 都会被当成卡住，形成 PLI → IDR → PLI 循环）；
+//!   没有已知缺口却组不成帧（尾包丢了、之后没有新包）时，按「最后一个包之后多久没有进展」计，同样的期限；
 //! - 会话开始 300ms 内没有可解码的关键帧也发 PLI；解码器报错（[`Assembler::on_decode_error`]）同样。
 //! - 没有 RTX：Chromium 没协商 RTX 时用原 SSRC 直接重传，重传包和原包一样按序号放进缓冲。
 
@@ -40,6 +42,8 @@ pub struct AssembledFrame {
     pub rtp_ts: u32,
     /// 这一帧第一个包到达的时刻
     pub first_arrival: Instant,
+    /// 这一帧最后一个包（含重传）到达的时刻：之后再晚交给解码器就是解码端积压
+    pub last_arrival: Instant,
     /// 组帧完成（可以交给解码器）的时刻
     pub complete: Instant,
     /// 组帧等待：完成时刻 − 本帧最后一个「非重传」包的到达时刻（没丢包时接近 0；等重传、等前一帧时变大）
@@ -112,8 +116,8 @@ pub struct Assembler {
     next: Option<u64>,
     /// 小于它的包都已输出或放弃
     floor: u64,
-    /// 在 next 处卡住的起始时刻（有后续包却组不成帧）
-    blocked_since: Option<Instant>,
+    /// 最后一次收到新包（非重复、非迟到）的时刻：没有已知缺口时「卡住」从这里算
+    last_progress: Option<Instant>,
     first_packet: Option<Instant>,
     got_key: bool,
     last_pli: Option<Instant>,
@@ -140,7 +144,7 @@ impl Assembler {
             highest: None,
             next: None,
             floor: 0,
-            blocked_since: None,
+            last_progress: None,
             first_packet: None,
             got_key: false,
             last_pli: None,
@@ -196,6 +200,7 @@ impl Assembler {
         }
         self.stats.packets += 1;
         self.stats.bytes += p.payload.len() as u64;
+        self.last_progress = Some(now);
         let recovered = match self.missing.remove(&ext) {
             Some(m) => {
                 if m.tries > 0 {
@@ -237,8 +242,31 @@ impl Assembler {
     /// 解码器报错：这条参考链不能用了，等关键帧
     pub fn on_decode_error(&mut self, now: Instant) {
         self.next = None;
-        self.blocked_since = None;
         self.request_pli(now, true);
+    }
+
+    /// 解码跟不上（积压）：丢掉这条参考链、请求关键帧（按 PLI 间隔限流）。返回是否请求了 PLI
+    pub fn resync(&mut self, now: Instant) -> bool {
+        self.next = None;
+        self.missing.clear();
+        self.request_pli(now, false)
+    }
+
+    /// 取走待发的 PLI（不等下一次 poll）
+    pub fn take_pli(&mut self) -> bool {
+        std::mem::take(&mut self.want_pli)
+    }
+
+    /// 卡住的起点：next 这一帧组不成时，有已知缺口按最早缺口的发现时刻，没有缺口按最后一次收到新包的时刻；不卡返回 None
+    fn stall_since(&self) -> Option<Instant> {
+        let n = self.next?;
+        if !self.highest.is_some_and(|h| h >= n) {
+            return None;
+        }
+        match self.missing.values().map(|m| m.detected).min() {
+            Some(d) => Some(d),
+            None => self.last_progress,
+        }
     }
 
     fn request_pli(&mut self, now: Instant, force: bool) -> bool {
@@ -254,7 +282,6 @@ impl Assembler {
     fn give_up(&mut self, now: Instant) {
         self.stats.giveups += 1;
         self.next = None;
-        self.blocked_since = None;
         // 只丢掉 NACK 状态；包留着（后面可能有完整的关键帧）
         self.missing.clear();
         self.request_pli(now, false);
@@ -330,6 +357,7 @@ impl Assembler {
                 key,
                 rtp_ts: first.ts,
                 first_arrival: pkts.iter().map(|p| p.arrival).min().unwrap_or(first.arrival),
+                last_arrival: pkts.iter().map(|p| p.arrival).max().unwrap_or(first.arrival),
                 complete: now,
                 wait: now.saturating_duration_since(last_orig),
                 recovered,
@@ -403,18 +431,15 @@ impl Assembler {
                 break;
             }
         }
-        // 卡住判定与放弃
-        match self.next {
-            Some(n) if self.highest.is_some_and(|h| h >= n) => {
-                let since = *self.blocked_since.get_or_insert(now);
-                let exhausted = self.missing.values().any(|m| {
-                    m.tries >= MAX_NACK_TRIES && m.last_sent.is_some_and(|t| now.saturating_duration_since(t) >= self.resend_after())
-                });
-                if now.saturating_duration_since(since) >= self.giveup_after() || exhausted {
-                    self.give_up(now);
-                }
+        // 卡住判定与放弃：只看确实缺的包（或尾包丢失后没有进展），正常陆续到达的大帧不计时
+        if let Some(since) = self.stall_since() {
+            let exhausted = self
+                .missing
+                .values()
+                .any(|m| m.tries >= MAX_NACK_TRIES && m.last_sent.is_some_and(|t| now.saturating_duration_since(t) >= self.resend_after()));
+            if now.saturating_duration_since(since) >= self.giveup_after() || exhausted {
+                self.give_up(now);
             }
-            _ => self.blocked_since = None,
         }
         // 开头 300ms 没有关键帧 / 等关键帧时按间隔重发 PLI
         if self.next.is_none() {
@@ -447,7 +472,6 @@ impl Assembler {
     fn advance(&mut self, end: u64) {
         self.next = Some(end + 1);
         self.floor = end + 1;
-        self.blocked_since = None;
         self.key_starts = self.key_starts.split_off(&self.floor);
         self.missing = self.missing.split_off(&self.floor);
     }
@@ -488,7 +512,7 @@ impl Assembler {
                 take(t + resend);
             }
         }
-        if let Some(b) = self.blocked_since {
+        if let Some(b) = self.stall_since() {
             take(b + self.giveup_after());
         }
         if self.next.is_none() {
@@ -759,6 +783,66 @@ mod tests {
         assert!(o.frames.is_empty(), "非关键帧不能接在坏掉的链上");
         let o = feed(&mut a, &g.frame(true, 500), at(t0, 32));
         assert_eq!(o.frames.len(), 1);
+    }
+
+    /// 大帧按限速陆续到达、没有丢包：不能当成卡住（审查问题：慢到的大 P 帧被丢、大 IDR 触发 PLI 循环）
+    #[test]
+    fn slow_large_frames_in_order_are_not_given_up() {
+        for rtt in [2u64, 5, 50] {
+            let mut g = Gen::new(40000);
+            let t0 = g.t0;
+            let mut a = Assembler::new(Codec::H264);
+            a.set_rtt(Duration::from_millis(rtt));
+            let o = feed(&mut a, &g.frame(true, 1000), at(t0, 0));
+            assert_eq!(o.frames.len(), 1);
+            // 200 包的 P 帧，每 4ms 一个（共 800ms，远超放弃期限）
+            let p = g.frame(false, 200 * 1000 - 10);
+            assert_eq!(p.len(), 200);
+            let mut got = vec![];
+            for (i, pk) in p.iter().enumerate() {
+                let now = at(t0, 10 + i as u64 * 4);
+                // 视频线程也会在 next_deadline 时醒来调 poll
+                let o = a.poll(now);
+                assert!(!o.pli && o.nack.is_empty(), "RTT {rtt}：第 {i} 包前不应 PLI / NACK");
+                let o = feed(&mut a, std::slice::from_ref(pk), now);
+                assert!(!o.pli, "RTT {rtt}：第 {i} 包时不应 PLI");
+                got.extend(o.frames);
+            }
+            assert_eq!(got.len(), 1, "RTT {rtt}：大 P 帧应输出");
+            // 150 包的 IDR，用 600ms 到齐
+            let k = g.frame(true, 150 * 1000 - 10);
+            let mut got = vec![];
+            for (i, pk) in k.iter().enumerate() {
+                let now = at(t0, 900 + i as u64 * 4);
+                assert!(!a.poll(now).pli);
+                let o = feed(&mut a, std::slice::from_ref(pk), now);
+                assert!(!o.pli, "RTT {rtt}：IDR 第 {i} 包时不应 PLI");
+                got.extend(o.frames);
+            }
+            assert_eq!(got.len(), 1);
+            assert!(got[0].key);
+            assert_eq!(a.stats.pli_count, 0);
+            assert_eq!(a.stats.giveups, 0);
+            assert!(!a.waiting_keyframe());
+        }
+    }
+
+    /// 尾包（marker）丢了、之后没有新包：没有已知缺口，按「最后一个包之后没有进展」放弃
+    #[test]
+    fn tail_loss_without_progress_gives_up() {
+        let mut g = Gen::new(9);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        a.set_rtt(Duration::from_millis(20));
+        assert_eq!(a.giveup_after(), Duration::from_millis(80));
+        feed(&mut a, &g.frame(true, 500), at(t0, 0));
+        let f = g.frame(false, 2500);
+        let o = feed(&mut a, &f[..2], at(t0, 10));
+        assert!(o.frames.is_empty() && o.nack.is_empty());
+        assert_eq!(a.next_deadline(), Some(at(t0, 90)));
+        assert!(!a.poll(at(t0, 89)).pli);
+        assert!(a.poll(at(t0, 90)).pli);
+        assert!(a.waiting_keyframe());
     }
 
     #[test]

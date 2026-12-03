@@ -281,38 +281,59 @@ pub struct TexFrame {
 }
 
 impl TexFrame {
-    /// 回读 Y 平面上若干点（测量钩子；拷贝含这些点的若干行到暂存纹理后映射，会等 GPU）
+    /// 回读 Y 平面上若干点（测量钩子，只在测量打开时、呈现线程把这一帧交出去之后调用）：
+    /// 只拷包含这些点的最小矩形（NV12 要求偶数对齐）到暂存纹理再映射；暂存纹理按尺寸复用
     pub fn lumas(&self, pts: &[(usize, usize)]) -> Option<Vec<u8>> {
-        let max_y = pts.iter().map(|p| p.1).max()?;
-        if max_y >= self.h as usize || pts.iter().any(|p| p.0 >= self.w as usize) {
+        if pts.is_empty() || pts.iter().any(|p| p.0 >= self.w as usize || p.1 >= self.h as usize) {
             return None;
         }
-        let rows = ((max_y as u32 + 2) & !1).min(self.tex.th);
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: self.tex.tw,
-            Height: rows,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        // SAFETY: 暂存纹理与源纹理同格式、同宽，拷贝区域在两者范围内；Map / Unmap 配对，按 RowPitch 读
+        let x0 = (pts.iter().map(|p| p.0).min()? as u32) & !1;
+        let y0 = (pts.iter().map(|p| p.1).min()? as u32) & !1;
+        let x1 = ((pts.iter().map(|p| p.0).max()? as u32 + 2) & !1).min(self.tex.tw);
+        let y1 = ((pts.iter().map(|p| p.1).max()? as u32 + 2) & !1).min(self.tex.th);
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        thread_local! {
+            // 条码和探针各一块，最多留 4 个尺寸
+            static STAGING: std::cell::RefCell<Vec<(usize, u32, u32, ID3D11Texture2D)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let dev_key = self.d3d.device.as_raw() as usize;
+        let st = STAGING.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some((_, _, _, t)) = c.iter().find(|(k, w, h, _)| *k == dev_key && *w == bw && *h == bh) {
+                return Some(t.clone());
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: bw,
+                Height: bh,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut t: Option<ID3D11Texture2D> = None;
+            // SAFETY: 描述合法（NV12 暂存纹理，宽高为偶数）
+            unsafe { self.d3d.device.CreateTexture2D(&desc, None, Some(&mut t)).ok()? };
+            let t = t?;
+            if c.len() >= 4 {
+                c.remove(0);
+            }
+            c.push((dev_key, bw, bh, t.clone()));
+            Some(t)
+        })?;
+        // SAFETY: 暂存纹理与源纹理同格式，拷贝区域在两者范围内（偶数对齐）；Map / Unmap 配对，按 RowPitch 读
         unsafe {
-            let mut st: Option<ID3D11Texture2D> = None;
-            self.d3d.device.CreateTexture2D(&desc, None, Some(&mut st)).ok()?;
-            let st = st?;
             let _g = self.d3d.lock();
-            let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: self.tex.tw, bottom: rows, back: 1 };
+            let bx = D3D11_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
             self.d3d.context.CopySubresourceRegion(&st, 0, 0, 0, 0, &self.tex.tex, 0, Some(&bx));
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             self.d3d.context.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
             let base = m.pData as *const u8;
             let pitch = m.RowPitch as usize;
-            let out = pts.iter().map(|&(x, y)| *base.add(y * pitch + x)).collect();
+            let out = pts.iter().map(|&(x, y)| *base.add((y - y0 as usize) * pitch + (x - x0 as usize))).collect();
             self.d3d.context.Unmap(&st, 0);
             Some(out)
         }

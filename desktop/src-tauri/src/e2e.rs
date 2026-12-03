@@ -124,6 +124,12 @@ fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
     if let Some(on) = cmd["onTop"].as_bool() {
         // 所有桌面（Space）都显示：用户在别的桌面 / 全屏应用里时窗口也可见，不必激活本程序
         let mut ok = w.set_visible_on_all_workspaces(on).is_ok() && w.set_always_on_top(on).is_ok() && w.show().is_ok();
+        // mac：再加上全屏应用之上也可见（FullScreenAuxiliary）、状态栏层级、不激活本程序地放到最前
+        #[cfg(target_os = "macos")]
+        if let Ok(nw) = w.ns_window() {
+            let nw = nw as usize;
+            let _ = w.run_on_main_thread(move || unsafe { ppdesk_viewer::mac::float_window(nw as *mut std::ffi::c_void, on) });
+        }
         if let Some([x, y]) = cmd["position"].as_array().map(|a| [a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)]) {
             if let (Some(x), Some(y)) = (x, y) {
                 ok &= w.set_position(tauri::LogicalPosition::new(x, y)).is_ok();

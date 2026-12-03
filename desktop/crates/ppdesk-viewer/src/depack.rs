@@ -245,6 +245,17 @@ pub fn is_frame_start(c: Codec, p: &[u8]) -> bool {
     }
 }
 
+/// VP8 关键帧头里的画面尺寸（组好的帧，已去掉负载描述符）：帧标记 3 字节（第 0 位为 0 表示关键帧）、
+/// 起始码 9d 01 2a、宽高各 2 字节（低 14 位是尺寸，高 2 位是缩放）。不是关键帧或格式不对返回 None
+pub fn vp8_key_size(frame: &[u8]) -> Option<(u32, u32)> {
+    if frame.len() < 10 || frame[0] & 1 != 0 || frame[3..6] != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let w = u16::from_le_bytes([frame[6], frame[7]]) & 0x3fff;
+    let h = u16::from_le_bytes([frame[8], frame[9]]) & 0x3fff;
+    Some((w as u32, h as u32))
+}
+
 pub fn is_key_start(c: Codec, p: &[u8]) -> bool {
     match c {
         Codec::H264 => h264_is_key_start(p),
@@ -372,5 +383,29 @@ mod tests {
         let d = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5];
         let n = annexb_nals(&d);
         assert_eq!(n, vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
+    }
+
+    #[test]
+    fn vp8_key_size_from_header() {
+        // 关键帧：标记 3 字节（第 0 位 0）+ 9d 01 2a + 宽 1920 + 高 1080（高 2 位缩放不算尺寸）
+        let mut f = vec![0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a];
+        f.extend_from_slice(&(1920u16 | 0x4000).to_le_bytes());
+        f.extend_from_slice(&1080u16.to_le_bytes());
+        f.extend_from_slice(&[0; 8]);
+        assert_eq!(vp8_key_size(&f), Some((1920, 1080)));
+        let mut big = f.clone();
+        big[6..10].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+        assert_eq!(vp8_key_size(&big), Some((16383, 16383)));
+        assert!(!crate::decode::size_ok(16383, 16383));
+        assert!(crate::decode::size_ok(7680, 4320) && crate::decode::size_ok(1920, 1080));
+        assert!(!crate::decode::size_ok(8192, 8192), "面积超限");
+        // P 帧、截断、起始码不对
+        let mut p = f.clone();
+        p[0] |= 1;
+        assert_eq!(vp8_key_size(&p), None);
+        assert_eq!(vp8_key_size(&f[..9]), None);
+        let mut bad = f.clone();
+        bad[4] = 0;
+        assert_eq!(vp8_key_size(&bad), None);
     }
 }

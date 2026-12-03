@@ -21,6 +21,7 @@
     "copyright": "Copyright © 2026 prompt2app",
     "license": "AGPL-3.0-only",
     "licenseFile": "../../LICENSE",
+    "resources": { "../THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt" },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -4,6 +4,8 @@
 # 设了 PPDESK_LIBVPX_DIR 时装到那里（build.rs 也优先找它，CI 用来缓存）。
 # 用法：bash desktop/scripts/build-libvpx.sh [目标三元组，默认本机]
 # 源码包固定版本并校验 sha256；只编 VP8 解码（不编 VP9、VP8 编码器、示例、工具、文档、单测）。
+# --size-limit：libvpx 自己拒绝超过 8192×8192 的帧（防恶意对端发 16383×16383 的关键帧让控制端分配数 GB；
+# Rust 侧解码前也按 8192 / 面积 8192×4352 检查帧头，见 ppdesk-viewer decode::size_ok，Windows 的 vcpkg 版靠这一层）。
 set -euo pipefail
 VER=1.17.0
 SHA256=1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a
@@ -30,7 +32,7 @@ tar xzf "$WORK/src.tar.gz" -C "$WORK"
 cd "$WORK/libvpx-${VER}"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 ./configure --target="$VPX_TARGET" --prefix="$OUT" \
-  --disable-vp9 --disable-vp8-encoder --enable-vp8-decoder --enable-realtime-only \
+  --disable-vp9 --disable-vp8-encoder --enable-vp8-decoder --enable-realtime-only --size-limit=8192x8192 \
   --disable-examples --disable-tools --disable-docs --disable-unit-tests \
   --disable-install-bins --disable-install-docs --disable-install-srcs --enable-pic \
   --extra-cflags="-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}" > "$WORK/configure.log" || { cat "$WORK/configure.log"; exit 1; }

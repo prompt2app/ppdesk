@@ -156,6 +156,8 @@ struct Shared {
     fatal_sent: AtomicBool,
     closed: AtomicBool,
     rtt_ms: AtomicU32,
+    /// 采用的 RTT 来自哪里（统计里的 rttSource）：0 默认、1 ICE 候选对、2 ctrl ping/pong
+    rtt_src: AtomicU32,
     /// 对方视频流的 SSRC（NACK / PLI 的 media_ssrc）
     ssrc: AtomicU32,
     conn_id: String,
@@ -258,6 +260,7 @@ impl ViewerSession {
             fatal_sent: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             rtt_ms: AtomicU32::new(0),
+            rtt_src: AtomicU32::new(0),
             ssrc: AtomicU32::new(0),
             conn_id: cfg.conn_id.clone(),
         });
@@ -266,7 +269,7 @@ impl ViewerSession {
         let sh = shared.clone();
         let tx_out = tx.clone();
         let task = tokio::spawn(async move {
-            let mut actor = Actor { sh, tx: tx.clone(), track: None, tasks: vec![] };
+            let mut actor = Actor { sh, tx: tx.clone(), track: None, tasks: vec![], rtt: RttTrack::default() };
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -387,6 +390,48 @@ struct Actor {
     tx: mpsc::UnboundedSender<Ev>,
     track: Option<Arc<dyn TrackRemote>>,
     tasks: Vec<JoinHandle<()>>,
+    rtt: RttTrack,
+}
+
+/// RTT 来源（SPEC-RS §18.6）：ICE 候选对的 currentRoundTripTime（webrtc-rs 目前常报 0）与页面 ctrl ping/pong 的往返时间，
+/// 取两者中有效值的较小者；ping/pong 走 SCTP、可能被文件传输等排队拉长，所以取最近 4 次（约 8 秒）里的最小值
+#[derive(Default)]
+struct RttTrack {
+    ice_ms: Option<u32>,
+    ctrl: std::collections::VecDeque<u32>,
+}
+
+impl RttTrack {
+    const WINDOW: usize = 4;
+
+    /// 页面收到的 pong（`{"t":"pong","ts":发 ping 时的 Date.now()}`）：返回这次的往返毫秒
+    fn on_ctrl_text(&mut self, text: &str, now_ms: u64) -> Option<u32> {
+        if !text.contains("\"pong\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_str(text).ok()?;
+        if v.get("t").and_then(Value::as_str) != Some("pong") {
+            return None;
+        }
+        let ts = v.get("ts").and_then(Value::as_f64)? as u64;
+        let rtt = now_ms.checked_sub(ts).filter(|r| *r < 10_000)? as u32;
+        self.ctrl.push_back(rtt);
+        while self.ctrl.len() > Self::WINDOW {
+            self.ctrl.pop_front();
+        }
+        Some(rtt)
+    }
+
+    /// (采用的 RTT, 来源 1 = ICE、2 = ctrl)
+    fn pick(&self) -> Option<(u32, u32)> {
+        let ctrl = self.ctrl.iter().copied().min();
+        match (self.ice_ms, ctrl) {
+            (Some(i), Some(c)) if c < i => Some((c, 2)),
+            (Some(i), _) => Some((i, 1)),
+            (None, Some(c)) => Some((c, 2)),
+            (None, None) => None,
+        }
+    }
 }
 
 impl Actor {
@@ -412,6 +457,9 @@ impl Actor {
                 DataChannelEvent::OnMessage(m) => {
                     if m.is_string {
                         let text = String::from_utf8_lossy(&m.data).into_owned();
+                        if label == "ctrl" && self.rtt.on_ctrl_text(&text, now_ms()).is_some() {
+                            self.apply_rtt();
+                        }
                         self.sh.page("native:dc-msg", json!({"label": label, "text": text}));
                     } else {
                         // 控制端页面不收二进制（文件只从控制端发往被控端）；按 base64 交给页面以免丢失
@@ -469,7 +517,7 @@ impl Actor {
                         payload: p.payload,
                         arrival: Instant::now(),
                     };
-                    if tx.send(pkt).is_err() {
+                    if !tx.push(pkt) {
                         break;
                     }
                 }
@@ -523,14 +571,23 @@ impl Actor {
             if let RTCStatsReportEntry::IceCandidatePair(p) = e {
                 let sel = if selected.is_empty() { p.nominated } else { p.stats.id == selected };
                 if sel && p.current_round_trip_time > 0.0 {
-                    let ms = (p.current_round_trip_time * 1000.0).round() as u32;
-                    self.sh.rtt_ms.store(ms, Ordering::Relaxed);
-                    if let Ok(pl) = self.sh.pipeline.lock() {
-                        if let Some(pl) = pl.as_ref() {
-                            pl.set_rtt(Duration::from_millis(ms as u64));
-                        }
-                    }
+                    self.rtt.ice_ms = Some((p.current_round_trip_time * 1000.0).round().max(1.0) as u32);
                 }
+            }
+        }
+        self.apply_rtt();
+    }
+
+    fn apply_rtt(&mut self) {
+        let Some((ms, src)) = self.rtt.pick() else { return };
+        let ms = ms.max(1);
+        let prev = self.sh.rtt_ms.swap(ms, Ordering::Relaxed);
+        if self.sh.rtt_src.swap(src, Ordering::Relaxed) != src || prev == 0 {
+            log::info!("[viewer] 组帧器 RTT {ms}ms（来源 {}）{}", if src == 1 { "ICE" } else { "ctrl ping/pong" }, self.sh.conn_id);
+        }
+        if let Ok(pl) = self.sh.pipeline.lock() {
+            if let Some(pl) = pl.as_ref() {
+                pl.set_rtt(Duration::from_millis(ms as u64));
             }
         }
     }
@@ -549,6 +606,10 @@ impl Actor {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -565,6 +626,11 @@ fn b64(data: &[u8]) -> String {
 async fn stats_json(sh: &Shared) -> Value {
     let report = sh.pc.get_stats(Instant::now(), StatsSelector::None).await;
     let ps = sh.pipeline.lock().ok().and_then(|p| p.as_ref().map(Pipeline::stats)).unwrap_or_default();
+    let rtt_src = match sh.rtt_src.load(Ordering::Relaxed) {
+        1 => "ice",
+        2 => "ctrl",
+        _ => "default",
+    };
     let mut out = vec![];
     let mut have_inbound = false;
     for e in report.iter() {
@@ -580,7 +646,7 @@ async fn stats_json(sh: &Shared) -> Value {
                     None
                 } else {
                     have_inbound = true;
-                    v.map(|v| merge_inbound(v, &ps, sh.codec))
+                    v.map(|v| merge_inbound(v, &ps, sh.codec, rtt_src))
                 }
             }
             _ => None,
@@ -591,7 +657,7 @@ async fn stats_json(sh: &Shared) -> Value {
     }
     if !have_inbound {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        out.push(merge_inbound(json!({"id": "IT-native", "type": "inbound-rtp", "timestamp": now}), &ps, sh.codec));
+        out.push(merge_inbound(json!({"id": "IT-native", "type": "inbound-rtp", "timestamp": now}), &ps, sh.codec, rtt_src));
     }
     Value::Array(out)
 }
@@ -624,7 +690,7 @@ fn normalize_stats(mut v: Value) -> Value {
     v
 }
 
-fn merge_inbound(mut v: Value, ps: &PipeStats, codec: Codec) -> Value {
+fn merge_inbound(mut v: Value, ps: &PipeStats, codec: Codec, rtt_src: &str) -> Value {
     if let Some(o) = v.as_object_mut() {
         let a = &ps.asm;
         o.insert("kind".into(), json!("video"));
@@ -662,7 +728,12 @@ fn merge_inbound(mut v: Value, ps: &PipeStats, codec: Codec) -> Value {
                 "late": a.late,
                 "duplicates": a.duplicates,
                 "depackErrors": a.depack_errors,
+                "backlogResyncs": ps.backlog_resyncs,
+                "backlogSkipped": ps.backlog_skipped,
+                "queueDrops": ps.queue_drops,
+                "oversize": ps.oversize,
                 "rttMs": ps.rtt_ms,
+                "rttSource": rtt_src,
                 "drawable": ps.drawable,
                 "viewport": ps.viewport,
                 "presentDiag": ps.present_diag,
@@ -737,7 +808,7 @@ a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01
     #[test]
     fn inbound_merge_has_page_fields() {
         let ps = PipeStats { frames_decoded: 10, width: 1280, height: 720, decoder: "x".into(), ..Default::default() };
-        let v = merge_inbound(json!({"id": "a", "type": "inbound-rtp"}), &ps, Codec::H264);
+        let v = merge_inbound(json!({"id": "a", "type": "inbound-rtp"}), &ps, Codec::H264, "ctrl");
         for k in [
             "framesDecoded",
             "framesReceived",
@@ -752,5 +823,30 @@ a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01
             assert!(v.get(k).is_some(), "{k}");
         }
         assert_eq!(v["kind"], "video");
+    }
+
+    #[test]
+    fn rtt_from_ctrl_pong_and_ice() {
+        let mut r = RttTrack::default();
+        assert_eq!(r.pick(), None);
+        assert_eq!(r.on_ctrl_text(r#"{"t":"ping","ts":1000}"#, 1010), None);
+        assert_eq!(r.on_ctrl_text(r#"{"t":"pong","ts":1000}"#, 1012), Some(12));
+        assert_eq!(r.pick(), Some((12, 2)));
+        // 被文件传输排队拉长的一次不影响（取窗口最小值）
+        r.on_ctrl_text(r#"{"t":"pong","ts":2000}"#, 2300);
+        assert_eq!(r.pick(), Some((12, 2)));
+        // ICE 报出更小的值时用 ICE
+        r.ice_ms = Some(5);
+        assert_eq!(r.pick(), Some((5, 1)));
+        r.ice_ms = Some(40);
+        assert_eq!(r.pick(), Some((12, 2)));
+        // 窗口只留最近 4 次
+        for i in 0..4 {
+            r.on_ctrl_text(&format!(r#"{{"t":"pong","ts":{}}}"#, 3000 + i * 10), 3000 + i * 10 + 30);
+        }
+        assert_eq!(r.pick(), Some((30, 2)));
+        // 时钟回拨、离谱的值不算
+        assert_eq!(r.on_ctrl_text(r#"{"t":"pong","ts":9000}"#, 8000), None);
+        assert_eq!(r.on_ctrl_text(r#"{"t":"pong","ts":"x"}"#, 8000), None);
     }
 }

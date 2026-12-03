@@ -102,6 +102,9 @@ jobs:
           }
           Get-ChildItem "$env:PPDESK_LIBVPX_DIR\lib" | Format-Table Name,Length
           Get-Content "$env:PPDESK_LIBVPX_DIR\share\libvpx\vcpkg.spdx.json" -ErrorAction SilentlyContinue | Select-String '"versionInfo"' | Select-Object -First 1
+      - name: 链接进来的 libvpx 的版本与许可（vcpkg 端口没锁版本；mac 核对 LICENSE / PATENTS）、第三方声明是最新的
+        shell: bash
+        run: node scripts/check-licenses.mjs --native-dir "$PPDESK_LIBVPX_DIR"
       - name: cargo fmt --check
         if: runner.os == 'macOS'
         run: cargo fmt --all --check

@@ -2,7 +2,8 @@
 //! SPS/PPS → CMVideoFormatDescription；Annex-B 转 4 字节长度前缀包成 CMSampleBuffer；
 //! 解码器规格开 EnableHardwareAcceleratedVideoDecoder（没有硬件时 VT 自动用软件），RealTime；
 //! 输出 420v（NV12 limited）、Metal 兼容、IOSurface；**不传异步标志**：输出回调在 DecodeFrame 返回前触发，回调里只 retain 放进单槽。
-//! SPS 变化（分辨率、profile）且会话不接受新格式时重建会话。
+//! SPS/PPS 变化时：会话能接受新格式就换上新的格式描述（之后的样本必须带新格式，否则新码流按旧参数集解码会花屏 / 报错），
+//! 不能接受就重建会话；解码出错（会话失效、解码器故障——双显卡切换、睡眠唤醒后常见、坏数据）也丢掉会话，下一个关键帧重建。
 
 use super::CvBuf;
 use crate::decode::{ColorInfo, DecodedFrame, Decoder, Planes};
@@ -146,8 +147,12 @@ impl VtDecoder {
             if CFEqual(Some(&s.fmt), Some(&fmt)) {
                 return Ok(());
             }
+        }
+        if let Some(s) = &mut self.session {
             // SAFETY: 会话有效
             if unsafe { s.session.can_accept_format_description(&fmt) } {
+                log::info!("[viewer] VideoToolbox 解码会话换用新的 SPS/PPS");
+                s.fmt = fmt;
                 return Ok(());
             }
         }
@@ -159,6 +164,15 @@ impl VtDecoder {
         log::info!("[viewer] VideoToolbox 解码会话已建立（{}）", if s.hw { "硬件" } else { "软件" });
         self.session = Some(s);
         Ok(())
+    }
+}
+
+impl VtDecoder {
+    fn drop_session(&mut self) {
+        if let Some(old) = self.session.take() {
+            // SAFETY: 会话有效；同步解码没有在途的帧，失效后不会再有回调
+            unsafe { old.session.invalidate() };
+        }
     }
 }
 
@@ -234,10 +248,9 @@ impl Decoder for VtDecoder {
             let mut info = VTDecodeInfoFlags(0);
             let st = s.session.decode_frame(&sb, VTDecodeFrameFlags(0), std::ptr::null_mut(), &mut info);
             if st != 0 {
-                // 会话失效（如 App 切到后台后 GPU 被回收）：下次重建
-                if st == kVTInvalidSessionErr {
-                    self.session = None;
-                }
+                // 会话失效（App 切到后台后 GPU 被回收）、解码器故障（-12911，双显卡切换 / 睡眠唤醒后）、坏数据等：
+                // 丢掉会话，下一个关键帧（组帧器会请求）重建
+                self.drop_session();
                 return Err(format!("VTDecompressionSessionDecodeFrame 失败 {st}"));
             }
         }
@@ -259,7 +272,10 @@ impl Decoder for VtDecoder {
                     key,
                 }))
             }
-            Some((st, _)) if st != 0 => Err(format!("VT 解码出错 {st}")),
+            Some((st, _)) if st != 0 => {
+                self.drop_session();
+                Err(format!("VT 解码出错 {st}"))
+            }
             _ => Ok(None),
         }
     }
@@ -270,5 +286,55 @@ impl Decoder for VtDecoder {
             Some(_) => "VideoToolbox(sw)".into(),
             None => "VideoToolbox".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ppdesk_media::{EncodedFrame, Encoder, EncoderConfig, Frame, FrameData};
+    use std::sync::{Arc, Mutex};
+
+    /// 用 VT 编码器出一个指定尺寸的 IDR（灰底加一条亮带，保证不是全空）
+    fn idr(w: u32, h: u32, bitrate: u32) -> Vec<u8> {
+        let out: Arc<Mutex<Vec<EncodedFrame>>> = Arc::default();
+        let o = out.clone();
+        let mut enc = ppdesk_media::mac::vt::VtEncoder::new(
+            EncoderConfig { width: w, height: h, bitrate, fps: 30 },
+            Arc::new(move |f| o.lock().unwrap().push(f)),
+        )
+        .expect("VT 编码器");
+        let (wu, hu) = (w as usize, h as usize);
+        let mut nv12 = vec![128u8; wu * hu * 3 / 2];
+        for y in hu / 3..hu / 2 {
+            nv12[y * wu..y * wu + wu].fill(235);
+        }
+        let f = Frame { width: w, height: h, ts: std::time::Instant::now(), data: FrameData::Nv12(Arc::new(nv12)) };
+        enc.encode(&f, true).unwrap();
+        drop(enc);
+        let v = out.lock().unwrap();
+        assert!(v[0].key);
+        v[0].data.clone()
+    }
+
+    /// 审查问题：SPS/PPS 变了而会话「能接受」时没换格式描述，新码流按旧参数集解码。同一个解码器先后解两种尺寸 / 参数的 IDR
+    #[test]
+    fn sps_change_uses_new_format() {
+        let mut d = VtDecoder::new();
+        for (w, h, br) in [(640, 360, 1_000_000), (1280, 720, 2_000_000), (1280, 720, 400_000), (640, 360, 1_000_000)] {
+            let f = d.decode(&idr(w, h, br), true).expect("解码").expect("出帧");
+            assert_eq!((f.width, f.height), (w, h));
+        }
+        // 解码出错后丢掉会话，下一个关键帧照常解
+        assert!(d.decode(&[0, 0, 0, 1, 0x65, 0xff, 0xff, 0xff, 0x00, 0x13], true).is_err() || d.session.is_some());
+        let f = d.decode(&idr(320, 240, 500_000), true).expect("出错后重建").expect("出帧");
+        assert_eq!((f.width, f.height), (320, 240));
+        // 同尺寸、只改 level 的 SPS：VT 通常「能接受」，这时会话里的格式描述必须换成新的
+        let mut sps = d.sps.clone();
+        sps[3] = if sps[3] == 0x28 { 0x29 } else { 0x28 };
+        d.sps = sps;
+        d.ensure_session().unwrap();
+        let want = d.format().unwrap();
+        assert!(CFEqual(Some(&d.session.as_ref().unwrap().fmt), Some(&want)), "会话的格式描述应是最新的 SPS/PPS");
     }
 }

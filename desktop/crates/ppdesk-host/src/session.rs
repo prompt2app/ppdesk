@@ -624,6 +624,11 @@ impl Session {
         let cur = (sent, lost);
         let loss = abr::compute_loss_rate(self.abr_prev, cur);
         self.abr_prev = Some(cur);
+        // 发送限速的链路估计：没有丢包就放宽，有丢包退回保守值（video::next_pace）
+        let pace = crate::video::next_pace(self.send.pace_bps.load(Ordering::Relaxed), self.abr.bitrate, loss);
+        if self.send.pace_bps.swap(pace, Ordering::Relaxed) != pace {
+            log::debug!("[host] 发送限速 {}", abr::format_bitrate(pace));
+        }
         let (next, changed, action) = self.abr.step(loss, now_ms());
         self.abr = next;
         if changed {

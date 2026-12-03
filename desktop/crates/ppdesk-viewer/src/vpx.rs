@@ -139,15 +139,20 @@ impl Decoder for VpxDecoder {
             }
             let (w, h) = (img.d_w as usize, img.d_h as usize);
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            // 每个平面拷一次（不先清零；行宽等于 stride 时整块拷贝）。尺寸已由管线按帧头检查过（≤ 8192×4352）
             let copy = |plane: usize, pw: usize, ph: usize| -> Vec<u8> {
                 let stride = img.stride[plane].max(0) as usize;
                 let src = img.planes[plane];
-                let mut out = vec![0u8; pw * ph];
                 if src.is_null() || stride < pw {
-                    return out;
+                    return vec![0u8; pw * ph];
                 }
-                for r in 0..ph {
-                    std::ptr::copy_nonoverlapping(src.add(r * stride), out.as_mut_ptr().add(r * pw), pw);
+                let mut out = Vec::with_capacity(pw * ph);
+                if stride == pw {
+                    out.extend_from_slice(std::slice::from_raw_parts(src, pw * ph));
+                } else {
+                    for r in 0..ph {
+                        out.extend_from_slice(std::slice::from_raw_parts(src.add(r * stride), pw));
+                    }
                 }
                 out
             };

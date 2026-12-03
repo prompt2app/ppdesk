@@ -136,6 +136,8 @@ pub struct MetalPresenter {
     i420_sets: Vec<I420Set>,
     i420_next: usize,
     drawable_size: (u32, u32),
+    /// prepare 拿到、还没画的可绘制对象
+    drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
     diag: PresentDiag,
 }
 
@@ -205,6 +207,7 @@ impl MetalPresenter {
             i420_sets: vec![],
             i420_next: 0,
             drawable_size: (0, 0),
+            drawable: None,
             diag: PresentDiag::default(),
         })
     }
@@ -269,11 +272,15 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
-    fn present(&mut self, frame: Option<&DecodedFrame>, geom: &Geometry, done: PresentDone) -> Result<bool, String> {
+    fn prepare(&mut self, geom: &Geometry) -> Result<bool, String> {
         let (dw, dh) = (geom.drawable_w.max(1), geom.drawable_h.max(1));
         if self.drawable_size != (dw, dh) {
             self.surface.layer.setDrawableSize(CGSize { width: dw as f64, height: dh as f64 });
             self.drawable_size = (dw, dh);
+            self.drawable = None; // 旧尺寸的可绘制对象不能用了
+        }
+        if self.drawable.is_some() {
+            return Ok(true);
         }
         let tw = Instant::now();
         let next = self.surface.layer.nextDrawable();
@@ -281,10 +288,23 @@ impl Presenter for MetalPresenter {
         self.diag.waits += 1;
         self.diag.wait_ms += wait;
         self.diag.max_wait_ms = self.diag.max_wait_ms.max(wait);
-        let Some(drawable) = next else {
-            self.diag.timeouts += 1;
-            return Ok(false); // 窗口不可见 / 超时：这一帧不画
-        };
+        match next {
+            Some(d) => {
+                self.drawable = Some(d);
+                Ok(true)
+            }
+            None => {
+                self.diag.timeouts += 1;
+                Ok(false) // 窗口不可见 / 超时
+            }
+        }
+    }
+
+    fn present(&mut self, frame: Option<&DecodedFrame>, geom: &Geometry, done: PresentDone) -> Result<bool, String> {
+        if !self.prepare(geom)? {
+            return Ok(false);
+        }
+        let Some(drawable) = self.drawable.take() else { return Ok(false) };
         let rp = MTLRenderPassDescriptor::new();
         // SAFETY: 下标 0 的颜色附件总是存在
         let ca = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
@@ -359,7 +379,7 @@ impl Presenter for MetalPresenter {
         // 上屏时刻：机器报告 presentedTime 时用它（真正上屏）；不报告时（CI 虚拟机、锁屏，presentedTime 恒为 0，
         // 而且回调可能晚很久或不再回调）用命令缓冲完成的时刻（画面已交给合成器，比真正上屏早不到一个刷新周期）。
         // 两个回调里只有一个调 done。
-        let done: std::sync::Arc<dyn Fn(Instant) + Send + Sync> = std::sync::Arc::from(done);
+        let done: std::sync::Arc<dyn Fn(Instant, bool) + Send + Sync> = std::sync::Arc::from(done);
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (not_shown, handlers, shown) = (self.diag.not_shown.clone(), self.diag.handlers.clone(), self.diag.shown.clone());
         let (done_p, fired_p, shown_c) = (done.clone(), fired.clone(), shown.clone());
@@ -376,13 +396,13 @@ impl Presenter for MetalPresenter {
             if !fired_p.swap(true, Relaxed) {
                 let now = Instant::now();
                 let ago = (CACurrentMediaTime() - t).clamp(0.0, 1.0);
-                done_p(now.checked_sub(std::time::Duration::from_secs_f64(ago)).unwrap_or(now));
+                done_p(now.checked_sub(std::time::Duration::from_secs_f64(ago)).unwrap_or(now), false);
             }
         });
         let completed = block2::RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             use std::sync::atomic::Ordering::Relaxed;
             if shown_c.load(Relaxed) == 0 && !fired.swap(true, Relaxed) {
-                done(Instant::now());
+                done(Instant::now(), true);
             }
         });
         // SAFETY: Metal 复制块，命令缓冲完成后调用一次

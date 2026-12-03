@@ -22,9 +22,10 @@ fn found(dir: &Path) -> Option<&'static str> {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(ppdesk_vpx)");
-    // 回环测试经 ppdesk-host → ppdesk-media → screencapturekit 依赖 Swift 运行时；link-arg 不跨包传递，测试二进制也要加 rpath
+    // 回环测试、VT 单测经 ppdesk-host / ppdesk-media → screencapturekit 依赖 Swift 运行时；link-arg 不跨包传递，
+    // 测试二进制（含 lib 单测）也要加 rpath（本 crate 是 lib，这条只作用于它自己的测试二进制）
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-link-arg-tests=-Wl,-rpath,/usr/lib/swift");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
     }
     println!("cargo:rerun-if-env-changed=PPDESK_LIBVPX_DIR");
     println!("cargo:rerun-if-env-changed=VCPKG_ROOT");

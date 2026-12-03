@@ -88,6 +88,12 @@ impl NativeManager {
             match r {
                 Ok(s) => {
                     log::info!("[native] 原生控制端已建立 {conn_id}（{}，{}ms）", s.codec().name(), t0.elapsed().as_millis());
+                    // 建立期间窗口可能已经「重新连接」（新连接也许已建好、在用）：不是当前连接就不放进表里，直接关掉
+                    if !core.with(|a| a.sm.native_pending(&label, &conn_id)) {
+                        log::info!("[native] 原生会话建好时连接已更换，关闭 {conn_id}");
+                        drop(s);
+                        return;
+                    }
                     let old = mgr
                         .sessions
                         .lock()
@@ -110,8 +116,16 @@ impl NativeManager {
         }
     }
 
-    pub fn stop(&self, label: &str) {
-        let e = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).remove(label);
+    /// 停掉窗口的原生会话；给了 conn_id 时只停这个连接的（同一窗口的新连接不受影响）
+    pub fn stop(&self, label: &str, conn_id: Option<&str>) {
+        let e = {
+            let mut m = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if conn_id.is_some_and(|c| m.get(label).is_some_and(|e| e.conn_id != c)) {
+                None
+            } else {
+                m.remove(label)
+            }
+        };
         if let Some(e) = e {
             log::info!("[native] 停止原生控制端 {}", e.conn_id);
             // 最后一个引用释放时会话自行关闭（关 PC、停管线线程）
@@ -121,7 +135,7 @@ impl NativeManager {
 
     /// 窗口销毁：停会话、丢掉画面层
     pub fn window_closed(&self, label: &str) {
-        self.stop(label);
+        self.stop(label, None);
         #[cfg(any(target_os = "macos", windows))]
         self.surfaces.lock().unwrap_or_else(|p| p.into_inner()).remove(label);
         self.dpr.lock().unwrap_or_else(|p| p.into_inner()).remove(label);
@@ -273,7 +287,7 @@ pub fn native_layout(w: WebviewWindow, mgr: State<NativeManager>, v: Value) -> R
 #[tauri::command]
 pub fn native_close(w: WebviewWindow, mgr: State<NativeManager>) -> R<()> {
     need(&w, Role::Viewer)?;
-    mgr.stop(w.label());
+    mgr.stop(w.label(), None);
     Ok(())
 }
 
@@ -292,7 +306,10 @@ pub fn native_lat(w: WebviewWindow, mgr: State<NativeManager>, on: Option<bool>,
     let samples: Vec<Value> = s
         .lat_samples()
         .iter()
-        .map(|x| json!({"capture": x.capture, "recv": x.recv, "assembled": x.assembled, "decoded": x.decoded, "presented": x.presented, "probe": x.probe}))
+        .map(|x| {
+            json!({"capture": x.capture, "recv": x.recv, "assembled": x.assembled, "decoded": x.decoded, "presented": x.presented,
+                   "probe": x.probe, "est": x.est})
+        })
         .collect();
     Ok(Value::Array(samples))
 }

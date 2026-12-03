@@ -7,6 +7,15 @@
 use crate::depack::Codec;
 use std::time::Instant;
 
+/// 画面尺寸上限（SPEC-RS §18.14）：宽、高各不超过 8192，面积不超过 8192×4352（容得下 8K UHD 7680×4320）。
+/// 对方恶意发 16383×16383 的 VP8 关键帧时，libvpx、拷贝、纹理会按这个尺寸分配好几 GB，所以解码前（VP8 帧头）和解码后都检查
+pub const MAX_DIM: u32 = 8192;
+pub const MAX_AREA: u64 = 8192 * 4352;
+
+pub fn size_ok(w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM && (w as u64) * (h as u64) <= MAX_AREA
+}
+
 /// YUV → RGB 的矩阵与范围（默认 BT.601 limited）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColorInfo {

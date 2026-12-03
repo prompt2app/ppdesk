@@ -21,7 +21,9 @@
 | `tests/rs-to-electron.mjs` | Rust 控制端 → Electron 被控端：认证、画面、输入、剪贴板、文件、断开（经 `PPDESK_E2E_DIR` 的 cmd.jsonl 驱动 WebView） |
 | `tests/rs-native.mjs` | Rust 原生控制端 ↔ Rust 被控端全流程（mac / Windows）：原生模式出画面（VideoToolbox + Metal / MF + D3D11；Windows 另从屏幕像素读出画面层上的时间条码，验证画面透出 WebView2，并对比三种叠加方式）、键鼠、剪贴板、3MB 文件、显示器切换、画质、改窗口大小 / 全屏、丢包 5% NACK 恢复、断开 / 重连、原生与 WebView 播放延迟对比、两种回退 |
 | `tests/robustness.mjs` | 健壮性：`PPDESK_FAKE_PANIC` 四种出错只影响本会话、主线程卡住时注入与光标照常、不同阶段反复突然断开后线程 / 内存回到基线 |
-| `scripts/check-licenses.mjs` | 依赖许可检查（全部平台的依赖都须与 AGPL-3.0-only 兼容，CI 里跑） |
+| `scripts/check-licenses.mjs` | 依赖许可检查（全部平台的 cargo 依赖与静态链接的 libvpx 都须与 AGPL-3.0-only 兼容）；生成 / 核对 `THIRD_PARTY_NOTICES.txt`（CI 里跑） |
+| `THIRD_PARTY_NOTICES.txt`、`licenses/` | 第三方版权与许可声明（libvpx 的 LICENSE / PATENTS + 每个 Rust 依赖的许可文本），由 `check-licenses.mjs --notices` 生成，经 `bundle.resources` 打进安装包 |
+| `tests/latency-rs.mjs` | 鼠标事件 → 画面变化延迟（WebView 播放与原生同一把尺子：探针块亮度 + rVFC / 原生上屏时刻）；本机或 `--ssh gwin` |
 | `tests/auth-crosscheck.mjs` | `ppdesk-auth` 与 `auth.js` 的随机交叉验证（真随机握手双向互跑 + 随机输入比对，不需要网络） |
 
 ## 常用命令（在 `desktop/` 下）
@@ -77,5 +79,9 @@ Windows 原生控制端的排障变量（正式包也认）：`PPDESK_WIN_SURFAC
 - **不得复制 RustDesk（AGPL）、CrossDesk（GPL）的代码，也不依赖 RustDesk 的 crate（scrap、hbb_common 等）**——
   这条在改为 AGPL 后**暂时保留**，是否放宽（例如在保留版权声明的前提下引用 AGPL 代码）待用户决定；可以参考公开的设计文档与 Parsec 等公开资料；
 - openh264 只走按需下载（不开 `source` 特性）。
-- libvpx 1.17.0（BSD-3-Clause，© The WebM project authors）由 `scripts/build-libvpx.sh` 从官方源码编成只含 VP8 解码器的静态库链接进可执行文件；
-  发布包须附它的 LICENSE 与 PATENTS（M6 打包时放进「关于」与安装包）。没编 libvpx 的构建原生控制端只在 offer 里选 H.264，offer 里没有可解的编码时回到 WebView 播放。
+- libvpx 1.17.0（BSD-3-Clause，© The WebM project authors）由 `scripts/build-libvpx.sh` 从官方源码编成只含 VP8 解码器的静态库链接进可执行文件
+  （`--size-limit=8192x8192`；Windows 用 vcpkg 的 libvpx，版本没锁，CI 用 `check-licenses.mjs --native-dir` 核对它的版本与许可）。
+  没编 libvpx 的构建原生控制端只在 offer 里选 H.264，offer 里没有可解的编码时回到 WebView 播放。
+- **第三方声明**：BSD / MIT / Apache 要求二进制分发时附带版权与许可声明。`THIRD_PARTY_NOTICES.txt`（libvpx 的 LICENSE / PATENTS 和全部 Rust 依赖的许可文本）
+  由 `node scripts/check-licenses.mjs --notices` 生成并提交，`tauri.conf.json` 的 `bundle.resources` 把它打进 dmg / NSIS；
+  依赖变了没重新生成时检查脚本失败（CI 拦住），不靠发版时记得手动加。「关于」页里的入口留到 M6。

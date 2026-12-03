@@ -49,3 +49,25 @@ impl CvBuf {
         }
     }
 }
+
+/// 测试用（e2e `onTop`，延迟测量）：把窗口浮在所有桌面和全屏应用之上，不激活本程序、不抢焦点。
+/// 用户在用电脑（全屏应用、别的桌面）时测试窗口仍可见，Metal 照常上屏、rAF 不暂停。
+///
+/// # Safety
+/// `ns_window` 必须是有效的 NSWindow 指针；只能在主线程调用。
+pub unsafe fn float_window(ns_window: *mut std::ffi::c_void, on: bool) {
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+    let Some(w) = (unsafe { (ns_window as *const NSWindow).as_ref() }) else { return };
+    let b = NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
+        | NSWindowCollectionBehavior::Stationary;
+    if on {
+        w.setCollectionBehavior(w.collectionBehavior() | b);
+        // NSStatusWindowLevel
+        w.setLevel(25);
+        w.orderFrontRegardless();
+    } else {
+        w.setCollectionBehavior(w.collectionBehavior() & !b);
+        w.setLevel(0);
+    }
+}

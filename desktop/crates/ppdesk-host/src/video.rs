@@ -9,8 +9,11 @@
 //!   达到目标的 6 倍，自适应降码率形同虚设。
 //! - RTP 时间戳取抓屏时刻（90kHz），自己打包（rtc 的 H.264 payloader，SPS/PPS 合成 STAP-A），
 //!   不用 TrackLocalStaticSample（它的时间戳按样本时长累加，和抓屏时刻对不上）。
-//! - 发送按包限速（[`Pacer`]：速率 max(2.5×目标码率, 2Mbps)，允许 10ms 的突发），在单独的发送任务里做，
-//!   不阻塞会话 actor（键鼠、ctrl 消息不会排在视频后面）。弱网下一个上百 KB 的 IDR 不再一次性灌进瓶颈链路造成成片丢包。
+//! - 发送按包限速（[`Pacer`]），在单独的发送任务里做，不阻塞会话 actor（键鼠、ctrl 消息不会排在视频后面）。
+//!   速率 = max(链路估计, 2.5×目标码率, 2Mbps)，允许 10ms 的突发。链路估计（[`next_pace`]，会话每 2 秒按 RTCP RR 的丢包更新）
+//!   从 2.5×目标码率起步，没有丢包就每次 ×1.5 直到 [`PACE_MAX_BPS`]，一有丢包（≥ 1%）退回 2.5×目标码率：
+//!   弱网下一个上百 KB 的 IDR 不会一次性灌进瓶颈链路造成成片丢包；带宽充足（局域网）时大帧不再被人为拉长（审查问题：
+//!   5Mbps 档下 100KB 的帧要 64ms 才发完、后续帧排队）。
 //! - 编码线程、抓屏回调出错（panic）只让本会话以 `host-crashed` 结束（[`VideoPipeline::error`]）。
 
 use crate::FakePanic;
@@ -308,20 +311,40 @@ pub struct Pacer {
 pub const PACE_MIN_BPS: u32 = 2_000_000;
 pub const PACE_FACTOR: f64 = 2.5;
 pub const PACE_BURST: Duration = Duration::from_millis(10);
+/// 链路估计的上限（没有丢包时限速放宽到这里）
+pub const PACE_MAX_BPS: u32 = 50_000_000;
+/// 没有丢包时链路估计每次（2 秒）放大的倍数
+pub const PACE_GROW: f64 = 1.5;
+
+/// 保守的限速（bps）：max(2.5×目标码率, 2Mbps)
+pub fn base_pace(bitrate: u32) -> u32 {
+    ((bitrate as f64 * PACE_FACTOR) as u32).max(PACE_MIN_BPS)
+}
+
+/// 下一次的链路估计（bps）：`loss` 是最近 2 秒 RTCP RR 的丢包率（None = 没有数据，保持）
+pub fn next_pace(cur: u32, bitrate: u32, loss: Option<f64>) -> u32 {
+    let base = base_pace(bitrate);
+    let cur = cur.max(base);
+    match loss {
+        Some(l) if l >= crate::abr::LOSS_LOW => base,
+        Some(_) => ((cur as f64 * PACE_GROW) as u32).clamp(base, PACE_MAX_BPS.max(base)),
+        None => cur,
+    }
+}
 
 impl Pacer {
     pub fn new(now: Instant) -> Pacer {
         Pacer { tokens: 0.0, last: now }
     }
 
-    /// 发送速率（字节/秒）
-    pub fn rate(bitrate: u32) -> f64 {
-        (bitrate as f64 * PACE_FACTOR).max(PACE_MIN_BPS as f64) / 8.0
+    /// 发送速率（字节/秒）：`pace_bps` 是链路估计（0 = 还没有，按保守值）
+    pub fn rate(bitrate: u32, pace_bps: u32) -> f64 {
+        pace_bps.max(base_pace(bitrate)) as f64 / 8.0
     }
 
     /// 要发 `bytes` 字节：返回发之前该等多久（0 = 立刻发）。令牌可以透支，透支部分按速率还清后才能再发
-    pub fn reserve(&mut self, bytes: usize, bitrate: u32, now: Instant) -> Duration {
-        let rate = Self::rate(bitrate);
+    pub fn reserve(&mut self, bytes: usize, bitrate: u32, pace_bps: u32, now: Instant) -> Duration {
+        let rate = Self::rate(bitrate, pace_bps);
         let burst = (rate * PACE_BURST.as_secs_f64()).max(2.0 * 1200.0);
         let dt = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
@@ -342,6 +365,8 @@ pub struct SendState {
     pub connected: AtomicBool,
     /// 目标码率（限速用）
     pub bitrate: AtomicU32,
+    /// 链路估计（bps，限速用；0 = 还没有）
+    pub pace_bps: AtomicU32,
     /// 测试丢包比例（千分比）
     pub fake_loss_permille: AtomicU32,
     pub sent_frames: AtomicU64,
@@ -372,7 +397,12 @@ pub async fn send_loop(
                     continue;
                 }
             }
-            let wait = pacer.reserve(p.payload.len() + 12, st.bitrate.load(Ordering::Relaxed), Instant::now());
+            let wait = pacer.reserve(
+                p.payload.len() + 12,
+                st.bitrate.load(Ordering::Relaxed),
+                st.pace_bps.load(Ordering::Relaxed),
+                Instant::now(),
+            );
             if wait >= Duration::from_millis(1) {
                 tokio::time::sleep(wait).await;
             }
@@ -481,7 +511,7 @@ mod tests {
         let mut t = t0;
         let mut total = Duration::ZERO;
         for _ in 0..90 {
-            let w = p.reserve(1200, 300_000, t);
+            let w = p.reserve(1200, 300_000, 0, t);
             t += w;
             total += w;
         }
@@ -490,13 +520,44 @@ mod tests {
         // 5Mbps 目标 → 12.5Mbps：一个 6KB 的 P 帧在突发额度（约 15.6KB）内，立刻发出
         let mut p = Pacer::new(t0);
         let later = t0 + Duration::from_millis(50);
-        let w: Duration = (0..5).map(|_| p.reserve(1200, 5_000_000, later)).sum();
+        let w: Duration = (0..5).map(|_| p.reserve(1200, 5_000_000, 0, later)).sum();
         assert_eq!(w, Duration::ZERO);
         // 空闲很久不会攒出超过突发额度的令牌
         let mut p = Pacer::new(t0);
         let much_later = t0 + Duration::from_secs(10);
-        let n_free = (0..100).take_while(|_| p.reserve(1200, 5_000_000, much_later).is_zero()).count();
+        let n_free = (0..100).take_while(|_| p.reserve(1200, 5_000_000, 0, much_later).is_zero()).count();
         assert!((12..=14).contains(&n_free), "{n_free}");
+        // 链路估计放宽到 50Mbps：100KB 的帧 16ms 发完（保守的 12.5Mbps 要 64ms）
+        let mut p = Pacer::new(t0);
+        let mut t = t0;
+        let mut total = Duration::ZERO;
+        for _ in 0..84 {
+            let w = p.reserve(1200, 5_000_000, PACE_MAX_BPS, t);
+            t += w;
+            total += w;
+        }
+        assert!(total < Duration::from_millis(18), "{total:?}");
+    }
+
+    #[test]
+    fn pace_estimate_grows_without_loss_and_backs_off() {
+        let b = 5_000_000;
+        assert_eq!(base_pace(b), 12_500_000);
+        assert_eq!(base_pace(300_000), PACE_MIN_BPS);
+        let mut p = 0;
+        let mut steps = 0;
+        while p < PACE_MAX_BPS {
+            p = next_pace(p, b, Some(0.0));
+            steps += 1;
+        }
+        assert_eq!(p, PACE_MAX_BPS);
+        assert!(steps <= 5, "约 10 秒内放到上限：{steps} 次");
+        assert_eq!(next_pace(p, b, None), p, "没有数据保持");
+        assert_eq!(next_pace(p, b, Some(0.005)), PACE_MAX_BPS, "丢包 < 1% 不退");
+        assert_eq!(next_pace(p, b, Some(0.02)), base_pace(b), "丢包就退回保守值");
+        // hd 档 12Mbps：保守值 30Mbps，放宽到 50Mbps
+        assert_eq!(next_pace(0, 12_000_000, Some(0.0)), 45_000_000);
+        assert_eq!(next_pace(45_000_000, 12_000_000, Some(0.0)), PACE_MAX_BPS);
     }
 
     #[test]

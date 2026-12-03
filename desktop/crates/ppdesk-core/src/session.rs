@@ -138,9 +138,10 @@ pub enum Effect {
         label: String,
         data: Value,
     },
-    /// 结束原生控制端会话
+    /// 结束原生控制端会话（只停这个 conn_id 的：同一窗口可能已经开始了新的连接）
     NativeStop {
         label: String,
+        conn_id: String,
     },
 }
 
@@ -549,7 +550,7 @@ impl SessionManager {
         let mut c = self.controllers.remove(i);
         if c.native != NativeState::Off {
             c.native = NativeState::Off;
-            self.fx(Effect::NativeStop { label: c.label.clone() });
+            self.fx(Effect::NativeStop { label: c.label.clone(), conn_id: old.clone() });
         }
         c.conn_id = new_uuid();
         let conn_id = c.conn_id.clone();
@@ -775,6 +776,12 @@ impl SessionManager {
         self.send_from_viewer(i, data);
     }
 
+    /// 这个窗口当前的连接是不是 conn_id、而且正等着原生会话的结果
+    pub fn native_pending(&self, label: &str, conn_id: &str) -> bool {
+        self.ctl_idx_label(label)
+            .is_some_and(|i| self.controllers[i].conn_id == conn_id && matches!(self.controllers[i].native, NativeState::Pending { .. }))
+    }
+
     /// 原生控制端会话发出的信令（answer / ice）：与页面发出的一样加 fmac、只在认证通过后发送
     pub fn native_send_signal(&mut self, label: &str, conn_id: &str, data: &Value) {
         let Some(i) = self.ctl_idx_label(label) else { return };
@@ -786,22 +793,25 @@ impl SessionManager {
 
     /// 原生控制端建立的结果：成功则告诉页面用 NativePeer 垫片（不含 SDP 的 offer），失败则把原 offer 交给页面走 WebView 播放
     pub fn native_result(&mut self, label: &str, conn_id: &str, ok: bool, reason: &str) {
+        let stop = Effect::NativeStop { label: label.to_string(), conn_id: conn_id.to_string() };
         let Some(i) = self.ctl_idx_label(label) else {
             if ok {
-                self.fx(Effect::NativeStop { label: label.to_string() });
+                self.fx(stop);
             }
             return;
         };
+        // 先核对是不是这个窗口当前的连接：旧连接的结果晚到时不能动新连接的状态（新连接可能正 Pending，offer 和 ice 都在里面）
         let c = &mut self.controllers[i];
-        let NativeState::Pending { offer, ice } = std::mem::replace(&mut c.native, NativeState::Off) else {
-            if ok && c.native == NativeState::Off {
-                self.fx(Effect::NativeStop { label: label.to_string() });
+        if c.conn_id != conn_id || !matches!(c.native, NativeState::Pending { .. }) {
+            if ok {
+                self.fx(stop);
             }
             return;
-        };
-        if c.conn_id != conn_id || c.state != CState::Active {
+        }
+        let NativeState::Pending { offer, ice } = std::mem::replace(&mut c.native, NativeState::Off) else { return };
+        if c.state != CState::Active {
             if ok {
-                self.fx(Effect::NativeStop { label: label.to_string() });
+                self.fx(stop);
             }
             return;
         }
@@ -843,7 +853,8 @@ impl SessionManager {
         if self.controllers[i].native != NativeState::Off {
             self.controllers[i].native = NativeState::Off;
             let label = self.controllers[i].label.clone();
-            self.fx(Effect::NativeStop { label });
+            let conn_id = self.controllers[i].conn_id.clone();
+            self.fx(Effect::NativeStop { label, conn_id });
         }
     }
 

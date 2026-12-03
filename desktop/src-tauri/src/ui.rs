@@ -322,7 +322,7 @@ impl ppdesk_core::Ui for TauriUi {
                 self.app.state::<crate::native::NativeManager>().start(&self.app, core, label, conn_id, sdp, ice_servers);
             }
             Effect::NativeSignal { label, data } => self.app.state::<crate::native::NativeManager>().signal(&label, data),
-            Effect::NativeStop { label } => self.app.state::<crate::native::NativeManager>().stop(&label),
+            Effect::NativeStop { label, conn_id } => self.app.state::<crate::native::NativeManager>().stop(&label, Some(&conn_id)),
             Effect::Schedule(..) | Effect::Changed | Effect::Devices => {}
         }
     }

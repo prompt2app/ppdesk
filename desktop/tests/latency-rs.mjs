@@ -298,6 +298,7 @@ if (!L.native && !L.rvfc) {
       for (let i = 0; i < d.length; i += 4) s += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
       const lum = s / (d.length / 4);
       const tCb = abs(now);
+      (tr.lums = tr.lums || []).push(Math.round(lum));
       if (cls(lum) === tr.expect && tCb > tr.tEvt) {
         const hit = { tDisp: md.expectedDisplayTime ? abs(md.expectedDisplayTime) : tCb, tCb, lum: Math.round(lum),
           recv: md.receiveTime ? abs(md.receiveTime) : null, capture: null };
@@ -344,11 +345,13 @@ L.run = async (o) => {
     if (L.native) {
       const s = await inv('native_lat');
       const h = s.find((x) => x.probe != null && x.presented >= Math.floor(tr.tEvt) && cls(x.probe) === tr.expect);
-      if (h) tr.hit = { tDisp: h.presented, recv: h.recv, decoded: h.decoded, capture: h.capture || null, lum: h.probe };
+      if (h) tr.hit = { tDisp: h.presented, recv: h.recv, decoded: h.decoded, capture: h.capture || null, lum: h.probe, est: !!h.est };
       else tr.dbg = { n: s.length, last: s.slice(-2) };
     }
   }
   L.trial = null;
+  tr.vis = document.visibilityState + (document.hasFocus() ? '+focus' : '');
+  if (!tr.hit) tr.raf = await new Promise((ok) => { requestAnimationFrame(() => ok(true)); setTimeout(() => ok(false), 300); });
   const t = (document.getElementById('st-rtt') || {}).textContent || '';
   tr.rttApp = parseInt(t, 10) || null;
   return tr;
@@ -374,7 +377,7 @@ L.stats = async () => {
     packetsLost: inb.packetsLost, nackCount: inb.nackCount, pliCount: inb.pliCount, jitterBufferDelay: inb.jitterBufferDelay,
     jitterBufferEmittedCount: inb.jitterBufferEmittedCount, bytesReceived: inb.bytesReceived,
     native: inb.ppdeskNative ? { avgDecodeMs: inb.ppdeskNative.avgDecodeMs, avgPresentMs: inb.ppdeskNative.avgPresentMs, missing: inb.ppdeskNative.missing,
-      recovered: inb.ppdeskNative.recovered, giveups: inb.ppdeskNative.giveups, rttMs: inb.ppdeskNative.rttMs, codec: inb.ppdeskNative.codec, drawable: inb.ppdeskNative.drawable, viewport: inb.ppdeskNative.viewport, presentDiag: inb.ppdeskNative.presentDiag } : null,
+      recovered: inb.ppdeskNative.recovered, giveups: inb.ppdeskNative.giveups, rttMs: inb.ppdeskNative.rttMs, rttSource: inb.ppdeskNative.rttSource, codec: inb.ppdeskNative.codec, drawable: inb.ppdeskNative.drawable, viewport: inb.ppdeskNative.viewport, presentDiag: inb.ppdeskNative.presentDiag } : null,
     rttPair: pair && pair.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null,
     path: lc ? (lc.candidateType || lc.candidate_type) + '/' + (rc ? (rc.candidateType || rc.candidate_type) : '?') + ' ' + (lc.protocol || '') : null,
     codec: (list.find((s) => s.type === 'codec' && s.id === inb.codecId) || {}).mimeType || null,
@@ -403,7 +406,7 @@ async function remoteHost() {
 // gwin 上的 Rust 被控端（%USERPROFILE%\\cc-m3\\lat：独立 userData、正式服务器；用完停掉）
 const RS_DIR = '$env:USERPROFILE\\cc-m3\\lat';
 async function rsHostStart() {
-  const exe = '$env:USERPROFILE\\cc-m3\\ppdesk.exe';
+  const exe = '$env:USERPROFILE\\cc-m3\\ppdesk-rel.exe';
   const script = `
 $d = "${RS_DIR}"; New-Item -ItemType Directory -Force -Path "$d\\ud","$d\\e2e" | Out-Null
 Get-CimInstance Win32_Process -Filter "Name='ppdesk.exe'" | ? { $_.CommandLine -like '*cc-m3*' } | % { Stop-Process -Id $_.ProcessId -Force }
@@ -478,8 +481,9 @@ async function runMode(mode, server, target) {
     res.connectMs = Date.now() - tConnect;
     // 窗口改小、置顶（不抢焦点）：用户在用电脑时测试窗口会被别的窗口盖住，Metal 不上屏、rAF 暂停
     await C.raw({ window: 'viewer', resize: [opt.winW || 960, opt.winH || 600] });
+    // 先提到前台一次（WKWebView 在从未激活过的窗口里可能一直报 hidden），再浮到所有桌面 / 全屏应用之上，之后用户切走也保持可见
+    await C.eval('viewer', 'return 1;', 5000, true);
     await C.raw({ window: 'viewer', onTop: true, position: [40, 60] });
-    await C.eval('viewer', 'return 1;', 5000, true); // 提到前台一次（之后靠置顶保持可见）
     await sleep(500);
     // viewer.js 用 requestAnimationFrame 发鼠标移动；窗口不可见（被全屏应用 / 其它桌面挡住）时 rAF 不触发，测不了
     const vis = await C.eval('viewer', `return await new Promise((ok) => { let done = false; requestAnimationFrame(() => { done = true; ok({ raf: true, vis: document.visibilityState }); }); setTimeout(() => { if (!done) ok({ raf: false, vis: document.visibilityState, focus: document.hasFocus() }); }, 2000); });`);
@@ -553,13 +557,23 @@ async function runMode(mode, server, target) {
 }
 
 function summarizeMode(r) {
-  const hits = r.trials.filter((t) => t.hit);
+  // 不到 5ms 就「变色」= 事件前画面已是目标颜色（上一轮没变过去），不算
+  const hits = r.trials.filter((t) => t.hit && t.hit.tDisp - t.tEvt >= 5);
+  const out0 = { invalid: r.trials.filter((t) => t.hit && t.hit.tDisp - t.tEvt < 5).length };
   const lat = hits.map((t) => t.hit.tDisp - t.tEvt);
-  const out = { mode: r.mode, n: r.trials.length, hits: hits.length, connectMs: r.connectMs };
+  const out = { mode: r.mode, n: r.trials.length, hits: hits.length, ...out0, connectMs: r.connectMs };
   out.p50 = r1(pct(lat, 50));
   out.p90 = r1(pct(lat, 90));
   out.max = r1(Math.max(...lat));
   out.mean = r1(lat.reduce((a, b) => a + b, 0) / (lat.length || 1));
+  // 原生：上屏时刻是估计值（机器不报告上屏时刻，用命令缓冲完成 / 可等待对象置位，偏早）的样本单独统计，不混进主数字
+  const est = hits.filter((t) => t.hit.est);
+  if (est.length) {
+    out.estimated = est.length;
+    const real = hits.filter((t) => !t.hit.est).map((t) => t.hit.tDisp - t.tEvt);
+    out.p50Real = real.length ? r1(pct(real, 50)) : null;
+    out.p50Est = r1(pct(est.map((t) => t.hit.tDisp - t.tEvt), 50));
+  }
   const cap = hits.filter((t) => t.hit.capture);
   if (cap.length) {
     out.inputP50 = r1(pct(cap.map((t) => t.hit.capture - t.tEvt), 50)); // 事件 → 被控端抓到（含等下一次抓屏）
@@ -589,6 +603,7 @@ function summarizeMode(r) {
       codec: b.codec || (b.native && b.native.codec),
       rttPair: b.rttPair,
       rttNative: b.native ? b.native.rttMs : null,
+      rttSource: b.native ? b.native.rttSource : null,
       path: b.path,
     };
   };
@@ -677,7 +692,8 @@ async function main() {
       '| 播放 | 命中 | p50 ms | p90 ms | max ms | 事件→抓到 / 抓屏→上屏 p50 | 连续移动 fps | 卡顿 | CPU / 内存 | 画面 | RTT |',
       '|---|---|---|---|---|---|---|---|---|---|---|', ...rows, ''].join('\n'));
   }
-  fs.rmSync(TMP, { recursive: true, force: true });
+  if (!process.env.LAT_KEEP) fs.rmSync(TMP, { recursive: true, force: true });
+  else log("临时目录保留", TMP);
   const bad = result.modes.filter((m) => m.errors.length || m.summary.hits < m.summary.n * 0.8);
   if (bad.length) {
     console.error('测量不完整：' + bad.map((m) => `${m.mode} 命中 ${m.summary.hits}/${m.summary.n} ${m.errors.join('；')}`).join('；'));

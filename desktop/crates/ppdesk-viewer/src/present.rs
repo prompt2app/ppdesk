@@ -120,10 +120,19 @@ pub fn color_rows(c: ColorInfo) -> [[f32; 4]; 3] {
     [row(0.0, r_cr), row(g_cb, g_cr), row(b_cb, 0.0)]
 }
 
-/// 上屏回调：参数是画面真正上屏的时刻
-pub type PresentDone = Box<dyn Fn(Instant) + Send + Sync>;
+/// 上屏回调：参数是画面显示到屏幕上的时刻，以及这个时刻是不是「退而求其次」的估计
+/// （false：mac 的 presentedTime、Windows 按 DWM 合成节拍推出的下一次垂直同步——与 WebView 的 rVFC expectedDisplayTime 同义；
+/// true：机器不报告上屏时刻时用的命令缓冲完成 / 可等待对象置位时刻，比真正显示早，统计时单独标记）
+pub type PresentDone = Box<dyn Fn(Instant, bool) + Send + Sync>;
 
 pub trait Presenter: Send {
+    /// 呈现前的准备：拿可绘制对象（mac nextDrawable）/ 等交换链可以再收一帧（Windows 可等待对象），可能阻塞到下一个刷新周期。
+    /// 管线**先准备好再去槽里取最新帧**，等待期间到达的新帧这一轮就能画上，不会画等待前取出的旧帧。
+    /// 返回 false 表示这次拿不到（窗口不可见、最小化、超时），帧留在槽里，之后再试
+    fn prepare(&mut self, _geom: &Geometry) -> Result<bool, String> {
+        Ok(true)
+    }
+
     /// 画一帧（frame 为 None 时只清成黑色）；返回 false 表示这次没拿到可绘制对象（窗口不可见等）
     fn present(&mut self, frame: Option<&DecodedFrame>, geom: &Geometry, done: PresentDone) -> Result<bool, String>;
 
