@@ -88,6 +88,10 @@ impl CaptureStream for FakeScreen {
         self.size
     }
 
+    fn path(&self) -> String {
+        "测试画面".into()
+    }
+
     fn failed(&self) -> Option<String> {
         self.failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }

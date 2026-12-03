@@ -4,13 +4,16 @@
 //!   光标位置和形状由 [`crate::cursor`] 单独取、经 ctrl 的 `cur` 消息同步，控制端用本机系统光标显示（SPEC-RS §18.9）。
 //!   只动鼠标时 DXGI 返回的帧没有画面更新（LastPresentTime 为 0），不出新帧。
 //! - 按画质档位限宽缩小后转 NV12（BT.709 limited），帧率不超过档位上限。
-//! - ACCESS_LOST（UAC 安全桌面、锁屏、分辨率变化）时重建；重建失败先用 GDI 顶上，每 2 秒再试 DXGI。
-//! - 远程桌面会话里 DuplicateOutput 通常失败（E_ACCESSDENIED / UNSUPPORTED），直接走 GDI。
-//! - DuplicateOutput 成功但 1 秒内一帧都不给（win188 实测：GTX 1050 Ti 没接显示器、另有虚拟显卡时 AcquireNextFrame 一直超时；
-//!   显示器休眠时也可能这样），本次抓屏改用 GDI，不再重试 DXGI —— 否则控制端一直等不到画面。正常机器上 DXGI 建好后第一次取帧会立刻给出整屏。
+//! - 走 DXGI 还是 GDI 由 [`crate::capture_policy`] 决定：DXGI 建好后还没给过画面时 GDI 同时出画面（控制端不黑屏），
+//!   DXGI 一给出画面更新就只用 DXGI；画面静止时的超时不算失败（0.2.0 曾因此在正常机器上误切到 GDI，只有约 10fps）。
+//!   只有 GDI 看到画面在变而 DXGI 仍一帧不给（win188：GTX 1050 Ti 没接显示器 + 虚拟显卡）才改用 GDI，每 30 秒重试 DXGI。
+//! - ACCESS_LOST（UAC 安全桌面、锁屏、分辨率变化）时立刻重建；建不起来先用 GDI 顶上，每 2 秒再试 DXGI。
+//! - 远程桌面会话里 DuplicateOutput 通常失败（E_ACCESSDENIED / UNSUPPORTED），走 GDI。
+//! - 路径变化写日志（「抓屏路径 A → B」），当前路径经 [`CaptureStream::path`] 给会话统计用。
 //! - 抓屏线程用 [`crate::catch_panic`] 包住，出错时经 [`CaptureStream::failed`] 报告，只结束本会话。
 
 use super::{ensure_com, wide_eq};
+use crate::capture_policy::{self as policy, CapturePolicy, Path};
 use crate::{scaled_size, CaptureParams, CaptureStream, DisplayInfo, Frame, FrameData, FrameSink};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +39,7 @@ pub struct WinCapture {
     thread: Option<std::thread::JoinHandle<()>>,
     size: (u32, u32),
     failed: Arc<Mutex<Option<String>>>,
+    path: Arc<Mutex<&'static str>>,
 }
 
 impl CaptureStream for WinCapture {
@@ -45,6 +49,10 @@ impl CaptureStream for WinCapture {
 
     fn failed(&self) -> Option<String> {
         self.failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn path(&self) -> String {
+        self.path.lock().unwrap_or_else(|p| p.into_inner()).to_string()
     }
 }
 
@@ -71,19 +79,21 @@ pub fn start(display: &DisplayInfo, params: CaptureParams, sink: FrameSink) -> R
     probe?;
     let failed = Arc::new(Mutex::new(None));
     let fl = failed.clone();
+    let path = Arc::new(Mutex::new(Path::Gdi.label()));
+    let pa = path.clone();
     let thread = std::thread::Builder::new()
         .name("ppdesk-capture".into())
         .spawn(move || {
-            if let Err(e) = crate::catch_panic("抓屏线程", || run(st, d, size, fps, sink)) {
+            if let Err(e) = crate::catch_panic("抓屏线程", || run(st, d, size, fps, sink, pa)) {
                 *fl.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
             }
         })
         .map_err(|e| format!("启动抓屏线程失败：{e}"))?;
-    Ok(Box::new(WinCapture { stop, thread: Some(thread), size, failed }))
+    Ok(Box::new(WinCapture { stop, thread: Some(thread), size, failed, path }))
 }
 
-/// DXGI 建好后最多等这么久拿第一帧，拿不到就改用 GDI
-const DXGI_FIRST_FRAME: Duration = Duration::from_millis(1000);
+/// 只用 DXGI、没有待出的帧时，一次最多等多久（来了新帧会立刻返回）
+const DXGI_IDLE_WAIT: Duration = Duration::from_millis(100);
 
 /// 一张原始分辨率的 BGRA 画面（紧凑行宽）
 struct Desk {
@@ -92,71 +102,98 @@ struct Desk {
     px: Vec<u8>,
 }
 
-fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: FrameSink) {
+fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: FrameSink, path_out: Arc<Mutex<&'static str>>) {
     ensure_com();
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut dxgi: Option<Dxgi> = None;
-    let mut last_dxgi_try: Option<Instant> = None;
+    let mut policy = CapturePolicy::new();
     let mut desk: Option<Desk> = None;
+    // desk 里的画面是不是 GDI 抓的（GDI 比对画面是否变化用）
+    let mut desk_from_gdi = false;
     let mut last_emit: Option<Instant> = None;
+    // GDI 按帧率间隔抓（画面没变时不出帧，但也不能连着抓）
+    let mut last_gdi: Option<Instant> = None;
     let mut dirty = false;
     let mut scaled = vec![];
     let mut nv12 = vec![];
-    let mut using_gdi_logged = false;
-    // DXGI 建好的时刻和之后是否给过画面：超过 DXGI_FIRST_FRAME 还没有就改用 GDI（见文件头）
-    let mut dxgi_since: Option<Instant> = None;
-    let mut dxgi_got_frame = false;
-    let mut dxgi_disabled = false;
+    let mut logged_path: Option<Path> = None;
+    let mut create_err_logged = false;
     while !stop.load(Ordering::SeqCst) {
-        if dxgi.is_none() && !dxgi_disabled && last_dxgi_try.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-            last_dxgi_try = Some(Instant::now());
+        let now = Instant::now();
+        if dxgi.is_none() && policy.should_try_dxgi(now) {
             match Dxgi::new(&d) {
                 Ok(x) => {
-                    log::info!("[capture] DXGI 抓屏 {} {}x{}", d.id, d.width, d.height);
                     dxgi = Some(x);
-                    dxgi_since = Some(Instant::now());
-                    dxgi_got_frame = false;
-                    using_gdi_logged = false;
+                    policy.dxgi_created(now);
+                    create_err_logged = false;
                 }
                 Err(e) => {
-                    if !using_gdi_logged {
-                        log::warn!("[capture] DXGI 不可用（{e}），使用 GDI 抓屏");
-                        using_gdi_logged = true;
+                    if !create_err_logged {
+                        log::warn!("[capture] DXGI 不可用（{e}），使用 GDI 抓屏，每 {}s 重试", policy::CREATE_RETRY.as_secs());
+                        create_err_logged = true;
                     }
+                    policy.dxgi_create_failed(now);
                 }
             }
         }
-        let wait = last_emit.map(|t| interval.saturating_sub(t.elapsed())).unwrap_or_default();
+        if logged_path != Some(policy.path()) {
+            let p = policy.path();
+            log::info!(
+                "[capture] 抓屏路径 {} → {} {} {}x{}",
+                logged_path.map(|x| x.label()).unwrap_or("（开始）"),
+                p.label(),
+                d.id,
+                d.width,
+                d.height
+            );
+            *path_out.lock().unwrap_or_else(|p| p.into_inner()) = p.label();
+            logged_path = Some(p);
+        }
+        let emit_wait = last_emit.map(|t| interval.saturating_sub(t.elapsed())).unwrap_or_default();
+        let gdi_wait = last_gdi.map(|t| interval.saturating_sub(t.elapsed())).unwrap_or_default();
         if let Some(x) = dxgi.as_mut() {
-            // 等下一帧，最多等到该出帧的时刻（画面没变时超时，交给视频管线重复上一帧）
-            match x.next(wait.max(Duration::from_millis(1)), &mut desk) {
-                Ok(changed) => {
-                    dirty |= changed;
-                    dxgi_got_frame |= changed;
+            // 等下一帧（画面没变时超时，交给视频管线重复上一帧；静止超时不算失败）：
+            // 只用 DXGI 时有待出的帧就等到该出帧的时刻，否则最多等 100ms（来了新帧会立刻返回）；
+            // 等 DXGI 首帧期间等到该用 GDI 抓下一帧的时刻
+            let timeout = match policy.path() {
+                Path::Dxgi if dirty => emit_wait,
+                Path::Dxgi => DXGI_IDLE_WAIT,
+                _ => gdi_wait,
+            };
+            match x.next(timeout.max(Duration::from_millis(1)), &mut desk) {
+                Ok(true) => {
+                    dirty = true;
+                    desk_from_gdi = false;
+                    policy.dxgi_frame();
                 }
+                Ok(false) => {}
                 Err(e) => {
                     log::info!("[capture] DXGI 需要重建：{e}");
                     dxgi = None;
+                    policy.dxgi_lost();
                     continue;
                 }
             }
-            if !dxgi_got_frame && dxgi_since.is_some_and(|t| t.elapsed() > DXGI_FIRST_FRAME) {
-                log::warn!(
-                    "[capture] DXGI {}ms 内没有给出画面（显示器休眠 / 未接显示器？），改用 GDI 抓屏 {}",
-                    DXGI_FIRST_FRAME.as_millis(),
-                    d.id
-                );
-                dxgi = None;
-                dxgi_disabled = true;
-                using_gdi_logged = true;
-                continue;
-            }
         } else {
-            std::thread::sleep(wait);
+            std::thread::sleep(gdi_wait);
+        }
+        if policy.path().uses_gdi() {
+            last_gdi = Some(Instant::now());
             match Gdi::grab(&d) {
                 Ok(g) => {
+                    let first = !desk_from_gdi;
+                    let changed = !first && desk.as_ref().is_some_and(|k| k.px != g.px);
+                    if policy.gdi_frame(changed, Instant::now()) == policy::Action::DropDxgi {
+                        log::warn!(
+                            "[capture] 画面在变化但 DXGI 一直不给帧（未接显示器 / 虚拟显卡？），改用 GDI 抓屏 {}，{}s 后再试 DXGI",
+                            d.id,
+                            policy::FALLBACK_RETRY.as_secs()
+                        );
+                        dxgi = None;
+                    }
+                    dirty |= first || changed;
                     desk = Some(g);
-                    dirty = true;
+                    desk_from_gdi = true;
                 }
                 Err(e) => {
                     log::warn!("[capture] GDI 抓屏失败 {e}");
@@ -259,7 +296,9 @@ impl Dxgi {
         desk: &mut Option<Desk>,
     ) -> Result<bool, String> {
         let mut changed = false;
-        if info.LastPresentTime != 0 || desk.is_none() {
+        // 只认真正的画面更新（LastPresentTime 非 0）：只有光标变化的帧不算，也不能据此认为 DXGI 能出画面
+        // （win188 上画面帧一直不来，但注入鼠标后可能有光标帧）。DXGI 首帧到来前由 GDI 出画面，见 capture_policy
+        if info.LastPresentTime != 0 {
             if let Some(res) = res {
                 let tex: ID3D11Texture2D = res.cast().map_err(|e| format!("ID3D11Texture2D：{e}"))?;
                 self.copy(&tex, desk)?;

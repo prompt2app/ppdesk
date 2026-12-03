@@ -203,6 +203,29 @@ enum Msg {
     Stop,
 }
 
+/// 最近一次远程输入（任一会话，不含 release-all）的时刻，毫秒（进程内单调时钟，0 = 没有）
+static LAST_REMOTE_INPUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLOCK_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn clock_ms() -> u64 {
+    CLOCK_BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// 距最近一次远程输入过了多久（没有远程输入过返回 None）。悬浮条「隐藏」据此判断是不是本机用户点的：
+/// 远程输入后很短时间内的「隐藏」可能是对方点的，不生效（与 Electron 版 4d0a33f 相同，控制端失焦时自动发的 release-all 不算）
+pub fn since_remote_input() -> Option<std::time::Duration> {
+    match LAST_REMOTE_INPUT_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        t => Some(std::time::Duration::from_millis(clock_ms().saturating_sub(t))),
+    }
+}
+
+fn note_remote_input(evt: &InputEvent) {
+    if !matches!(evt, InputEvent::ReleaseAll) {
+        LAST_REMOTE_INPUT_MS.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// 一个被控会话的输入注入器
 pub struct InputSession {
     tx: mpsc::Sender<Msg>,
@@ -218,6 +241,7 @@ impl InputSession {
 
     /// 处理一个输入事件；`from_platform` 已按 [`effective_from_platform`] 选好
     pub fn handle(&self, evt: InputEvent, from_platform: &str, target: &Target) {
+        note_remote_input(&evt);
         let _ = self.tx.send(Msg::Event(evt, from_platform.to_string(), target.clone()));
     }
 
@@ -504,6 +528,20 @@ impl State {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn remote_input_time_ignores_release_all() {
+        note_remote_input(&InputEvent::ReleaseAll);
+        // 别的测试可能已经注入过；这里只验证 release-all 不刷新、普通输入会刷新
+        let before = since_remote_input();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        note_remote_input(&InputEvent::ReleaseAll);
+        if let (Some(a), Some(b)) = (before, since_remote_input()) {
+            assert!(b >= a, "release-all 不算远程输入");
+        }
+        note_remote_input(&InputEvent::Move { x: 0.5, y: 0.5 });
+        assert!(since_remote_input().unwrap() < std::time::Duration::from_millis(1000));
+    }
 
     #[test]
     fn parse_rules() {

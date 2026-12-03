@@ -8,6 +8,8 @@ mod devflags;
 mod e2e;
 mod host;
 mod native;
+mod overlay;
+mod overlay_logic;
 mod platform;
 mod ui;
 
@@ -70,6 +72,7 @@ fn main() {
         .manage(commands::PageLogLimiter::default())
         .manage(host::HostManager::default())
         .manage(native::NativeManager::default())
+        .manage(overlay::OverlayMgr::default())
         .invoke_handler(commands::handler())
         .on_page_load(ui::on_page_load)
         .on_window_event(ui::on_window_event)

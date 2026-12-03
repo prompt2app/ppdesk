@@ -1,8 +1,12 @@
 //! 信令客户端：逐条移植 Electron 版 `src/main/signaling.js`。
 //!
 //! - 只发 JSON 文本帧，序列化后 UTF-8 > 64KB 丢弃；连接超时 15s。
-//! - 自动重连：指数退避 1s → 30s；`registered` 后退避重置为 1s。
-//! - 心跳：25s 发一次 `{type:'ping'}`；60s 内没收到任何消息就断开重连。
+//! - 自动重连：指数退避 1s → 10s（带 ±20% 抖动）；`registered` 后退避重置为 1s。
+//!   （Electron 版上限 30s；Rust 版用户实测「tls handshake eof」后要等很久才重新上线，0.2.1 起缩短）
+//! - 心跳：15s 发一次 `{type:'ping'}`；45s 内没收到任何消息就断开重连（Electron 版 25s / 60s，0.2.1 起更快发现死连接）。
+//! - 建连（[`net`]）：与 Electron（Chromium）一样**走系统 / 环境变量 HTTP 代理**（CONNECT），经代理失败的下一次直连、
+//!   反之亦然，通了的那条下次优先；直连时 IPv4 优先逐个地址尝试。TLS 带 ALPN http/1.1（与浏览器一致）。
+//!   失败日志写明走的哪条路、连到哪个地址、错误原因链。
 //! - `kicked`：不再重连，状态「本机 ID 已在其他地方登录」。
 //! - `ice-servers` / `registered` 带 `iceTtl` 时，过半（至少 60s）发 `ice-refresh` 续期 TURN 凭证。
 //!
@@ -17,12 +21,25 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-pub const PING_INTERVAL: Duration = Duration::from_secs(25);
-pub const PONG_TIMEOUT: Duration = Duration::from_secs(60);
+pub mod net;
+
+pub const PING_INTERVAL: Duration = Duration::from_secs(15);
+pub const PONG_TIMEOUT: Duration = Duration::from_secs(45);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_MSG: usize = 64 * 1024;
 pub const MIN_ICE_REFRESH_MS: u64 = 60 * 1000;
-pub const MAX_BACKOFF_MS: u64 = 30_000;
+pub const MAX_BACKOFF_MS: u64 = 10_000;
+
+/// 退避时长加 ±20% 抖动（`r` 取 0..1 的随机数），避免一批客户端同时重连
+pub fn jittered(ms: u64, r: f64) -> u64 {
+    let f = 0.8 + 0.4 * r.clamp(0.0, 1.0);
+    (ms as f64 * f).round() as u64
+}
+
+fn rand01() -> f64 {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    (n % 1000) as f64 / 999.0
+}
 pub const KICKED_ERROR: &str = "本机 ID 已在其他地方登录";
 
 /// TURN 临时凭证（iceTtl 秒）过半时续期；返回多少毫秒后续期，无需续期返回 None
@@ -184,6 +201,8 @@ fn tls_connector() -> Option<tokio_tungstenite::Connector> {
         .with_platform_verifier()
         .ok()?
         .with_no_client_auth();
+    let mut cfg = cfg;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Some(tokio_tungstenite::Connector::Rustls(Arc::new(cfg)))
 }
 
@@ -202,6 +221,7 @@ async fn run(shared: Arc<Shared>, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
     let mut backoff_ms: u64 = 1000;
     let mut active = false;
     let mut ice_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut route = net::RoutePicker::default();
     loop {
         if !active {
             match cmd_rx.recv().await {
@@ -213,7 +233,7 @@ async fn run(shared: Arc<Shared>, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                 }
             }
         }
-        let outcome = connect_once(&shared, &mut cmd_rx, &mut backoff_ms, &mut ice_task).await;
+        let outcome = connect_once(&shared, &mut cmd_rx, &mut backoff_ms, &mut ice_task, &mut route).await;
         *shared.tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(t) = ice_task.take() {
             t.abort();
@@ -240,7 +260,7 @@ async fn run(shared: Arc<Shared>, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
             }
         }
         // 退避等待，期间可被 stop / restart 打断
-        let delay = backoff_ms;
+        let delay = jittered(backoff_ms, rand01());
         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
         let sleep = tokio::time::sleep(Duration::from_millis(delay));
         tokio::pin!(sleep);
@@ -263,10 +283,36 @@ async fn connect_once(
     cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
     backoff_ms: &mut u64,
     ice_task: &mut Option<tokio::task::JoinHandle<()>>,
+    picker: &mut net::RoutePicker,
 ) -> Outcome {
     let url = (shared.get_url)();
-    let connector = if url.to_ascii_lowercase().starts_with("wss://") { tls_connector() } else { None };
-    let fut = tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, true, connector);
+    let Some((target, tls)) = net::parse_ws_url(&url) else {
+        log::warn!("[signaling] 服务器地址无效 {url}");
+        *shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some("服务器地址无效".into());
+        return Outcome::Reconnect;
+    };
+    let host = target.host.clone();
+    let proxy = tokio::task::spawn_blocking(move || net::system_proxy(&host)).await.ok().flatten();
+    let route = picker.pick(proxy.is_some());
+    let via = match (&route, &proxy) {
+        (net::Route::Proxy, Some(p)) => format!("经系统代理 {}:{}", p.host, p.port),
+        _ if proxy.is_some() => "直连（不经系统代理）".to_string(),
+        _ => "直连".to_string(),
+    };
+    let connector = if tls { tls_connector() } else { None };
+    let fut = async {
+        let io = |e: std::io::Error| (tokio_tungstenite::tungstenite::Error::Io(e), None);
+        let (tcp, peer) = match (&route, &proxy) {
+            (net::Route::Proxy, Some(p)) => (net::connect_via_proxy(p, &target).await.map_err(io)?, None),
+            _ => {
+                let (s, a) = net::connect_direct(&target).await.map_err(io)?;
+                (s, Some(a))
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let ws = tokio_tungstenite::client_async_tls_with_config(url.as_str(), tcp, None, connector).await.map_err(|e| (e, peer))?;
+        Ok::<_, ConnErr>((ws, peer))
+    };
     let ws = tokio::select! {
         r = tokio::time::timeout(CONNECT_TIMEOUT, fut) => r,
         c = cmd_rx.recv() => {
@@ -278,22 +324,26 @@ async fn connect_once(
     };
     let ws = match ws {
         Err(_) => {
-            log::warn!("[signaling] 连接超时 {url}");
+            log::warn!("[signaling] 连接超时 {url}（{via}）");
+            picker.failed();
             if !shared.online.load(Ordering::SeqCst) {
                 *shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some("无法连接信令服务器".into());
             }
             return Outcome::Reconnect;
         }
-        Ok(Err(e)) => {
+        Ok(Err((e, peer))) => {
             let invalid = matches!(e, tokio_tungstenite::tungstenite::Error::Url(_));
-            log::warn!("[signaling] 连接失败 {url} {e}");
+            let at = peer.map(|a| format!(" {a}")).unwrap_or_default();
+            log::warn!("[signaling] 连接失败 {url}（{via}{at}）{}", error_chain(&e));
+            picker.failed();
             *shared.error.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(if invalid { "服务器地址无效" } else { "无法连接信令服务器" }.into());
             return Outcome::Reconnect;
         }
-        Ok(Ok((ws, _))) => ws,
+        Ok(Ok(((ws, _), _))) => ws,
     };
-    log::info!("[signaling] 已连接 {url}");
+    picker.ok(route);
+    log::info!("[signaling] 已连接 {url}（{via}）");
     let (mut sink, mut stream) = ws.split();
     let (tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     *shared.tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
@@ -372,6 +422,45 @@ async fn connect_once(
     }
 }
 
+/// 只建连（TCP + TLS + WebSocket 握手）不注册，返回走的路与耗时；排障用（examples/probe.rs）
+pub async fn probe(url: &str, use_proxy: bool) -> Result<String, String> {
+    let (target, tls) = net::parse_ws_url(url).ok_or("服务器地址无效")?;
+    let proxy = if use_proxy { net::system_proxy(&target.host) } else { None };
+    let t0 = Instant::now();
+    let (tcp, via) = match &proxy {
+        Some(p) => (net::connect_via_proxy(p, &target).await.map_err(|e| e.to_string())?, format!("经系统代理 {}:{}", p.host, p.port)),
+        None => {
+            let (s, a) = net::connect_direct(&target).await.map_err(|e| e.to_string())?;
+            (s, format!("直连 {a}"))
+        }
+    };
+    let connector = if tls { tls_connector() } else { None };
+    let (mut ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::client_async_tls_with_config(url, tcp, None, connector))
+        .await
+        .map_err(|_| format!("{via}：握手超时"))?
+        .map_err(|e| format!("{via}：{}", error_chain(&e)))?;
+    let _ = ws.close(None).await;
+    Ok(format!("{via}，{}ms", t0.elapsed().as_millis()))
+}
+
+/// 建连错误 + 直连时连到的地址
+type ConnErr = (tokio_tungstenite::tungstenite::Error, Option<std::net::SocketAddr>);
+
+/// 错误及其 source 链（「IO error: tls handshake eof」之类只有最外层看不出原因）
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let t = c.to_string();
+        if !s.contains(&t) {
+            s.push_str(" ← ");
+            s.push_str(&t);
+        }
+        cur = c.source();
+    }
+    s
+}
+
 /// 保存服务器下发的 iceServers（最多 16 条）；带 iceTtl 时在过半时续期
 fn set_ice(shared: &Arc<Shared>, msg: &Value, ice_task: &mut Option<tokio::task::JoinHandle<()>>) {
     let Some(list) = msg["iceServers"].as_array() else { return };
@@ -393,6 +482,17 @@ fn set_ice(shared: &Arc<Shared>, msg: &Value, ice_task: &mut Option<tokio::task:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_jitter_and_chain() {
+        assert_eq!(jittered(10_000, 0.0), 8_000);
+        assert_eq!(jittered(10_000, 1.0), 12_000);
+        assert_eq!(jittered(1_000, 0.5), 1_000);
+        assert!(MAX_BACKOFF_MS <= 10_000 && PONG_TIMEOUT > PING_INTERVAL * 2);
+        let inner = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "tls handshake eof");
+        let e = tokio_tungstenite::tungstenite::Error::Io(inner);
+        assert!(error_chain(&e).contains("tls handshake eof"), "{}", error_chain(&e));
+    }
 
     #[test]
     fn ice_refresh_rules() {

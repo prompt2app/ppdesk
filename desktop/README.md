@@ -89,12 +89,12 @@ Windows 原生控制端的排障变量（正式包也认）：`PPDESK_WIN_SURFAC
 名字集中在 `src-tauri/src/brand.rs`，单测核对它与 `tauri.conf.json` 一致、与根目录 `package.json` 的 Electron 配置都不同。
 不注册 URL scheme、不建计划任务。mac 的屏幕录制 / 辅助功能按新 Bundle ID 单独授权；ad-hoc 签名下每次更新可能要重新勾选。
 
-- 版本号取 `tauri.conf.json` 的 `version`（与 Cargo 工作区一致），界面与信令里显示为 `0.2.0 Rust预览版`；
-- **tag 用 `rs-v<版本>`（例如 `rs-v0.2.0`），不能用 `v*`**（会触发 Electron 版的 `release.yml`）；
+- 版本号取 `tauri.conf.json` 的 `version`（与 Cargo 工作区一致），界面与信令里显示为 `0.2.1 Rust预览版`；
+- **tag 用 `rs-v<版本>`（例如 `rs-v0.2.1`），不能用 `v*`**（会触发 Electron 版的 `release.yml`）；
 - `.github/workflows/release-rs.yml`：rs-v* tag → 打 mac arm64 / x64 dmg、Windows x64 NSIS（内嵌 WebView2 引导器），文件名
   `PPDeskRS-<版本>-preview-{mac-arm64,mac-x64}.dmg`、`PPDeskRS-<版本>-preview-win-x64-setup.exe`，各附 `.sha256`，
   `package-check.mjs` 检查后建 GitHub Release：**`--prerelease --latest=false`**，发布后核对 latest 没变（Electron 版的 latest 链接不受影响）；
-- 在分支上 `gh workflow run release-rs.yml --ref feat/rust` = 试运行，只产出 artifacts；推 tag 后 2 分钟没看到运行就 `gh workflow run release-rs.yml --ref rs-v0.2.0` 补跑；
+- 在分支上 `gh workflow run release-rs.yml --ref feat/rust` = 试运行，只产出 artifacts；推 tag 后 2 分钟没看到运行就 `gh workflow run release-rs.yml --ref rs-v0.2.1` 补跑；
 - 签名与 Electron 版一致：mac ad-hoc、Windows 不签名；首次打开方法写在 `RELEASE-NOTES-RS.md`。
 
 ## 许可与自查
@@ -106,7 +106,7 @@ Windows 原生控制端的排障变量（正式包也认）：`PPDESK_WIN_SURFAC
 - **不得复制 RustDesk（AGPL）、CrossDesk（GPL）的代码，也不依赖 RustDesk 的 crate（scrap、hbb_common 等）**——
   这条在改为 AGPL 后**暂时保留**，是否放宽（例如在保留版权声明的前提下引用 AGPL 代码）待用户决定；可以参考公开的设计文档与 Parsec 等公开资料；
 - openh264 只走按需下载（不开 `source` 特性）。
-- libvpx 1.17.0（BSD-3-Clause，© The WebM project authors）由 `scripts/build-libvpx.sh` 从官方源码编成只含 VP8 解码器的静态库链接进可执行文件
+- libvpx（mac 1.17.0、Windows vcpkg 1.16.0；BSD-3-Clause，© The WebM project authors）由 `scripts/build-libvpx.sh` 从官方源码编成只含 VP8 解码器的静态库链接进可执行文件
   （`--size-limit=8192x8192`；Windows 用 vcpkg 的 libvpx，版本没锁，CI 用 `check-licenses.mjs --native-dir` 核对它的版本与许可）。
   没编 libvpx 的构建原生控制端只在 offer 里选 H.264，offer 里没有可解的编码时回到 WebView 播放。
 - **第三方声明**：BSD / MIT / Apache 要求二进制分发时附带版权与许可声明。`THIRD_PARTY_NOTICES.txt`（libvpx 的 LICENSE / PATENTS 和全部 Rust 依赖的许可文本）

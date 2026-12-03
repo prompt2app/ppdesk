@@ -9,7 +9,7 @@ use ppdesk_core::Core;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 const MAX_CLIP: usize = 4 * 1024 * 1024;
 
@@ -203,7 +203,7 @@ fn app_check_permissions(w: WebviewWindow) -> R {
 fn app_open_permission_settings(w: WebviewWindow, v: Option<Value>) -> R<()> {
     need(&w, Role::App)?;
     let v = arg(v);
-    let k = v.as_str().filter(|k| *k == "screen" || *k == "accessibility").ok_or("参数错误")?;
+    let k = v.as_str().filter(|k| ["screen", "accessibility", "localNetwork"].contains(k)).ok_or("参数错误")?;
     platform::open_permission_settings(k);
     Ok(())
 }
@@ -256,11 +256,38 @@ fn reason_arg(v: Option<Value>) -> String {
 }
 
 #[tauri::command]
-fn viewer_close(w: WebviewWindow, core: State<Core>, v: Option<Value>) -> R<()> {
+fn viewer_close(w: WebviewWindow, app: AppHandle, core: State<Core>, v: Option<Value>) -> R<()> {
     need(&w, Role::Viewer)?;
     let r = reason_arg(v);
+    let who = core.with(|a| {
+        a.sm.controller_by_label(w.label()).map(|c| {
+            let id = ppdesk_core::session::fmt_id(&c.peer_id);
+            if c.peer_name.is_empty() {
+                format!("设备 {id}")
+            } else {
+                format!("设备 {id}（{}）", c.peer_name)
+            }
+        })
+    });
     core.with(|a| a.sm.viewer_close(w.label(), &r));
+    // 断开后统一回到主界面并提示（跨机 / 本机回环、自己断开 / 对方结束都一样，SPEC-RS §18.17 #19）
+    if let Some(text) = who.as_deref().and_then(|who| close_notice(&r, who)) {
+        log::info!("[viewer] 查看窗口已关闭，回到主界面：{text}");
+        crate::ui::show_main(&app);
+        let _ = app.emit_to(MAIN, "app:toast", json!({"text": text, "type": "info"}));
+    }
     Ok(())
+}
+
+/// 查看窗口关掉后主界面的提示；从「已断开」页点关闭（ended）不再重复提示
+pub fn close_notice(reason: &str, who: &str) -> Option<String> {
+    match reason {
+        "ended" => None,
+        "user-cancel" => Some(format!("已取消连接{who}")),
+        "user" | "closed" => Some(format!("已断开与{who}的远程控制")),
+        "peer-closed" | "host-closed" | "host-disconnected" => Some(format!("{who}已结束远程控制")),
+        _ => Some(format!("与{who}的远程控制已断开")),
+    }
 }
 
 #[tauri::command]
@@ -332,6 +359,35 @@ async fn clip_write(w: WebviewWindow, v: Option<Value>) -> R<()> {
     Ok(())
 }
 
+/// mac 同一局域网却走了中转：弹系统提示框，「打开系统设置」直接到「隐私与安全性 › 本地网络」。每次运行只弹一次（不反复打扰）
+#[tauri::command]
+fn viewer_local_network_prompt(w: WebviewWindow, app: AppHandle, v: Option<Value>) -> R<()> {
+    need(&w, Role::Viewer)?;
+    let v = arg(v);
+    let text = |k: &str| v[k].as_str().filter(|s| js_len(s) <= 1000).map(String::from);
+    let (Some(title), Some(message)) = (text("title"), text("message")) else { return Err("参数错误".into()) };
+    if !cfg!(target_os = "macos") || LOCAL_NET_PROMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    log::info!("[viewer] 同一局域网却走了中转：提示检查本地网络权限");
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .parent(&w)
+        .buttons(MessageDialogButtons::OkCancelCustom("打开系统设置".into(), "稍后".into()))
+        .show(|open| {
+            if open {
+                log::info!("[viewer] 打开系统设置 › 本地网络");
+                platform::open_permission_settings("localNetwork");
+            }
+        });
+    Ok(())
+}
+
+static LOCAL_NET_PROMPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // ================================================================ 悬浮条
 
 #[tauri::command]
@@ -346,6 +402,24 @@ fn overlay_disconnect(w: WebviewWindow, core: State<Core>, v: Option<Value>) -> 
     let v = arg(v);
     if let Some(t) = v.as_str().filter(|s| *s == "all" || js_len(s) <= 128) {
         core.with(|a| a.sm.overlay_disconnect(t));
+    }
+    Ok(())
+}
+
+/// 条上的「隐藏」（只有本机用户能隐藏，见 overlay.rs）
+#[tauri::command]
+fn overlay_hide(w: WebviewWindow, app: AppHandle) -> R<()> {
+    need(&w, Role::Overlay)?;
+    app.state::<crate::overlay::OverlayMgr>().hide(&app);
+    Ok(())
+}
+
+/// 页面量出的完整条宽度（CSS 像素）
+#[tauri::command]
+fn overlay_width(w: WebviewWindow, app: AppHandle, v: Option<Value>) -> R<()> {
+    need(&w, Role::Overlay)?;
+    if let Some(x) = arg(v).as_f64() {
+        app.state::<crate::overlay::OverlayMgr>().set_width(&app, x);
     }
     Ok(())
 }
@@ -412,8 +486,11 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         viewer_remember,
         clip_read,
         clip_write,
+        viewer_local_network_prompt,
         overlay_get_sessions,
         overlay_disconnect,
+        overlay_hide,
+        overlay_width,
         log_page,
         crate::e2e::e2e_result,
         crate::native::native_attach,
@@ -425,4 +502,19 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         crate::native::native_close,
         crate::native::native_lat,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_notice_texts() {
+        let w = "设备 123 456 789（DESKTOP-77REJM0）";
+        assert_eq!(close_notice("user", w).unwrap(), "已断开与设备 123 456 789（DESKTOP-77REJM0）的远程控制");
+        assert_eq!(close_notice("host-disconnected", w).unwrap(), "设备 123 456 789（DESKTOP-77REJM0）已结束远程控制");
+        assert!(close_notice("user-cancel", w).unwrap().starts_with("已取消连接"));
+        assert_eq!(close_notice("ended", w), None, "从已断开页关闭不重复提示");
+        assert!(close_notice("network-lost", w).unwrap().contains("已断开"));
+    }
 }

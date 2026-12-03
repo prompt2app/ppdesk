@@ -12,8 +12,10 @@ tauri-build = { version = "=2.8.0", features = [] }
 [dependencies]
 ppdesk-core.workspace = true
 ppdesk-host.workspace = true
+ppdesk-input.workspace = true
 ppdesk-viewer.workspace = true
 ppdesk-rtc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 log.workspace = true

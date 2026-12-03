@@ -5,7 +5,7 @@ PP远程（Rust 版）第三方软件声明 / Third-party notices
 
 === 原生库（静态链接）===
 
---- libvpx 1.17.0（BSD-3-Clause）
+--- libvpx 1.17.0（macOS）/ 1.16.0（Windows）（BSD-3-Clause）
 用途：VP8 解码（原生控制端看 Electron 被控端的画面），只编 VP8 解码器、静态链接
 来源：https://github.com/webmproject/libvpx（mac：scripts/build-libvpx.sh 固定版本 + sha256；Windows：vcpkg libvpx:x64-windows-static-md）
 

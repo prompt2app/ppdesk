@@ -200,3 +200,18 @@ test('ICE 摘要：直连或不在同一局域网时不提示；公网出口相�
   assert.equal(R.summarizeIce(fakeReport([])).selected, null);
   assert.match(R.formatIceSummary(R.summarizeIce(fakeReport([]))), /尚无选中的候选对/);
 });
+
+test('mac 同一局域网却走中转：弹本地网络权限提示框（其他平台 / 直连不弹）', () => {
+  const path = { relay: true, lanHint: '局域网直连失败', proxy: true };
+  const p = R.localNetworkPrompt(path, 'mac', 'PP远程 Rust预览版');
+  assert.ok(p);
+  assert.match(p.title, /中转/);
+  assert.match(p.message, /系统设置 › 隐私与安全性 › 本地网络/);
+  assert.match(p.message, /「PP远程 Rust预览版」/);
+  assert.match(p.message, /TUN/);
+  assert.doesNotMatch(R.localNetworkPrompt({ ...path, proxy: false }, 'mac').message, /TUN/);
+  assert.match(R.localNetworkPrompt(path, 'mac').message, /「PP远程」/);
+  assert.equal(R.localNetworkPrompt(path, 'win'), null);
+  assert.equal(R.localNetworkPrompt({ relay: false }, 'mac'), null);
+  assert.equal(R.localNetworkPrompt(null, 'mac'), null);
+});

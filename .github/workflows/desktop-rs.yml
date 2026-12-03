@@ -41,6 +41,8 @@ jobs:
           git diff --exit-code -- testdata/
       - name: desktop/ui 与 src/renderer 同步
         run: node scripts/sync-ui.mjs --check
+      - name: 与 Electron 版区分（图标是橙色「RS」版、窗口标题 / 授权提示用预览版名字）
+        run: node tests/package-check.mjs --static
       - name: Rust 工具链（版本由 desktop/rust-toolchain.toml 决定）
         run: rustup show
       - name: 依赖许可检查（全部平台的依赖都须与 AGPL-3.0-only 兼容）
@@ -115,6 +117,13 @@ jobs:
       - name: Windows 抓屏 / 编码实测输出（不可用时只打印原因）
         if: runner.os == 'Windows'
         run: "cargo test -p ppdesk-media win:: -- --nocapture --test-threads=1"
+      - name: Windows 抓屏路径探测（DXGI / GDI 状态机、帧率；probe.exe 一并上传，可拷到真机上跑）
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          cargo build --release -p ppdesk-media --example probe
+          ./target/release/examples/probe.exe 6
       - name: 原生控制端解码器探测与回环输出（MF / libvpx）
         run: "cargo test -p ppdesk-viewer -- --nocapture --test-threads=1"
       - name: cargo build --release（正式包配置，不含 dev-flags）
@@ -131,6 +140,7 @@ jobs:
           path: |
             desktop/target/release/ppdesk
             desktop/target/release/ppdesk.exe
+            desktop/target/release/examples/probe.exe
           if-no-files-found: warn
 
   interop-mac:
@@ -165,6 +175,9 @@ jobs:
         run: |
           npm ci
           npm ci --prefix server
+      - name: 界面纯函数单元测试（rtc-common：连接类型、局域网走中转提示等，desktop/ui 由它同步）
+        working-directory: .
+        run: node --test test/unit/network.test.js
       - name: 真实抓屏探测（runner 若没有屏幕录制权限只打印提示，不算失败）
         continue-on-error: true
         timeout-minutes: 10

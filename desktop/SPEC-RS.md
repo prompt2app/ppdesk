@@ -1062,6 +1062,14 @@ M3 完成后的代码审查列出 14 条（含 1 blocker、6 major），逐条�
 | 14 | RTP 通道无界（与 #7、#8 同源） | 成立 | 见 #7、#8 |
 | 15 | （处理后 CI 新发现）Windows 原生 5% 丢包步骤 30 秒不出画面：接收 30fps、解码 0 | 成立 | 开局关键帧第一个包（SPS/PPS）丢了时，组帧器会从 IDR slice 组出没有参数集的关键帧；新建的 MF 解码器只会一直要输入、不报错，也没人再请求关键帧（VT 会报错所以 mac 能恢复）。解码前检查：H.264 解码器还没见过参数集时，缺 SPS/PPS 的关键帧按解码失败请求关键帧；任何解码器连续 30 帧没有输出也请求关键帧。CI 复跑：Windows 丢包 5 秒解码 155 帧、恢复 35 包、放弃 0 |
 | 16 | （预览版真机测试，win188）Rust 被控端在 win188（Win11 22000，GTX 1050 Ti 未接显示器，另有 GameViewer 虚拟显卡）上一直不出画面：控制端停在「验证通过，正在等待对方画面」 | 成立（`probe` 复现：DuplicateOutput 成功，AcquireNextFrame 一直超时，4 秒 0 帧；Electron 被控端在同一台机器有画面） | 抓屏线程记录 DXGI 建好的时刻，1 秒内一帧都没给就本次抓屏改用 GDI、不再重试 DXGI（log `DXGI 1000ms 内没有给出画面…改用 GDI 抓屏`）。修复后同一台机器 `probe` 4 秒 41 帧（GDI 2560×1440 约 13fps）。正常机器上 DXGI 第一次取帧就给整屏，不受影响 |
+| 17 | （0.2.0 用户实测）Mac 控制端 ↔ 局域网 Windows 被控端（直连 RTT 5–10ms）接收帧率一直 8–11fps，光标每秒移动 26 次也不变 | 成立（根因：#16 的「DXGI 建好 1 秒内没帧就本次改用 GDI」在**有显示器的正常机器**上误判——画面静止时 AcquireNextFrame 本来就超时，有的驱动连首帧也要等到下一次画面变化；被当成没显示器，永久切到 GDI，BitBlt 1920×1200 一帧约 100ms） | 抓屏路径改成状态机 `ppdesk-media::capture_policy`（平台无关、单测覆盖）：DXGI 建好还没给过画面时 GDI 同时出画面（不黑屏）；DXGI 一给出画面更新（LastPresentTime≠0，只有光标的帧不算）就只用 DXGI；只有 GDI 比对到画面在变（≥3 次、≥2 秒）而 DXGI 仍一帧不给才降级 GDI，每 30 秒重建 DXGI 再试；静止超时不算失败。GDI 按帧率间隔抓、画面没变不出帧。路径变化写日志「抓屏路径 A → B」；被控端每 10 秒记「视频 抓屏 DXGI 28fps 编码 …」，并经 ctrl `host-stats` 发给控制端写进它的 [视频] 日志。档位上限不变（均衡 30fps / 5Mbps，码率从上限起步，低码率是画面静止所致） |
+| 18 | （0.2.0 用户实测）Mac 上 Rust 版反复「连接失败 wss://desk.prompt2app.dev IO error: tls handshake eof」，同机 Electron 版少见（用户开着 Clash TUN fake-ip + 系统代理） | 部分成立（本机 2026-12-03 复测直连 / 经代理各 5 次都成功，握手 3–4s，与 curl 相同；没能复现 EOF） | 差别在 Electron（Chromium）走系统代理（HTTP CONNECT 到 Clash），Rust 版直连 fake-ip 经 TUN。`ppdesk-signal::net`：读环境变量 / mac `scutil --proxy` / Windows 注册表的 HTTP(S) 代理与例外列表，有代理先经代理连，失败下一次直连（反之亦然），通了的优先；直连 IPv4 优先、每地址 5s；TLS 带 ALPN http/1.1；退避上限 30s→10s 加 ±20% 抖动；心跳 25/60s→15/45s；失败日志写明路线、地址、错误原因链。`cargo run -p ppdesk-signal --example probe` 排障 |
+| 19 | 断开后查看窗口行为不一致（跨机直接关窗，回环留在断开页） | 成立 | 统一：自己点「断开」或对方正常结束（peer-closed / host-closed / host-disconnected）都关窗、显示主界面并提示「已断开与设备 … 的远程控制」/「设备 … 已结束远程控制」（日志「回到主界面：…」）；出错结束（网络中断、解码出错、对方未开启远程协助等）仍留在断开页，有原因和「重新连接」 |
+| 20 | 控制端工具栏：鼠标碰到窗口顶部（远端浏览器标签 / 地址栏）就弹出挡住操作 | 成立 | 与 Electron 版 d5b7065 相同：去掉顶部整条热区，只有停在中间把手 200ms 或点击才展开；rs-to-electron 加断言（顶部把手以外停留不展开、快速划过把手不展开） |
+| 21 | 被控端「正在远程控制本机」提示条 560×48 固定在屏幕顶部正中、一直完整显示，挡内容 | 成立 | 行为与 Electron 版 94634f2 / 4d0a33f 一致：`src-tauri/src/overlay_logic.rs`（纯函数 + 单测）+ `overlay.rs`（每 100ms 读全局鼠标）：完整显示 3 秒 → 顶部偏右 96×22 半透明小标签、点击穿透 → 停留 600ms 展开、离开 1s 缩回；拖动后记住位置（`<userData>/overlay-pos.json`，显示器变了回默认）；「隐藏」后托盘提示「远控中」、菜单「显示提示条」；远程输入后 1.5s 内的隐藏不生效；新会话接入重新完整显示 3 秒；会话中不能被 Alt+F4 / Cmd+W 关掉。未移植：设置项「被远程控制时显示顶部提示条」、隐藏时的系统通知 |
+| 22 | 图标、窗口标题和 Electron 版分不清；mac 授权提示里写「PP远程」 | 成立 | 新图标由 `scripts/build-rs-icons.mjs` 从 build/icon.svg 派生（下半个 P 改橙色 + 右下角「RS」角标，Windows 底板铺满），icns / ico / png / 托盘全换；壳把 `brand::PRODUCT_NAME` 注入页面（`__PPDESK_BOOT__.appName`），查看窗口标题、mac 授权提示用它。`package-check.mjs --static`（CI vectors 任务）核对图标与 Electron 版不同且是橙色版、界面用壳提供的名字；dmg 检查核对 .app 里的 icns |
+| 23 | 同一局域网却走了中转时（mac 本地网络权限被关）只在工具栏小字提示 | 成立 | rtc-common `localNetworkPrompt`（单测在 test/unit/network.test.js，CI interop-mac 跑）：mac 上弹系统提示框（每次运行一次），「打开系统设置」→ `x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork`（与 Electron 版 openPermissionSettings('localNetwork') 同一链接） |
+| 24 | Windows libvpx 声明写 1.17.0，实际 vcpkg 给的是 1.16.0；静默安装 /S 也建桌面快捷方式 | 成立 | `check-licenses.mjs` 分别登记 mac 1.17.0 / Windows 1.16.0（vcpkg spdx 版本不符时 CI 失败，提示改登记）；NSIS `installerHooks`（`src-tauri/windows/hooks.nsh`）：/S 安装默认不新建桌面快捷方式（`/DESKTOP` 可要），覆盖安装保留原有的；package-check 核对 |
 
 ## 19. 预览版发布：与 Electron 版并存（2026-12-03）
 
@@ -1078,10 +1086,10 @@ M3 完成后的代码审查列出 14 条（含 1 blocker、6 major），逐条�
 | Windows 安装 | `%LOCALAPPDATA%\Programs\ppdesk`，`HKCU\…\Uninstall\{GUID}` | `%LOCALAPPDATA%\PP远程 Rust预览版`，`HKCU\…\Uninstall\PP远程 Rust预览版`、`HKCU\Software\prompt2app\PP远程 Rust预览版` | Tauri NSIS 模板（currentUser） |
 | 开机自启 | Login Items / Run | **未实现**（`launchAtLogin` 只记设置），默认关 | — |
 | URL scheme / 计划任务 | 无 | 无 | — |
-| 界面显示的版本 | `0.1.9` | `0.2.0 Rust预览版`（也上报信令 `register.version`，≤ 32 字符） | `brand::display_version` |
+| 界面显示的版本 | `0.1.9` | `0.2.1 Rust预览版`（也上报信令 `register.version`，≤ 32 字符） | `brand::display_version` |
 
 托盘提示、主窗口 / 悬浮条标题、mac 应用菜单（关于 / 隐藏 / 退出）都用 productName；Info.plist 的权限用途说明以「PP远程 Rust预览版」开头，系统授权弹窗里能分清两个版本。
-界面（`ui/`，从 Electron 同步的生成物）里的「PP远程」文案不改。环境变量 `PPDESK_SERVER` / `PPDESK_USER_DATA` 与 Electron 版同名（只在显式设置时生效）。
+界面（`ui/`，从 Electron 同步的生成物）里的「PP远程」文案大多不改；查看窗口标题、mac 授权提示用壳注入的 `__PPDESK_BOOT__.appName`（0.2.1 起，§18.17 #22）。环境变量 `PPDESK_SERVER` / `PPDESK_USER_DATA` 与 Electron 版同名（只在显式设置时生效）。
 
 ### 19.2 打包与发布（`.github/workflows/release-rs.yml`）
 

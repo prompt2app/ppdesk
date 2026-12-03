@@ -156,6 +156,8 @@
 
   if (!window.ppdesk) window.ppdesk = createMock();
   const api = window.ppdesk;
+  // 系统设置里显示的应用名（Rust 预览版为「PP远程 Rust预览版」，与 Electron 版的「PP远程」是两个条目）
+  const APP_NAME = (api && api.appName) || 'PP远程';
   const QS = new URLSearchParams(location.search);
 
   /* ======================= 工具函数 ======================= */
@@ -396,6 +398,11 @@
     if (prev && prev.allowRemote !== s.allowRemote && s.allowRemote) checkPerms();
   }
 
+  // 壳发来的提示（Rust 版：查看窗口断开后回到主界面时「已断开与设备 … 的远程控制」）
+  if (api && typeof api.onToast === 'function') {
+    api.onToast((m) => { if (m && m.text) toast(String(m.text).slice(0, 200), m.type === 'error' ? 'err' : 'info'); });
+  }
+
   function trackSessions(prev, s) {
     const list = Array.isArray(s.activeSessions) ? s.activeSessions : [];
     const ids = new Set(list.map((x) => x.connId));
@@ -505,7 +512,7 @@
     const parts = [];
     if (noScreen) parts.push('「屏幕录制」权限（伙伴才能看到本机画面）');
     if (noAccess) parts.push('「辅助功能」权限（伙伴才能操作鼠标键盘）');
-    $('#perm-banner-desc').textContent = '请在系统设置中为PP远程开启' + parts.join('和') + '，授权后可能需要重启应用。';
+    $('#perm-banner-desc').textContent = '请在系统设置中为「' + APP_NAME + '」开启' + parts.join('和') + '，授权后可能需要重启应用。';
   }
 
   /* ---------- 最近连接 ---------- */
@@ -743,7 +750,7 @@
 
   async function openPerm(kind) {
     if (await safe(api.openPermissionSettings(kind)) === FAIL) return;
-    toast('请在系统设置中勾选「PP远程」，完成后回到本窗口', 'info');
+    toast('请在系统设置中勾选「' + APP_NAME + '」，完成后回到本窗口', 'info');
     setTimeout(checkPerms, 1500);
   }
 

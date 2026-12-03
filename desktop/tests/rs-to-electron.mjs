@@ -286,6 +286,26 @@ async function main() {
   assert(evts.find((e) => e.t === 'kd' && e.code === 'KeyA').mapped === 'A', 'KeyA 应映射为 Key.A');
   log(`  输入事件 ${evts.length} 条，最后一次移动 → (${lastMm.px},${lastMm.py})`);
 
+  stepLog('控制端工具栏：自动收起后，鼠标停在窗口顶部（把手以外）不展开，停在中间把手上 200ms 才展开');
+  await rsWait('viewer', `document.getElementById('toolbar-wrap').classList.contains('collapsed')`, '工具栏自动收起', 10000);
+  // 模拟在远端浏览器标签栏位置（顶部、把手左边）停留：旧版顶部热区会在 150ms 后展开
+  await rsEval('viewer', `
+    var r = document.getElementById('toolbar').getBoundingClientRect();
+    var ev = { bubbles: true, clientX: r.left + 40, clientY: 2 };
+    window.dispatchEvent(new MouseEvent('mousemove', ev));
+    document.getElementById('video').dispatchEvent(new MouseEvent('mousemove', ev));
+    return true;`);
+  await sleep(600);
+  assert(await rsEval('viewer', `return document.getElementById('toolbar-wrap').classList.contains('collapsed');`), '鼠标停在顶部把手以外，工具栏不应展开');
+  // 快速划过把手（< 200ms）不展开；停住才展开
+  await rsEval('viewer', `var h = document.getElementById('toolbar-handle');
+    h.dispatchEvent(new MouseEvent('mouseenter')); setTimeout(function () { h.dispatchEvent(new MouseEvent('mouseleave')); }, 50); return true;`);
+  await sleep(400);
+  assert(await rsEval('viewer', `return document.getElementById('toolbar-wrap').classList.contains('collapsed');`), '快速划过把手不应展开');
+  await rsEval('viewer', `document.getElementById('toolbar-handle').dispatchEvent(new MouseEvent('mouseenter')); return true;`);
+  await rsWait('viewer', `!document.getElementById('toolbar-wrap').classList.contains('collapsed')`, '停在把手上后工具栏展开', 3000);
+  await rsEval('viewer', `document.getElementById('toolbar-handle').dispatchEvent(new MouseEvent('mouseleave')); document.getElementById('toolbar').dispatchEvent(new MouseEvent('mouseleave')); return true;`);
+
   stepLog('剪贴板同步：Rust 控制端 → Electron 被控端（Rust 侧打桩）');
   const clipB = 'rs 控制端剪贴板 ' + crypto.randomBytes(4).toString('hex');
   fs.writeFileSync(path.join(RS_E2E, 'clipboard.txt'), clipB);
@@ -335,6 +355,7 @@ async function main() {
       return /窗口不存在/.test(e.message);
     }
   }, 'Rust 控制端窗口关闭', 10000);
+  await waitFor(() => /回到主界面：已断开与设备/.test(fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8')), '回到主界面并提示「已断开与设备 … 的远程控制」', 5000);
   assert(readLines(path.join(EL_DATA, 'input-log.jsonl')).some((e) => e.t === 'release-all'), '会话结束被控端应 release-all');
 
   stepLog('Rust 控制端的历史设备记下了对方');
@@ -358,12 +379,20 @@ async function main() {
   await rsWait('viewer', `document.getElementById('video').videoWidth > 0`, '重新连接后收到画面', 30000);
   await waitFor(() => hostWindows(A).length === 1, 'Electron 被控端只有 1 个 host 窗口', 5000);
 
-  stepLog('被控端在悬浮条上点「断开」：Rust 控制端显示「对方已结束远程控制」');
+  stepLog('被控端在悬浮条上点「断开」：Rust 控制端关窗回到主界面，提示「…已结束远程控制」（与自己点断开一致）');
   const ov = await waitFor(() => A.app.windows().find((p) => p.url().includes('/renderer/overlay/')), 'Electron 悬浮条', 10000);
   // 只要按钮在 DOM 里就用脚本点：CI 的 macOS 虚拟机上悬浮条窗口偶尔还没显示出来（不可见），page.click 会等满 30 秒（之前偶发失败）
   await ov.waitForSelector('#disconnect', { state: 'attached' });
   await ov.evaluate(() => document.getElementById('disconnect').click());
-  await rsWait('viewer', `/对方已结束远程控制/.test(document.getElementById('card-ended').textContent || '')`, '控制端显示「对方已结束远程控制」', 10000);
+  await waitFor(() => /回到主界面：设备 .*已结束远程控制/.test(fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8')), '回到主界面并提示「设备 … 已结束远程控制」', 10000);
+  await waitFor(async () => {
+    try {
+      await rsEval('viewer', 'return 1;', 2000);
+      return false;
+    } catch (e) {
+      return /窗口不存在/.test(e.message);
+    }
+  }, '控制端窗口已关闭', 10000);
   await waitFor(() => (rustState().activeSessions || []).length === 0, 'Rust 控制端没有活动会话', 5000);
 
   stepLog('页面不能导航到外部网址、不能 window.open（与 Electron 版 setupSecurity 相同）');

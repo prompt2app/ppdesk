@@ -8,8 +8,11 @@
 //     静默安装到临时目录（/S /D=）→ 核对 PPDeskRS.exe、THIRD_PARTY_NOTICES.txt、LICENSE、卸载项（HKCU …\Uninstall\PP远程 Rust预览版）、
 //     快捷方式名；--launch 同上（配置目录 %APPDATA%\dev.prompt2app.ppdesk.rs）；最后静默卸载，核对卸载项与程序文件都已删除。
 //     不碰已安装的 Electron 版（它的安装目录、卸载项、%APPDATA%\PP远程 只读不写）。
+//   静态：node desktop/tests/package-check.mjs --static（只查 tauri.conf、图标与 Electron 版不同且是橙色「RS」版、界面里的应用名）
 // 退出码 0 = 全部通过。结果追加到 $GITHUB_STEP_SUMMARY（若有）。
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -66,6 +69,74 @@ function mtime(p) {
 }
 
 check(PRODUCT !== EL.productName && ID !== EL.appId && BIN !== EL.productName, `tauri.conf.json：${PRODUCT} / ${ID} / ${BIN} 与 Electron 版 ${EL.productName} / ${EL.appId} 都不同`);
+
+// ---------------------------------------------------------------- 图标与界面里的应用名（与 Electron 版区分）
+const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+
+/** 解 8 位 RGBA 非交错 PNG（tauri icon 的输出就是这种），返回 {w, h, px} */
+function decodePng(buf) {
+  let off = 8;
+  let w = 0, h = 0, depth = 0, ctype = 0;
+  const idat = [];
+  while (off < buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('latin1', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') { w = data.readUInt32BE(0); h = data.readUInt32BE(4); depth = data[8]; ctype = data[9]; }
+    if (type === 'IDAT') idat.push(data);
+    off += 12 + len;
+  }
+  if (depth !== 8 || ctype !== 6) throw new Error(`只支持 8 位 RGBA PNG（depth ${depth} type ${ctype}）`);
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = w * 4;
+  const px = Buffer.alloc(h * stride);
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)];
+    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    for (let x = 0; x < stride; x++) {
+      const a = x >= 4 ? px[y * stride + x - 4] : 0;
+      const b = y > 0 ? px[(y - 1) * stride + x] : 0;
+      const c = x >= 4 && y > 0 ? px[(y - 1) * stride + x - 4] : 0;
+      let v = line[x];
+      if (f === 1) v += a;
+      else if (f === 2) v += b;
+      else if (f === 3) v += (a + b) >> 1;
+      else if (f === 4) { const p = a + b - c; const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+      px[y * stride + x] = v & 255;
+    }
+  }
+  return { w, h, px };
+}
+/** 橙色像素（Rust 预览版的主色）占比 */
+function orangeRatio(file) {
+  const { w, h, px } = decodePng(fs.readFileSync(file));
+  let n = 0, all = 0;
+  for (let i = 0; i < w * h; i++) {
+    const [r, g, b, a] = [px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]];
+    if (a < 128) continue;
+    all++;
+    if (r > 200 && g > 60 && g < 170 && b < 90) n++;
+  }
+  return all ? n / all : 0;
+}
+
+function checkBranding() {
+  const ICONS = path.join(DESKTOP, 'src-tauri', 'icons');
+  const EL_BUILD = path.join(DESKTOP, '..', 'build');
+  const elIcons = fs.readdirSync(EL_BUILD).filter((f) => /\.(png|icns|ico)$/.test(f)).map((f) => sha(path.join(EL_BUILD, f)));
+  const mine = ['icon.png', '32x32.png', '128x128.png', '128x128@2x.png', 'icon.icns', 'icon.ico'];
+  check(mine.every((f) => fs.existsSync(path.join(ICONS, f)) && !elIcons.includes(sha(path.join(ICONS, f)))), `Rust 预览版图标（${mine.join(' / ')}）与 Electron 版 build/ 下的图标都不同`);
+  for (const f of ['32x32.png', '128x128.png']) {
+    const r = orangeRatio(path.join(ICONS, f));
+    check(r > 0.08, `${f} 是橙色「RS」版（橙色像素 ${(r * 100).toFixed(0)}%）`);
+  }
+  check(orangeRatio(path.join(EL_BUILD, 'icon.png')) < 0.02, 'Electron 版图标不是橙色（两者一眼能区分）');
+  const ui = (f) => fs.readFileSync(path.join(DESKTOP, 'ui', f), 'utf8');
+  check(/ED\.appName/.test(ui('viewer/viewer.js')) && /appName: boot\.appName/.test(ui('bridge/ppdesk-bridge.js')), '查看窗口标题用壳提供的应用名（Rust 预览版显示「' + PRODUCT + '」）');
+  check(!/为PP远程开启|勾选「PP远程」/.test(ui('app/app.js')) && /APP_NAME/.test(ui('app/app.js')), 'mac 授权提示里的应用名用壳提供的名字');
+  check(/"appName": crate::brand::PRODUCT_NAME/.test(fs.readFileSync(path.join(DESKTOP, 'src-tauri', 'src', 'ui.rs'), 'utf8')), '壳把 brand::PRODUCT_NAME 注入页面（__PPDESK_BOOT__.appName）');
+}
+checkBranding();
 
 function checkNotices(dir) {
   const notices = readOr(path.join(dir, 'THIRD_PARTY_NOTICES.txt'));
@@ -126,6 +197,8 @@ async function checkDmg(dmg) {
     const pl = (k) => sh('plutil', ['-extract', k, 'raw', '-o', '-', plist]).stdout.trim();
     check(pl('CFBundleIdentifier') === ID && ID !== EL.appId, `CFBundleIdentifier = ${pl('CFBundleIdentifier')}（Electron 版 ${EL.appId}）`);
     check(pl('CFBundleName') === PRODUCT && pl('CFBundleName') !== EL.productName, `CFBundleName = ${pl('CFBundleName')}`);
+    const icns = path.join(app, 'Contents', 'Resources', pl('CFBundleIconFile').replace(/(\.icns)?$/, '.icns'));
+    check(fs.existsSync(icns) && sha(icns) === sha(path.join(DESKTOP, 'src-tauri', 'icons', 'icon.icns')), `App 图标是 Rust 预览版的橙色「RS」图标（${path.basename(icns)}）`);
     check(pl('CFBundleExecutable') === BIN, `CFBundleExecutable = ${pl('CFBundleExecutable')}`);
     check(pl('CFBundleShortVersionString') === VERSION, `版本 ${pl('CFBundleShortVersionString')}`);
     check(pl('NSScreenCaptureUsageDescription').startsWith(PRODUCT), `屏幕录制用途说明：${pl('NSScreenCaptureUsageDescription')}`);
@@ -175,6 +248,8 @@ async function checkNsis(exe) {
   const sizeMb = fs.statSync(exe).size / 1048576;
   check(sizeMb < 40, `安装包体积 ${sizeMb.toFixed(1)} MB`);
   const before = uninstallEntries();
+  const deskLnk = path.join(ps(`[Environment]::GetFolderPath('Desktop')`), `${PRODUCT}.lnk`);
+  const hadDeskLnk = fs.existsSync(deskLnk);
   const elEntries = before.filter((e) => e.name && e.name.startsWith(EL.productName) && !e.name.includes('Rust'));
   const inst = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-nsis-'));
   const target = path.join(inst, PRODUCT);
@@ -194,6 +269,7 @@ async function checkNsis(exe) {
   const lnk = ps(`@(Get-ChildItem ([Environment]::GetFolderPath('Programs')), ([Environment]::GetFolderPath('Desktop')) -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ? { $_.Name -like '*Rust*' } | % { $_.FullName }) -join ';'`);
   console.log(`  快捷方式：${lnk || '（无）'}`);
   check(!lnk || lnk.split(';').every((f) => path.basename(f) === `${PRODUCT}.lnk`), '快捷方式名不与 Electron 版的「PP远程.lnk」相同');
+  check(hadDeskLnk || !fs.existsSync(deskLnk), `静默安装（/S）没有新建桌面快捷方式${hadDeskLnk ? '（本来就有，保留）' : ''}（installerHooks：windows/hooks.nsh）`);
   if (LAUNCH) await launchOnce(exePath, process.env.APPDATA);
   // 静默卸载（卸载程序把自己复制到临时目录后异步执行）
   const un = path.join(target, 'uninstall.exe');
@@ -209,9 +285,9 @@ async function checkNsis(exe) {
 async function main() {
   if (opt('--dmg')) await checkDmg(path.resolve(opt('--dmg')));
   else if (opt('--nsis')) await checkNsis(path.resolve(opt('--nsis')));
-  else throw new Error('用法：--dmg <文件> [--arch arm64|x64] [--launch] | --nsis <文件> [--launch]');
+  else if (!args.includes('--static')) throw new Error('用法：--dmg <文件> [--arch arm64|x64] [--launch] | --nsis <文件> [--launch] | --static（只查配置、图标、界面应用名）');
   const bad = results.filter(([ok]) => !ok);
-  const summary = `### 安装包检查 ${path.basename(opt('--dmg') || opt('--nsis'))}：${results.length - bad.length}/${results.length} 通过\n\n` +
+  const summary = `### 安装包检查 ${path.basename(opt('--dmg') || opt('--nsis') || 'static')}：${results.length - bad.length}/${results.length} 通过\n\n` +
     results.map(([ok, m]) => `- ${ok ? '✓' : '✗'} ${m}`).join('\n') + '\n';
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
   console.log(bad.length ? `失败 ${bad.length} 项` : '全部通过');

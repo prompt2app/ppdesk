@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod annexb;
+pub mod capture_policy;
 pub mod cursor;
 pub mod fake;
 pub mod nv12;
@@ -85,6 +86,10 @@ pub trait CaptureStream: Send + Sync {
     /// 抓屏线程 / 回调出错（panic）时返回原因，会话应以 `capture-failed` 结束
     fn failed(&self) -> Option<String> {
         None
+    }
+    /// 当前抓屏路径（日志 / 控制端统计用），如 "DXGI"、"GDI"、"SCK"
+    fn path(&self) -> String {
+        String::new()
     }
 }
 

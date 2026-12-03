@@ -47,7 +47,25 @@ fn main() {
     println!("编码器 {}", enc.name());
     let t0 = Instant::now();
     let mut n = 0;
+    let mut last_path = String::new();
+    let mut last_report = Instant::now();
+    let mut last_count = 0u64;
     while t0.elapsed() < Duration::from_secs(secs) {
+        // 每秒打印一次抓屏路径（Windows：DXGI / GDI(等DXGI) / GDI…）与这一秒的抓屏帧数
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            let c = *frames.lock().unwrap();
+            let p = cap.path();
+            println!(
+                "  {:.0}s 抓屏路径 {}{}，{} 帧/秒",
+                t0.elapsed().as_secs_f64(),
+                p,
+                if p != last_path { "（变化）" } else { "" },
+                c - last_count
+            );
+            last_path = p;
+            last_count = c;
+            last_report = Instant::now();
+        }
         let f = latest.lock().unwrap().take();
         if let Some(f) = f {
             enc.encode(&f, n == 0).unwrap();

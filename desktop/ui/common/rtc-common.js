@@ -873,6 +873,22 @@
       '可能是代理软件（TUN 模式）或防火墙拦截了局域网连接');
   }
 
+  /**
+   * mac 上「同一局域网却走了中转」：最常见的原因是 macOS 的「本地网络」权限被关（重装 / 更新后系统重新询问时点了不允许），
+   * 只在工具栏小字提示用户注意不到。返回要弹的提示框内容（标题、正文），不该弹时返回 null。
+   */
+  function localNetworkPrompt(path, platform, appName) {
+    if (!path || !path.lanHint || platform !== 'mac') return null;
+    var name = appName || 'PP远程';
+    return {
+      title: '局域网直连失败，已改走中转',
+      message: '你和对方在同一局域网，但本次连接走了中转服务器（延迟更高、画质受限）。\n\n' +
+        '最常见的原因是 macOS 没有给「' + name + '」本地网络权限（重装或更新后系统会重新询问，点过「不允许」就会一直走中转）。\n\n' +
+        '请在「系统设置 › 隐私与安全性 › 本地网络」里打开「' + name + '」，然后断开重新连接。' +
+        (path.proxy ? '\n\n如果已经打开，可能是代理软件的 TUN / 增强模式（如 Clash）接管了局域网流量。' : '')
+    };
+  }
+
   var api = Object.freeze({
     mapToVideo: mapToVideo,
     videoToElement: videoToElement,
@@ -918,6 +934,7 @@
     selectedKey: selectedKey,
     lanHintDetail: lanHintDetail,
     lanHintShort: lanHintShort,
+    localNetworkPrompt: localNetworkPrompt,
     ABR: ABR,
     computeLossRate: computeLossRate,
     createAbrState: createAbrState,

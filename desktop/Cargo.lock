@@ -3218,15 +3218,17 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "ppdesk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arboard",
  "dirs 6.0.0",
  "log",
  "ppdesk-core",
  "ppdesk-host",
+ "ppdesk-input",
  "ppdesk-rtc",
  "ppdesk-viewer",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
@@ -3238,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-auth"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -3252,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "log",
  "ppdesk-auth",
@@ -3264,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3282,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-input"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "log",
  "serde_json",
@@ -3291,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-media"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "log",
  "objc2",
@@ -3307,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-rtc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ppdesk-auth",
  "rtc",
@@ -3317,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-signal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "log",
@@ -3330,7 +3332,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-viewer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "block2",

@@ -156,6 +156,9 @@ struct Session {
     closing: bool,
     next_ping: Option<Instant>,
     next_abr: Option<Instant>,
+    /// 每 [`VSTAT_INTERVAL`] 记一行被控端视频统计（抓屏路径、抓屏 / 编码帧率），并经 ctrl 的 host-stats 发给控制端
+    next_vstat: Option<Instant>,
+    vstat_prev: Option<(Instant, u64, u64, u64)>,
     pli_task: bool,
     got_pong: bool,
     started: Instant,
@@ -349,6 +352,8 @@ impl Session {
             closing: false,
             next_ping: None,
             next_abr: None,
+            next_vstat: None,
+            vstat_prev: None,
             pli_task: false,
             got_pong: false,
             started: Instant::now(),
@@ -543,6 +548,10 @@ impl Session {
             self.next_abr = Some(now + Duration::from_millis(abr::INTERVAL_MS));
             self.abr_tick().await;
         }
+        if self.next_vstat.is_some_and(|t| now >= t) {
+            self.next_vstat = Some(now + VSTAT_INTERVAL);
+            self.vstat_tick(now).await;
+        }
     }
 
     // ------------------------------------------------------------ 视频
@@ -582,6 +591,37 @@ impl Session {
         } else {
             log::info!("[host] 画质 {} 码率 {}", q.level, abr::format_bitrate(self.abr.bitrate));
         }
+    }
+
+    fn vstat_sample(&self, now: Instant) -> (Instant, u64, u64, u64) {
+        let st = self.video.stats();
+        (now, st.frames_captured, st.frames_encoded, self.send.sent_frames.load(Ordering::Relaxed))
+    }
+
+    /// 被控端视频统计：日志一行 + ctrl host-stats（控制端写进它的 [视频] 日志；Electron 版控制端忽略未知消息）
+    async fn vstat_tick(&mut self, now: Instant) {
+        let cur = self.vstat_sample(now);
+        let Some(prev) = self.vstat_prev.replace(cur) else { return };
+        let st = self.video.stats();
+        let r = vstat_rates(prev, cur);
+        log::info!(
+            "[host] 视频 抓屏 {} {:.1}fps 编码 {:.1}fps（含静止补帧）发送 {:.1}fps 目标码率 {} 编码器 {} {}",
+            st.capture_path,
+            r.0,
+            r.1,
+            r.2,
+            abr::format_bitrate(self.abr.bitrate),
+            st.encoder,
+            self.cfg.conn_id
+        );
+        self.send_ctrl(&json!({
+            "t": "host-stats",
+            "cap": st.capture_path,
+            "capFps": (r.0 * 10.0).round() / 10.0,
+            "encFps": (r.1 * 10.0).round() / 10.0,
+            "encoder": st.encoder,
+        }))
+        .await;
     }
 
     async fn send_abr(&mut self, loss: Option<f64>, rtt: Option<u64>) {
@@ -795,6 +835,10 @@ impl Session {
         let now = Instant::now();
         self.next_ping = Some(now + PING_INTERVAL);
         self.next_abr = Some(now + Duration::from_millis(abr::INTERVAL_MS));
+        if self.next_vstat.is_none() {
+            self.next_vstat = Some(now + VSTAT_INTERVAL);
+            self.vstat_prev = Some(self.vstat_sample(now));
+        }
         // 剪贴板：先记下当前内容作为初值（不同步给对方），之后每秒检查变化
         if self.clip.next_poll.is_none() {
             self.read_clipboard(true);
@@ -952,6 +996,19 @@ fn accept_move_seq(seq: &mut f64, msg: &Value) -> bool {
     true
 }
 
+/// 被控端视频统计的间隔（与控制端 [视频] 日志一致）
+pub const VSTAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 两次采样 (时刻, 抓屏帧数, 编码帧数, 发送帧数) → (抓屏, 编码, 发送) 帧率
+pub fn vstat_rates(prev: (Instant, u64, u64, u64), cur: (Instant, u64, u64, u64)) -> (f64, f64, f64) {
+    let secs = cur.0.saturating_duration_since(prev.0).as_secs_f64();
+    if secs <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let r = |a: u64, b: u64| b.saturating_sub(a) as f64 / secs;
+    (r(prev.1, cur.1), r(prev.2, cur.2), r(prev.3, cur.3))
+}
+
 /// 档位 → 抓屏参数；测试画面固定 30fps（与 Electron 版 captureStream(30) 相同）
 fn capture_params(q: &Quality, d: &DisplayInfo) -> CaptureParams {
     CaptureParams { max_width: q.max_width, fps: if d.fake { 30 } else { q.max_fps } }
@@ -986,5 +1043,14 @@ mod tests {
         assert!(accept_move_seq(&mut seq, &json!({"t": "mm", "x": 0.1, "y": 0.1})), "旧版控制端不带 q");
         assert!(accept_move_seq(&mut seq, &mm(json!("x"))), "q 不是数字时忽略");
         assert_eq!(seq, 3.0);
+    }
+
+    #[test]
+    fn vstat_rates_per_second() {
+        let t0 = Instant::now();
+        let r = vstat_rates((t0, 100, 90, 80), (t0 + VSTAT_INTERVAL, 400, 390, 380));
+        assert_eq!(r, (30.0, 30.0, 30.0));
+        assert_eq!(vstat_rates((t0, 5, 5, 5), (t0, 9, 9, 9)), (0.0, 0.0, 0.0), "零间隔不除零");
+        assert_eq!(vstat_rates((t0, 9, 9, 9), (t0 + VSTAT_INTERVAL, 5, 5, 5)).0, 0.0, "计数回退时按 0");
     }
 }

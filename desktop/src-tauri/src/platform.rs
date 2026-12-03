@@ -37,6 +37,8 @@ pub fn open_permission_settings(kind: &str) {
     {
         let pane = if kind == "accessibility" {
             "Privacy_Accessibility"
+        } else if kind == "localNetwork" {
+            "Privacy_LocalNetwork"
         } else {
             // 调用一次申请接口，让系统把本应用加入「屏幕录制」列表
             // SAFETY: 无参数系统调用

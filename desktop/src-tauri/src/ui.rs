@@ -13,13 +13,11 @@ use tauri::{AppHandle, Emitter, Manager, Webview, WebviewUrl, WebviewWindow, Web
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 pub const MAIN: &str = "main";
-pub const OVERLAY: &str = "overlay";
-const OVERLAY_W: f64 = 560.0;
-const OVERLAY_H: f64 = 48.0;
+pub use crate::overlay::OVERLAY;
 
 /// 页面脚本执行前注入：窗口类型与平台（bridge 据此组装 window.ppdesk）
-fn boot_script(kind: &str) -> String {
-    let boot = json!({"kind": kind, "platform": ppdesk_core::platform_name()});
+pub(crate) fn boot_script(kind: &str) -> String {
+    let boot = json!({"kind": kind, "platform": ppdesk_core::platform_name(), "appName": crate::brand::PRODUCT_NAME});
     format!("Object.defineProperty(window,'__PPDESK_BOOT__',{{value:Object.freeze({boot}),writable:false,configurable:false}});")
 }
 
@@ -35,7 +33,7 @@ pub fn is_app_url(url: &tauri::Url) -> bool {
 /// 所有窗口共用：WebView 数据目录放 <userData>/webview/（不和 Electron 的 Chromium 数据混在一起，Windows WebView2 用）；
 /// 与 Electron 版 setupSecurity 相同，只允许在本应用页面之间导航（含「重新连接」的自我刷新），禁止 window.open 开新窗口，
 /// 防止页面被带到外部网址后继续拿着 window.__TAURI__ 调本地命令。外部链接一律走 app_open_external（系统浏览器）。
-fn with_data_dir<'a>(
+pub(crate) fn with_data_dir<'a>(
     b: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
     app: &AppHandle,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
@@ -137,6 +135,7 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
     app.on_menu_event(|app, ev| match ev.id().as_ref() {
         "quit" | "tray-quit" => crate::quit_app(app),
         "show-main" | "tray-show" => show_main(app),
+        "tray-overlay" => app.state::<crate::overlay::OverlayMgr>().show(app),
         "tray-id" => {
             let id = app.state::<Core>().with(|a| a.sm.store.data.device_id.clone());
             if let Some(id) = id {
@@ -155,18 +154,23 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub struct TrayItems {
-    _tray: TrayIcon,
+    tray: TrayIcon,
     id: MenuItem<tauri::Wry>,
     allow: CheckMenuItem<tauri::Wry>,
+    /// 「显示提示条」：被控期间提示条被隐藏时可用
+    overlay: MenuItem<tauri::Wry>,
 }
 
 pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
     let id = MenuItem::with_id(app, "tray-id", "本机 ID：未连接", true, None::<&str>)?;
     let allow = CheckMenuItem::with_id(app, "tray-allow", "允许远程协助", true, false, None::<&str>)?;
+    let overlay = MenuItem::with_id(app, "tray-overlay", "显示提示条（远控中）", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "tray-quit", format!("退出{}", crate::brand::PRODUCT_NAME), true, None::<&str>)?;
-    let menu =
-        Menu::with_items(app, &[&show, &PredefinedMenuItem::separator(app)?, &id, &allow, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show, &overlay, &PredefinedMenuItem::separator(app)?, &id, &allow, &PredefinedMenuItem::separator(app)?, &quit],
+    )?;
     let mut b = TrayIconBuilder::with_id("main").menu(&menu).tooltip(crate::brand::PRODUCT_NAME).show_menu_on_left_click(false);
     if let Some(icon) = app.default_window_icon() {
         b = b.icon(icon.clone());
@@ -178,8 +182,23 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    app.manage(Mutex::new(TrayItems { _tray: tray, id, allow }));
+    app.manage(Mutex::new(TrayItems { tray, id, allow, overlay }));
     Ok(())
+}
+
+/// 提示条被本机用户隐藏（仍在被控）时：托盘提示「远控中」并可「显示提示条」；结束或重新显示后恢复
+pub fn set_tray_overlay_hidden(app: &AppHandle, hidden: bool) {
+    let Some(t) = app.try_state::<Mutex<TrayItems>>() else { return };
+    let t = t.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = t.overlay.set_enabled(hidden);
+    let tip = if hidden {
+        format!("{}：远控中（有人正在控制本机）", crate::brand::PRODUCT_NAME)
+    } else {
+        crate::brand::PRODUCT_NAME.to_string()
+    };
+    let _ = t.tray.set_tooltip(Some(tip));
+    #[cfg(target_os = "macos")]
+    let _ = t.tray.set_title(if hidden { Some("远控中") } else { None });
 }
 
 fn update_tray(app: &AppHandle, st: &Value) {
@@ -212,43 +231,6 @@ impl TauriUi {
             .disable_drag_drop_handler();
         if let Err(e) = with_data_dir(b, &self.app).build() {
             log::error!("[session] 创建控制端窗口失败 {e}");
-        }
-    }
-
-    fn overlay(&self, list: Vec<Value>) {
-        let existing = self.app.get_webview_window(OVERLAY);
-        if list.is_empty() {
-            if let Some(w) = existing {
-                let _ = w.destroy();
-            }
-            return;
-        }
-        if existing.is_some() {
-            let _ = self.app.emit_to(OVERLAY, "overlay:sessions", list);
-            return;
-        }
-        let mut b = WebviewWindowBuilder::new(&self.app, OVERLAY, WebviewUrl::App("overlay/overlay.html".into()))
-            .title(crate::brand::PRODUCT_NAME)
-            .inner_size(OVERLAY_W, OVERLAY_H)
-            .decorations(false)
-            .resizable(false)
-            .minimizable(false)
-            .maximizable(false)
-            .skip_taskbar(true)
-            .shadow(false)
-            .always_on_top(true)
-            .visible_on_all_workspaces(true)
-            .focused(false)
-            .initialization_script(boot_script("overlay"));
-        if let Ok(Some(m)) = self.app.primary_monitor() {
-            let wa = m.work_area();
-            let s = m.scale_factor();
-            let x = wa.position.x as f64 / s + (wa.size.width as f64 / s - OVERLAY_W) / 2.0;
-            let y = wa.position.y as f64 / s + 8.0;
-            b = b.position(x, y);
-        }
-        if let Err(e) = with_data_dir(b, &self.app).build() {
-            log::error!("[session] 创建悬浮条失败 {e}");
         }
     }
 }
@@ -317,7 +299,7 @@ impl ppdesk_core::Ui for TauriUi {
                 log::info!("[host] 停止会话 {conn_id}");
                 self.app.state::<crate::host::HostManager>().stop(&conn_id);
             }
-            Effect::Overlay(list) => self.overlay(list),
+            Effect::Overlay(list) => self.app.state::<crate::overlay::OverlayMgr>().sessions(&self.app, list),
             Effect::NativeOffer { label, conn_id, sdp, ice_servers } => {
                 self.app.state::<crate::native::NativeManager>().start(&self.app, core, label, conn_id, sdp, ice_servers);
             }
@@ -342,9 +324,7 @@ pub fn on_page_load(webview: &Webview, payload: &PageLoadPayload<'_>) {
     } else if label == OVERLAY && payload.event() == PageLoadEvent::Finished {
         let list = core.with(|a| a.sm.get_overlay_sessions());
         let _ = app.emit_to(OVERLAY, "overlay:sessions", list);
-        if let Some(w) = app.get_webview_window(OVERLAY) {
-            let _ = w.show();
-        }
+        app.state::<crate::overlay::OverlayMgr>().ready(app);
     }
 }
 
@@ -362,8 +342,12 @@ pub fn on_window_event(window: &Window, ev: &WindowEvent) {
                 if core.with(|a| a.sm.viewer_close_requested(&label)) {
                     api.prevent_close();
                 }
+            } else if label == OVERLAY {
+                // 被控期间提示条不能被 Alt+F4 / Cmd+W 关掉（会话结束时程序自己 destroy，不经过这里）
+                api.prevent_close();
             }
         }
+        WindowEvent::Moved(_) if label == OVERLAY => app.state::<crate::overlay::OverlayMgr>().moved(app),
         WindowEvent::Destroyed if label.starts_with("viewer-") => {
             let core = app.state::<Core>().inner().clone();
             core.with(|a| a.sm.viewer_window_closed(&label));

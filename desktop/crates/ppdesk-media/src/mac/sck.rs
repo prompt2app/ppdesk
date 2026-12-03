@@ -72,6 +72,10 @@ impl CaptureStream for SckStream {
         self.size
     }
 
+    fn path(&self) -> String {
+        "SCK".into()
+    }
+
     fn ended(&self) -> Option<String> {
         self.ended.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }

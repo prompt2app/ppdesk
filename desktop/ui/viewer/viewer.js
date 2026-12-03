@@ -132,7 +132,8 @@
   }
 
   function updateTitle(prefix) {
-    var t = (prefix ? prefix + ' - ' : '') + peerLabel() + ' - PP远程';
+    // 应用名由壳提供（Rust 预览版为「PP远程 Rust预览版」，窗口标题与 Electron 版区分开）
+    var t = (prefix ? prefix + ' - ' : '') + peerLabel() + ' - ' + ((ED && ED.appName) || 'PP远程');
     try { ED.setTitle(t); } catch (e) { /* ignore */ }
     document.title = t;
   }
@@ -218,6 +219,10 @@
     $('btn-reconnect').style.display = info.retry ? '' : 'none';
     updateTitle(wasStreaming ? '已断开' : info.title);
     if (st.fullscreen) setFullScreen(false);
+    // Rust 版：对方正常结束时关窗回到主界面（主界面提示「对方已结束远程控制」），与自己点「断开」的行为一致
+    if (opts.fromPeer && normalEnd && ED.backToMainOnEnd) {
+      try { ED.close(String(reason)); } catch (e) { /* ignore */ }
+    }
   }
 
   function teardown() {
@@ -555,6 +560,8 @@
         case 'clip': onRemoteClip(msg.text); break;
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
+        // Rust 被控端每 10 秒发一次：抓屏路径（DXGI / GDI…）与抓屏、编码帧率，写进下一行 [视频] 日志方便排查帧率低
+        case 'host-stats': st.hostStats = msg; break;
         case 'cur': onRemoteCursor(msg); break;
         case 'cur-caps': onCursorCaps(msg); break;
         case 'res-list': onResList(msg); break;
@@ -585,7 +592,9 @@
       var prev = st.vlog;
       st.vlog = { stats: cur, cursor: st.curCount };
       if (baseline === true || !prev || !prev.stats.has) return;
-      vlog('[视频]', R.formatVideoLog(prev.stats, cur, 'inbound', { cursor: st.curCount - prev.cursor }), '画质', st.quality);
+      var hs = st.hostStats;
+      var hostPart = hs ? '被控端 抓屏 ' + String(hs.cap || '?') + ' ' + hs.capFps + 'fps 编码 ' + hs.encFps + 'fps ' + String(hs.encoder || '') : '';
+      vlog('[视频]', R.formatVideoLog(prev.stats, cur, 'inbound', { cursor: st.curCount - prev.cursor }), '画质', st.quality, hostPart);
     }).catch(function () { /* ignore */ });
   }
 
@@ -902,6 +911,11 @@
       iceDiag.lanHintShown = true;
       toast(R.lanHintShort(s.path, R.detectPlatform()), 12000);
       vlog('[ICE] 同一局域网却走了中转', R.formatIceSummary(s.ice));
+      // mac：弹明显的提示框，带按钮直接打开「系统设置 › 隐私与安全性 › 本地网络」（Rust 版提供；Electron 版只有上面的小字提示）
+      var lp = R.localNetworkPrompt(s.path, R.detectPlatform(), ED.appName);
+      if (lp && typeof ED.promptLocalNetwork === 'function') {
+        try { ED.promptLocalNetwork(lp.title, lp.message); } catch (e) { console.error(e); }
+      }
     }
   }
 
@@ -1390,13 +1404,12 @@
   toolbar.addEventListener('mousedown', function (e) { e.preventDefault(); });
 
   // ---------------------------------------------------------------- 工具栏自动收起
-  // 出画面约 3 秒后自动收起成顶部小把手；鼠标移到窗口最顶部几像素（工具栏左右范围内）或悬停把手时展开，
+  // 出画面约 3 秒后自动收起成顶部中间的小把手；只有鼠标在把手上停一下（或点它）才展开——
+  // 不再用「窗口顶部一整条」做热区，免得操作远端顶部（标签页、地址栏、菜单栏）时工具栏老是弹出来挡住（与 Electron 版 d5b7065 相同）。
   // 离开工具栏 1.5 秒后再收起；下拉菜单打开期间不收起；「固定工具栏」后不自动收起（记在 localStorage）。
-  // 热区只看 mousemove 的坐标，不拦截事件，顶部的鼠标移动照常发给远端。
   var TB_FIRST_HIDE_MS = 3000;
   var TB_LEAVE_HIDE_MS = 1500;
-  var TB_HOTZONE_PX = 6;
-  var TB_HOTZONE_DWELL_MS = 150; // 鼠标只是快速划过顶部（比如去点远端的菜单栏）不展开
+  var TB_HANDLE_DWELL_MS = 200; // 鼠标只是快速划过把手不展开
   var TB_PIN_KEY = 'ppdesk.viewer.toolbarPinned';
   var tbHover = false;
   var tbPinned = false;
@@ -1450,10 +1463,16 @@
     $(id).addEventListener('mouseenter', function () {
       tbHover = true;
       clearTimer('tbHide');
-      if (id === 'toolbar-handle') tbShow();
+      if (id === 'toolbar-handle') {
+        setTimer('tbHotzone', function () {
+          if (st.phase !== 'streaming' || !tbCollapsed()) return;
+          tbShow();
+        }, TB_HANDLE_DWELL_MS);
+      }
     });
     $(id).addEventListener('mouseleave', function () {
       tbHover = false;
+      if (id === 'toolbar-handle') clearTimer('tbHotzone');
       tbScheduleHide();
     });
   });
@@ -1462,24 +1481,6 @@
     if (tbHover) { tbHover = false; tbScheduleHide(); }
   });
 
-  /** 收起状态下，鼠标停在窗口最顶部几像素（工具栏左右范围内）→ 展开 */
-  function tbCheckHotzone(e) {
-    if (st.phase !== 'streaming' || !tbCollapsed()) return;
-    var inZone = e.clientY >= 0 && e.clientY <= TB_HOTZONE_PX;
-    if (inZone) {
-      var r = $('toolbar').getBoundingClientRect();
-      var slack = 40;
-      inZone = e.clientX >= r.left - slack && e.clientX <= r.right + slack;
-    }
-    if (!inZone) { clearTimer('tbHotzone'); return; }
-    if (st.timers.tbHotzone) return;
-    setTimer('tbHotzone', function () {
-      if (st.phase !== 'streaming' || !tbCollapsed()) return;
-      tbShow();
-      tbScheduleHide(); // 鼠标没移进工具栏，1.5 秒后再收起
-    }, TB_HOTZONE_DWELL_MS);
-  }
-  window.addEventListener('mousemove', tbCheckHotzone, true);
 
   toolbar.addEventListener('click', function (e) {
     var menuBtn = e.target.closest('[data-menu]');

@@ -32,7 +32,9 @@ const OWN = 'AGPL-3.0-only';
 export const NATIVE = [
   {
     name: 'libvpx',
+    // mac：build-libvpx.sh 固定的版本；Windows：vcpkg 端口给的版本（端口没锁版本，CI 用 spdx 核对，变了要改这里）
     version: '1.17.0',
+    winVersion: '1.16.0',
     license: 'BSD-3-Clause',
     use: 'VP8 解码（原生控制端看 Electron 被控端的画面），只编 VP8 解码器、静态链接',
     source: 'https://github.com/webmproject/libvpx（mac：scripts/build-libvpx.sh 固定版本 + sha256；Windows：vcpkg libvpx:x64-windows-static-md）',
@@ -63,6 +65,8 @@ function checkNativeDir(dir, bad) {
     console.log(`vcpkg libvpx：版本 ${pkg.versionInfo}，许可 ${lic}`);
     if (!lic || !allowed(lic)) bad.push(`vcpkg 的 libvpx 许可变成了 ${lic}`);
     if (!/^1\./.test(String(pkg.versionInfo))) bad.push(`vcpkg 的 libvpx 版本 ${pkg.versionInfo} 不是 1.x（结构体布局按 1.x 手写，需核对 vpx.rs 的 ABI 版本）`);
+    const want = NATIVE.find((n) => n.name === 'libvpx').winVersion;
+    if (String(pkg.versionInfo) !== want) bad.push(`vcpkg 的 libvpx 版本 ${pkg.versionInfo} 与第三方声明登记的 Windows 版本 ${want} 不同：请改 check-licenses.mjs 的 winVersion 并重新生成 THIRD_PARTY_NOTICES.txt`);
     return;
   }
   const lic = path.join(dir, 'LICENSE');
@@ -89,7 +93,8 @@ function buildNotices(meta, members) {
     '',
   ];
   for (const n of NATIVE) {
-    out.push(`--- ${n.name} ${n.version}（${n.license}）`, `用途：${n.use}`, `来源：${n.source}`, '');
+    const ver = n.winVersion && n.winVersion !== n.version ? `${n.version}（macOS）/ ${n.winVersion}（Windows）` : n.version;
+    out.push(`--- ${n.name} ${ver}（${n.license}）`, `用途：${n.use}`, `来源：${n.source}`, '');
     for (const f of n.files) out.push(`[${path.basename(f)}]`, fs.readFileSync(path.join(DESKTOP, f), 'utf8').replace(/\r\n/g, '\n').trim(), '');
   }
   out.push('=== Rust 依赖（cargo，全部平台）===', '');

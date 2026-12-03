@@ -76,6 +76,8 @@ pub struct VideoStats {
     pub frames_captured: u64,
     pub keyframes: u64,
     pub encoder: String,
+    /// 当前抓屏路径（DXGI / GDI / SCK…），见 [`ppdesk_media::CaptureStream::path`]
+    pub capture_path: String,
 }
 
 impl VideoPipeline {
@@ -168,6 +170,7 @@ impl VideoPipeline {
             frames_captured: s.frames_captured.load(Ordering::Relaxed),
             keyframes: s.keyframes.load(Ordering::Relaxed),
             encoder: s.encoder_name.lock().map(|n| n.clone()).unwrap_or_default(),
+            capture_path: self.capture.as_ref().map(|c| c.path()).unwrap_or_default(),
         }
     }
 

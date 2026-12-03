@@ -436,8 +436,10 @@
   if (kind === 'app') {
     api = {
       platform: platform,
+      appName: boot.appName || 'PP远程',
       getState: function () { return call('app_get_state'); },
       onState: function (cb) { return subscribe('app:state', cb); },
+      onToast: function (cb) { return subscribe('app:toast', cb); },
       setAllowRemote: function (v) { return call('app_set_allow_remote', { v: v }); },
       setVerifyMode: function (mode) { return call('app_set_verify_mode', { v: mode }); },
       refreshTempCode: function () { return call('app_refresh_temp_code'); },
@@ -458,6 +460,9 @@
     var nativeShim = createNativeShim();
     api = {
       platform: platform,
+      appName: boot.appName || 'PP远程',
+      // mac 同一局域网却走了中转：系统提示框 +「打开系统设置」按钮（本地网络权限），每次运行只弹一次
+      promptLocalNetwork: function (title, message) { fire('viewer_local_network_prompt', { v: { title: String(title), message: String(message) } }); },
       getSession: function () { return call('viewer_get_session'); },
       submitCode: function (code) { fire('viewer_submit_code', { v: code }); },
       sendSignal: function (data) {
@@ -473,6 +478,8 @@
         }, function () { fire('session_subscribe'); });
       },
       close: function (reason) { fire('viewer_close', { v: typeof reason === 'string' ? reason : 'closed' }); },
+      // 对方正常结束（对方断开）时也关窗回到主界面并提示（与自己点「断开」一致）；出错结束仍留在「已断开」页（有原因和「重新连接」）
+      backToMainOnEnd: true,
       ended: function (reason) { fire('viewer_ended', { v: typeof reason === 'string' ? reason : 'closed' }); },
       setCaptureKeys: function (v) { fire('viewer_set_capture_keys', { v: !!v }); },
       setTitle: function (title) { fire('viewer_set_title', { v: String(title) }); },
@@ -489,10 +496,30 @@
       getPathForFile: function () { return ''; },
     };
   } else if (kind === 'overlay') {
+    // 形态 / 位置由 Rust 管（desktop/src-tauri/src/overlay.rs）：展开前发 overlay:prepare（排版方向、能否隐藏），
+    // 页面排好后量出完整条宽度报回去；会话变化后也重新量。小标签半透明用 body.dim
+    var reportWidth = function () {
+      setTimeout(function () {
+        try {
+          if (typeof window.__ppOverlayMeasure === 'function') fire('overlay_width', { v: window.__ppOverlayMeasure() });
+        } catch (e) { console.error('[overlay] measure', e); }
+      }, 0);
+    };
+    subscribe('overlay:prepare', function (o) {
+      try {
+        if (typeof window.__ppOverlayPrepare === 'function') fire('overlay_width', { v: window.__ppOverlayPrepare(o || {}) });
+      } catch (e) { console.error('[overlay] prepare', e); }
+    });
+    subscribe('overlay:notice', function (o) {
+      if (o && typeof window.__ppOverlayNotice === 'function') window.__ppOverlayNotice(o.msg, o.ms);
+    });
+    subscribe('overlay:dim', function (on) { document.body && document.body.classList.toggle('dim', !!on); });
     api = {
-      onSessions: function (cb) { return subscribe('overlay:sessions', cb); },
-      getSessions: function () { return call('overlay_get_sessions'); },
+      platform: platform,
+      onSessions: function (cb) { return subscribe('overlay:sessions', function (list) { cb(list); reportWidth(); }); },
+      getSessions: function () { return call('overlay_get_sessions').then(function (list) { reportWidth(); return list; }); },
       disconnect: function (target) { fire('overlay_disconnect', { v: target === undefined ? 'all' : target }); },
+      hide: function () { fire('overlay_hide'); },
     };
   } else {
     api = { platform: platform };
