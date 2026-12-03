@@ -401,7 +401,8 @@ async function sendFile(n, name) {
 }
 
 async function disconnect() {
-  await C.eval('viewer', `document.getElementById('btn-disconnect').click();`);
+  // 点击放到下一轮事件循环：断开会关掉这个窗口，同步点击时窗口可能在 eval 回结果之前就没了（CI macOS 偶发 ctl#N 超时）
+  await C.eval('viewer', `setTimeout(() => document.getElementById('btn-disconnect').click(), 0);`);
   await waitFor(() => (H.state().activeSessions || []).length === 0, '被控端会话结束', 10000);
   await waitFor(async () => {
     try {

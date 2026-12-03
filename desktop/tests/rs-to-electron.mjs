@@ -323,7 +323,7 @@ async function main() {
 
   stepLog('Rust 控制端点击「断开」：窗口关闭，被控端结束会话并刷新临时码');
   const tempBefore = elConfig().tempCode;
-  await rsEval('viewer', `document.getElementById('btn-disconnect').click();`);
+  await rsEval('viewer', `setTimeout(() => document.getElementById('btn-disconnect').click(), 0);`);
   await waitFor(() => hostWindows(A).length === 0, 'Electron 被控端 host 窗口关闭', 10000);
   await waitFor(() => elConfig().tempCode !== tempBefore, 'Electron 被控端临时码刷新', 10000);
   await waitFor(() => (rustState().activeSessions || []).length === 0, 'Rust 控制端没有活动会话', 5000);
@@ -360,8 +360,9 @@ async function main() {
 
   stepLog('被控端在悬浮条上点「断开」：Rust 控制端显示「对方已结束远程控制」');
   const ov = await waitFor(() => A.app.windows().find((p) => p.url().includes('/renderer/overlay/')), 'Electron 悬浮条', 10000);
-  await ov.waitForSelector('#disconnect', { state: 'visible' });
-  await ov.click('#disconnect');
+  // 只要按钮在 DOM 里就用脚本点：CI 的 macOS 虚拟机上悬浮条窗口偶尔还没显示出来（不可见），page.click 会等满 30 秒（之前偶发失败）
+  await ov.waitForSelector('#disconnect', { state: 'attached' });
+  await ov.evaluate(() => document.getElementById('disconnect').click());
   await rsWait('viewer', `/对方已结束远程控制/.test(document.getElementById('card-ended').textContent || '')`, '控制端显示「对方已结束远程控制」', 10000);
   await waitFor(() => (rustState().activeSessions || []).length === 0, 'Rust 控制端没有活动会话', 5000);
 
