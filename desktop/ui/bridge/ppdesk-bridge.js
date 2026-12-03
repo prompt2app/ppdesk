@@ -450,6 +450,7 @@
       setDeviceFavorite: function (id, fav) { return call('app_set_device_favorite', { id: id, v: fav }); },
       setDeviceRemark: function (id, remark) { return call('app_set_device_remark', { id: id, v: remark }); },
       removeDevice: function (id) { return call('app_remove_device', { id: id }); },
+      clearDevicePassword: function (id) { return call('app_clear_device_password', { id: id }); },
       copyText: function (text) { return call('app_copy_text', { v: text }); },
       openExternal: function (url) { return call('app_open_external', { v: url }); },
       checkPermissions: function () { return call('app_check_permissions'); },
@@ -464,7 +465,8 @@
       // mac 同一局域网却走了中转：系统提示框 +「打开系统设置」按钮（本地网络权限），每次运行只弹一次
       promptLocalNetwork: function (title, message) { fire('viewer_local_network_prompt', { v: { title: String(title), message: String(message) } }); },
       getSession: function () { return call('viewer_get_session'); },
-      submitCode: function (code) { fire('viewer_submit_code', { v: code }); },
+      // remember：验证框里勾了「记住密码（下次自动连接）」
+      submitCode: function (code, remember) { fire('viewer_submit_code', { v: code, remember: remember === true }); },
       sendSignal: function (data) {
         // 原生控制端：answer / ice 由 Rust 发，垫片产生的空 SDP 不发出去
         if (nativeShim.active() && data && (data.kind === 'answer' || data.kind === 'ice')) return;
@@ -520,6 +522,8 @@
       getSessions: function () { return call('overlay_get_sessions').then(function (list) { reportWidth(); return list; }); },
       disconnect: function (target) { fire('overlay_disconnect', { v: target === undefined ? 'all' : target }); },
       hide: function () { fire('overlay_hide'); },
+      // 右键提示条弹出原生菜单（隐藏 / 断开），见 overlay.rs context_menu
+      contextMenu: function (connId) { fire('overlay_context_menu', { v: typeof connId === 'string' ? connId : '' }); },
     };
   } else {
     api = { platform: platform };

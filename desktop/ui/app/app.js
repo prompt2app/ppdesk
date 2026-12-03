@@ -139,6 +139,7 @@
       async setDeviceFavorite(id, v) { await wait(); const d = devices.find((x) => x.id === id); if (d) d.favorite = !!v; },
       async setDeviceRemark(id, r) { await wait(); const d = devices.find((x) => x.id === id); if (d) d.remark = String(r || ''); },
       async removeDevice(id) { await wait(); devices = devices.filter((x) => x.id !== id); },
+      async clearDevicePassword(id) { await wait(); const d = devices.find((x) => x.id === id); if (d) d.savedPassword = false; },
       async copyText(t) { try { await navigator.clipboard.writeText(t); } catch (e) { /* 预览环境可能无剪贴板权限 */ } },
       async openExternal(url) { if (/^https:\/\//.test(url)) window.open(url, '_blank', 'noopener'); },
       async checkPermissions() {
@@ -156,8 +157,14 @@
 
   if (!window.ppdesk) window.ppdesk = createMock();
   const api = window.ppdesk;
-  // 系统设置里显示的应用名（Rust 预览版为「PP远程 Rust预览版」，与 Electron 版的「PP远程」是两个条目）
+  // 系统设置里显示的应用名（Rust 版为「PP远程 Rust」，与 Electron 版的「PP远程」是两个条目）
   const APP_NAME = (api && api.appName) || 'PP远程';
+  // 左上角品牌字「PP远程」后面的版本名（Rust 版显示「Rust」，Electron 版没有）
+  const BRAND_EDITION = APP_NAME.indexOf('PP远程') === 0 ? APP_NAME.slice(4).trim() : '';
+  (function () {
+    const be = document.getElementById('brand-edition');
+    if (be && BRAND_EDITION) { be.textContent = BRAND_EDITION; be.hidden = false; }
+  })();
   const QS = new URLSearchParams(location.search);
 
   /* ======================= 工具函数 ======================= */
@@ -587,7 +594,8 @@
       '<div class="dc-top">' +
       '<span class="plat ' + esc(d.platform) + '">' + platIcon(d.platform) + '</span>' +
       '<div class="dc-main"><div class="dc-name" title="' + esc(deviceTitle(d)) + '">' + esc(deviceTitle(d)) + '</div>' +
-      '<div class="dc-id">' + esc(fmtId(d.id)) + '</div>' +
+      '<div class="dc-id">' + esc(fmtId(d.id)) +
+      (d.savedPassword ? ' <span class="dc-saved-pw" title="已记住密码，连接时自动验证（可在「更多」里清除）">' + ic('lock') + '</span>' : '') + '</div>' +
       (d.remark && d.name ? '<div class="dc-sub">' + esc(d.name) + ' · ' + esc(platName(d.platform)) + '</div>' : '<div class="dc-sub">' + esc(platName(d.platform)) + '</div>') +
       '</div>' +
       '<div class="dc-actions">' +
@@ -606,9 +614,16 @@
         { icon: 'link', text: '连接', onClick: () => doConnect(d.id) },
         { icon: 'edit', text: '修改备注', onClick: () => remarkDialog(d) },
         { icon: 'copy', text: '复制设备 ID', onClick: async () => { if (await safe(api.copyText(fmtId(d.id))) === FAIL) return; toast('设备 ID 已复制'); } },
+      ].concat(d.savedPassword && typeof api.clearDevicePassword === 'function' ? [
+        { icon: 'lock', text: '清除保存的密码', onClick: async () => {
+          if (await safe(api.clearDevicePassword(d.id)) === FAIL) return;
+          toast('已清除保存的密码，下次连接需要重新输入');
+          loadDevices();
+        } },
+      ] : []).concat([
         { sep: true },
         { icon: 'trash', text: '删除记录', danger: true, onClick: () => removeDialog(d) }
-      ]);
+      ]));
       openPopover(e.currentTarget, menu, { align: 'right' });
     });
     $('.dc-bottom .btn', card).addEventListener('click', () => doConnect(d.id));
@@ -987,7 +1002,7 @@
   function aboutHtml(center) {
     const v = (state && state.version) || '0.0.0';
     return '<div class="about' + (center ? ' about-center' : '') + '"><span class="about-logo">' + ic('logo') + '</span><div>' +
-      '<div class="about-name">PP远程 PPDesk</div>' +
+      '<div class="about-name">' + (BRAND_EDITION ? esc(APP_NAME) : 'PP远程') + ' PPDesk</div>' +
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 

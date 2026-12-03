@@ -1,6 +1,6 @@
-name: Rust 预览版打包发布
+name: PP远程 Rust 打包发布
 
-# PP远程 Rust预览版（desktop/，Tauri）的安装包。与 Electron 版的 release.yml 完全分开：
+# PP远程 Rust（desktop/，Tauri；0.2.0 时叫「Rust预览版」）的安装包。与 Electron 版的 release.yml 完全分开：
 # - rs-v* tag（例如 rs-v0.2.0）：打包 → 建 GitHub Release，**prerelease 且不成为 latest**（Electron 版的下载链接、官网、README 都指向 latest）；
 #   tag 不能用 v* 开头（会触发 release.yml）。
 # - workflow_dispatch 在分支上运行（例如 feat/rust）= 试运行：只产出 artifacts，不建 Release；
@@ -130,10 +130,10 @@ jobs:
           b="target/${{ matrix.target }}/release/bundle"
           if [ "${{ matrix.bundle }}" = dmg ]; then
             src=$(ls "$b"/dmg/*.dmg | head -1)
-            name="PPDeskRS-${PPDESK_VERSION}-preview-${{ matrix.name }}.dmg"
+            name="PPDeskRS-${PPDESK_VERSION}-${{ matrix.name }}.dmg"
           else
             src=$(ls "$b"/nsis/*-setup.exe | head -1)
-            name="PPDeskRS-${PPDESK_VERSION}-preview-${{ matrix.name }}-setup.exe"
+            name="PPDeskRS-${PPDESK_VERSION}-${{ matrix.name }}-setup.exe"
           fi
           [ -f "$src" ] || { echo "::error::找不到打包产物（$b）"; ls -R "$b"; exit 1; }
           cp "$src" "$out/$name"
@@ -186,7 +186,7 @@ jobs:
         run: |
           before=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           echo "latest：$before"
-          case "$before" in rs-*) echo "::error::latest 已经是 Rust 预览版 $before"; exit 1;; esac
+          case "$before" in rs-*) echo "::error::latest 已经是 Rust 版 $before"; exit 1;; esac
           echo "LATEST_BEFORE=$before" >> "$GITHUB_ENV"
       - name: 创建 / 更新 Release
         run: |
@@ -198,7 +198,7 @@ jobs:
             gh release edit "$GITHUB_REF_NAME" --prerelease --latest=false --notes-file notes.md
           else
             gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --prerelease --latest=false \
-              --title "PP远程 Rust预览版 $ver" --notes-file notes.md
+              --title "PP远程 Rust $ver" --notes-file notes.md
           fi
       - name: 核对：是 prerelease，latest 没变
         run: |

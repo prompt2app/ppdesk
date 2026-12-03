@@ -1,4 +1,4 @@
-//! PP远程（PPDesk）Rust 版（发布名「PP远程 Rust预览版」，与 Electron 版并存，见 brand.rs）：Tauri 2 应用壳。
+//! PP远程（PPDesk）Rust 版（发布名「PP远程 Rust」，与 Electron 版并存，见 brand.rs）：Tauri 2 应用壳。
 //! 核心逻辑在 ppdesk-core；这里只负责窗口、托盘、菜单、对话框、剪贴板等原生能力和 window.ppdesk 桥接命令。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Manager;
 
-/// userData：PPDESK_USER_DATA 覆盖；否则用预览版自己的目录（mac ~/Library/Application Support/dev.prompt2app.ppdesk.rs，
+/// userData：PPDESK_USER_DATA 覆盖；否则用 Rust 版自己的目录（mac ~/Library/Application Support/dev.prompt2app.ppdesk.rs，
 /// Windows %APPDATA%\dev.prompt2app.ppdesk.rs），**不与 Electron 版的「PP远程」目录共用**：两者同时运行时设备 ID、配置、日志互不干扰
 fn user_data_dir() -> (PathBuf, bool) {
     if let Some(p) = std::env::var_os("PPDESK_USER_DATA").filter(|p| !p.is_empty()) {
@@ -53,6 +53,11 @@ fn main() {
             info: AppInfo { version, platform: ppdesk_core::platform_name().into(), env_server },
             auto_accept: devflags::auto_accept(),
             e2e_dir: devflags::e2e_dir(),
+            vault: if devflags::fake_safe_storage() {
+                std::sync::Arc::new(ppdesk_core::vault::FakeVault)
+            } else {
+                ppdesk_core::vault::platform()
+            },
         })
     });
 

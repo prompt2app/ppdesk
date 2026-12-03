@@ -137,10 +137,21 @@
   });
   // 托盘叫法：mac 是「菜单栏」，Windows 是「任务栏右下角托盘」
   var trayName = ED && ED.platform === 'mac' ? '菜单栏' : '任务栏右下角托盘';
-  $('hide').title = '隐藏提示条：本次远控期间不再显示，' + trayName + '的 PP远程 图标会显示「远控中」，可在它的菜单里重新显示或断开';
+  $('hide').title = '隐藏提示条（也可右键提示条）：本次远控期间不再显示，' + trayName + '的 PP远程 图标会显示「远控中」，可在它的菜单里重新显示或断开';
   $('hide').addEventListener('click', function () {
     try { ED.hide(); } catch (e) { console.error(e); }
   });
+  // 右键：弹出「隐藏提示条 / 断开」菜单（小标签平时点击穿透，展开成完整条后右键有效）
+  function openMenu() {
+    var s = current();
+    try { if (ED && typeof ED.contextMenu === 'function') ED.contextMenu(s ? s.connId : ''); } catch (err) { console.error(err); }
+  }
+  document.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+    openMenu();
+  });
+  // Electron 版：Windows 在拖动区右键不会触发 contextmenu（系统弹窗口菜单），主进程拦下后调这里
+  window.__ppOverlayContextMenu = openMenu;
   $('disconnect-all').addEventListener('click', function () {
     try { ED.disconnect('all'); } catch (e) { console.error(e); }
   });

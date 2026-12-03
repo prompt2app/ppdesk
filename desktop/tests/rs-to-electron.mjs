@@ -3,7 +3,9 @@
 //   + Rust 控制端（dev-flags 构建，主窗口隐藏；经 PPDESK_E2E_DIR 的 cmd.jsonl / result.jsonl 在 WKWebView / WebView2 里执行脚本）。
 // 覆盖：主界面输入 ID 连接 → 错误验证码被拒（剩余 4 次）→ 小写临时码通过（控制端 Rust 校验被控端确认值、
 //       校验 offer 的 fmac、给 answer 附 fmac）→ WebView 收到 1280x720 画面、统计显示「直连」→ 鼠标/滚轮/双击/按键到达被控端
-//       → 剪贴板双向同步（Rust 侧打桩，不碰系统剪贴板）→ 发送文件 → 断开后被控端刷新临时码 → 历史设备记下对方。
+//       → 剪贴板双向同步（Rust 侧打桩，不碰系统剪贴板）→ 发送文件 → 断开后被控端刷新临时码 → 历史设备记下对方
+//       → 「记住密码」（docs/protocol.md）：临时码不保存、固定密码保存后再连不弹框、对方改密码后弹框并清除、主界面清除。
+//       Rust 控制端用 PPDESK_FAKE_SAFESTORAGE=1（假加密，不碰系统钥匙串 / DPAPI）。
 // 运行：node desktop/tests/rs-to-electron.mjs（先 npm ci、npm ci --prefix server；脚本会自动 cargo build --features dev-flags）
 // 只停自己启动的进程（按 PID）。
 import { _electron as electron } from 'playwright';
@@ -120,7 +122,7 @@ let rustProc = null;
 async function startRust() {
   fs.mkdirSync(RS_E2E, { recursive: true });
   const proc = spawn(EXE, ['--hidden'], {
-    env: { ...process.env, PPDESK_SERVER: SERVER_URL, PPDESK_USER_DATA: RS_DATA, PPDESK_E2E_DIR: RS_E2E, PPDESK_LOG_STDERR: '1' },
+    env: { ...process.env, PPDESK_SERVER: SERVER_URL, PPDESK_USER_DATA: RS_DATA, PPDESK_E2E_DIR: RS_E2E, PPDESK_LOG_STDERR: '1', PPDESK_FAKE_SAFESTORAGE: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stderr.on('data', (d) => {
@@ -406,6 +408,73 @@ async function main() {
   await sleep(300);
   const where = await rsEval('main', `return location.href;`);
   assert(/\/app\/index\.html/.test(where) && !where.includes('example.invalid'), '主窗口应仍在本应用页面：' + where);
+
+  // ---------------- 记住密码（Rust 控制端 ↔ Electron 被控端互通；Electron 0.1.9 被控端的 auth-result 没有 matched，按 via 保存）
+  const rsLog = () => fs.readFileSync(path.join(RS_DATA, 'logs', 'ppdesk.log'), 'utf8');
+  const savedPw = () => (readJson(path.join(RS_DATA, 'config.json')).devices.find((d) => d.id === A.id) || {}).savedPw || '';
+  const viewerGone = () => waitFor(async () => {
+    try {
+      await rsEval('viewer', 'return 1;', 1500);
+      return false;
+    } catch (e) {
+      return /窗口不存在/.test(e.message);
+    }
+  }, 'Rust 控制端窗口关闭', 10000);
+  const disconnect = async () => {
+    await rsEval('viewer', `setTimeout(() => document.getElementById('btn-disconnect').click(), 0);`);
+    await viewerGone();
+    await waitFor(() => hostWindows(A).length === 0, 'Electron 被控端 host 窗口关闭', 10000);
+  };
+  const connect = async () => {
+    await rsEval('main', `document.getElementById('btn-connect').click();`);
+    await rsWait('viewer', `location.pathname.endsWith('/viewer/viewer.html') && document.readyState === 'complete'`, 'Rust 打开控制端窗口');
+  };
+  const codeBox = () => rsWait('viewer', `document.getElementById('code-input').offsetParent !== null`, '验证码输入框出现', 15000);
+  const gotVideo = () => rsWait('viewer', `document.getElementById('video').videoWidth > 0`, '收到画面', 30000);
+  const FIXED = 'Fixed#123';
+
+  stepLog('记住密码：Electron 被控端设固定密码；Rust 控制端输入固定密码（默认勾「记住密码」）→ 加密保存');
+  await A.main.evaluate(async (pw) => {
+    await window.ppdesk.setVerifyMode('both');
+    await window.ppdesk.setFixedPassword(pw);
+  }, FIXED);
+  assert(savedPw() === '', '之前用临时码连接（勾着记住）不应保存密码');
+  await connect();
+  await codeBox();
+  assert(await rsEval('viewer', `return document.getElementById('remember-pw').checked;`), '「记住密码」默认勾选');
+  await submit(FIXED);
+  await gotVideo();
+  await waitFor(() => savedPw().startsWith('fake:'), 'config.json 里有加密后的 savedPw', 5000);
+  assert(!fs.readFileSync(path.join(RS_DATA, 'config.json'), 'utf8').includes(FIXED), '密码不明文落盘');
+  assert(!rsLog().includes(FIXED), '密码不进日志');
+  const dev1 = (await rsEval('main', `return await window.ppdesk.getDevices();`)).find((d) => d.id === A.id);
+  assert(dev1 && dev1.savedPassword === true && !('savedPw' in dev1), '主界面只拿到 savedPassword=true：' + JSON.stringify(dev1));
+  await disconnect();
+
+  stepLog('再次连接：不弹验证框，用保存的密码自动认证并出画面');
+  await connect();
+  await gotVideo();
+  assert(/使用保存的密码自动认证/.test(rsLog()), '日志应记「使用保存的密码自动认证」');
+  assert(!(await rsEval('viewer', `return document.getElementById('code-input').offsetParent !== null;`)), '不应弹验证框');
+  await disconnect();
+
+  stepLog('对方改了固定密码：自动认证失败 → 清除保存的密码，弹验证框提示「保存的密码已失效」；手动输入新密码后再次保存');
+  await A.main.evaluate(async () => { await window.ppdesk.setFixedPassword('New#4567'); });
+  await connect();
+  const inval = await rsWait('viewer', `/保存的密码已失效/.test(document.getElementById('auth-error').textContent || '') && document.getElementById('auth-error').textContent.trim()`, '提示「保存的密码已失效」', 20000);
+  log('  ' + inval);
+  await waitFor(() => savedPw() === '', '失效的密码已从 config.json 清除', 5000);
+  await codeBox();
+  await submit('New#4567');
+  await gotVideo();
+  await waitFor(() => savedPw().startsWith('fake:'), '新密码已保存', 5000);
+  await disconnect();
+
+  stepLog('主界面「清除保存的密码」');
+  assert((await rsEval('main', `return await window.ppdesk.clearDevicePassword(${JSON.stringify(A.id)});`)) === true, 'clearDevicePassword 返回 true');
+  await waitFor(() => savedPw() === '', 'config.json 的 savedPw 已清除', 5000);
+  const dev2 = (await rsEval('main', `return await window.ppdesk.getDevices();`)).find((d) => d.id === A.id);
+  assert(dev2 && dev2.savedPassword === false, '清除后 savedPassword=false');
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

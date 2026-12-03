@@ -1,20 +1,27 @@
-//! 发布名与标识（SPEC-RS §19）：Rust 预览版要和已安装的 Electron 版 PP远程 **并存、互不覆盖**，
+//! 发布名与标识（SPEC-RS §19）：PP远程 Rust 要和已安装的 Electron 版 PP远程 **并存、互不覆盖**，
 //! 所以产品名、Bundle ID、可执行文件名、用户数据目录都和 Electron 版不同。
 //!
 //! 由这里的名字派生、与 Electron 版不冲突的东西：
-//! - mac：`/Applications/PP远程 Rust预览版.app`、CFBundleIdentifier、屏幕录制 / 辅助功能授权（TCC 按 Bundle ID 单独记）、
+//! - mac：`/Applications/PP远程 Rust.app`、CFBundleIdentifier、屏幕录制 / 辅助功能授权（TCC 按 Bundle ID 单独记）、
 //!   WKWebView 数据（~/Library/WebKit、~/Library/Caches 按 Bundle ID）、单实例锁（/tmp/<identifier>_…_si.sock）；
-//! - Windows：NSIS 安装目录 `%LOCALAPPDATA%\PP远程 Rust预览版`、卸载项 `HKCU\…\Uninstall\PP远程 Rust预览版`、
+//! - Windows：NSIS 安装目录 `%LOCALAPPDATA%\PP远程 Rust`、卸载项 `HKCU\…\Uninstall\PP远程 Rust`、
 //!   开始菜单 / 桌面快捷方式名、AppUserModelID、单实例互斥量（`<identifier>-sim`）、进程名 `PPDeskRS.exe`；
 //! - 两个平台：用户数据目录 `<系统配置目录>/<identifier>`（设备 ID、配置、日志、WebView2 数据都在里面，
-//!   与 Electron 版的 `PP远程` 目录分开，所以预览版有自己的设备 ID）；NSIS 卸载时勾选「删除应用数据」删的也正是这个目录。
+//!   与 Electron 版的 `PP远程` 目录分开，所以 Rust 版有自己的设备 ID）；NSIS 卸载时勾选「删除应用数据」删的也正是这个目录。
+//!
+//! 0.2.1 起产品名从「PP远程 Rust预览版」改为「PP远程 Rust」（[`LEGACY_PRODUCT_NAME`]）：identifier、可执行文件名、
+//! 用户数据目录**都不变**（已授权的屏幕录制 / 辅助功能、设备 ID、配置照旧）；Windows 安装时由 `windows/hooks.nsh`
+//! 静默卸载旧名字的安装（不删数据），mac 上旧的「PP远程 Rust预览版.app」请用户自己删掉。
 //!
 //! 不注册 URL scheme、不建计划任务；开机自启尚未实现（`launchAtLogin` 只记设置，见 commands.rs），默认关。
 //! 这里的常量必须与 tauri.conf.json 一致（单测核对）。
 use std::path::{Path, PathBuf};
 
 /// tauri.conf.json 的 productName：mac 的 .app 名 / CFBundleName、Windows 安装目录与快捷方式名
-pub const PRODUCT_NAME: &str = "PP远程 Rust预览版";
+pub const PRODUCT_NAME: &str = "PP远程 Rust";
+/// 0.2.0 的产品名（Windows 安装目录 / 卸载项 / 快捷方式用过它，hooks.nsh 升级时清理）
+#[allow(dead_code)]
+pub const LEGACY_PRODUCT_NAME: &str = "PP远程 Rust预览版";
 /// tauri.conf.json 的 identifier（Bundle ID）
 pub const IDENTIFIER: &str = "dev.prompt2app.ppdesk.rs";
 /// tauri.conf.json 的 mainBinaryName：安装后的进程名（mac `PPDeskRS`，Windows `PPDeskRS.exe`；Clash 直连规则按它写）。
@@ -26,7 +33,7 @@ pub const DATA_DIR_NAME: &str = IDENTIFIER;
 
 /// 界面上显示的版本（主界面角落、「关于」、上报给信令服务器的 version，≤ 32 字符）
 pub fn display_version() -> String {
-    format!("{} Rust预览版", env!("CARGO_PKG_VERSION"))
+    format!("{} Rust", env!("CARGO_PKG_VERSION"))
 }
 
 /// 默认用户数据目录：`<系统配置目录>/<DATA_DIR_NAME>`（mac `~/Library/Application Support/…`，Windows `%APPDATA%\…`）
@@ -39,7 +46,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    /// Electron 版（根目录 package.json 的 build 段）用的名字：Rust 预览版一个都不能撞
+    /// Electron 版（根目录 package.json 的 build 段）用的名字：Rust 版一个都不能撞
     const ELECTRON_PRODUCT: &str = "PP远程";
     const ELECTRON_APP_ID: &str = "dev.prompt2app.ppdesk";
 
@@ -89,7 +96,8 @@ mod tests {
     #[test]
     fn display_version_fits_signal_limit() {
         let v = display_version();
-        assert!(v.starts_with(env!("CARGO_PKG_VERSION")) && v.contains("预览版"));
+        assert_eq!(v, format!("{} Rust", env!("CARGO_PKG_VERSION")));
+        assert!(!v.contains("预览"), "0.2.1 起不叫预览版：{v}");
         assert!(v.chars().count() <= 32, "信令服务器 version 最多 32 字符：{v}");
     }
 
@@ -109,6 +117,22 @@ mod tests {
         assert!(b.get("licenseFile").is_none(), "不要设 bundle.licenseFile");
         // 不注册 URL scheme（没有 deep-link 插件配置）
         assert!(c.get("plugins").and_then(|p| p.get("deep-link")).is_none());
+    }
+
+    #[test]
+    fn no_preview_wording() {
+        assert!(!PRODUCT_NAME.contains("预览"), "0.2.1 起产品名是「PP远程 Rust」");
+        let c = tauri_conf();
+        assert!(!c["bundle"]["shortDescription"].as_str().unwrap_or("").contains("预览"));
+        assert!(!read("Info.plist").contains("预览"), "Info.plist 的用途说明不要再写预览版");
+    }
+
+    #[test]
+    fn nsis_hook_migrates_legacy_install() {
+        // 旧名字的安装（%LOCALAPPDATA%\PP远程 Rust预览版）升级时要清理，否则开始菜单 / 卸载项里会有两个
+        let nsh = read("windows/hooks.nsh");
+        assert!(nsh.contains(LEGACY_PRODUCT_NAME), "hooks.nsh 要处理旧产品名 {LEGACY_PRODUCT_NAME}");
+        assert_ne!(LEGACY_PRODUCT_NAME, PRODUCT_NAME);
     }
 
     #[test]

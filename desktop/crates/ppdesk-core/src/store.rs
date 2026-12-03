@@ -4,8 +4,10 @@
 //! 主界面会提示重新设置。Rust 版写入时 M1 先用 `plain:`（与 Electron 在 safeStorage 不可用时的格式相同，
 //! 降级回 Electron 版也能读），系统凭据存储（Keychain / DPAPI）留到 M5。
 
+use crate::vault::{self, NoVault, Vault};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const CODE_CHARS: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const DEFAULT_SERVER: &str = "wss://desk.prompt2app.dev";
@@ -22,10 +24,23 @@ pub struct Device {
     pub remark: String,
     pub favorite: bool,
     pub last_connected_at: f64,
+    /// 控制端「记住密码」：对方固定密码经系统加密后的字符串（[`crate::vault`]），空 = 没保存。不交给界面
+    pub saved_pw: String,
 }
 
 impl Device {
+    /// 写进 config.json 的形式（含加密后的 savedPw）
     pub fn to_json(&self) -> Value {
+        let mut v = self.to_ui_json();
+        v.as_object_mut().map(|o| o.remove("savedPassword"));
+        if !self.saved_pw.is_empty() {
+            v["savedPw"] = json!(self.saved_pw);
+        }
+        v
+    }
+
+    /// 给界面的形式：只告诉有没有保存密码，密码本身不出 Rust（与 Electron 版 savedPassword 相同）
+    pub fn to_ui_json(&self) -> Value {
         json!({
             "id": self.id,
             "name": self.name,
@@ -33,6 +48,7 @@ impl Device {
             "remark": self.remark,
             "favorite": self.favorite,
             "lastConnectedAt": num(self.last_connected_at),
+            "savedPassword": !self.saved_pw.is_empty(),
         })
     }
 }
@@ -169,6 +185,8 @@ fn sanitize_device(d: &Value) -> Option<Device> {
         remark: st("remark", 64),
         favorite: o.get("favorite") == Some(&Value::Bool(true)),
         last_connected_at: o.get("lastConnectedAt").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(0.0),
+        // 只认本机系统加密过的格式（kc: / dpapi: / fake:）；Electron 的 enc: 和其它形式一律丢弃
+        saved_pw: o.get("savedPw").and_then(|v| v.as_str()).filter(|s| vault::is_token(s)).unwrap_or("").to_string(),
     })
 }
 
@@ -253,6 +271,8 @@ pub struct Store {
     pub data: Config,
     /// 读取时遇到 Electron 加密（enc:）的固定密码，Rust 版无法解密
     pub legacy_encrypted_password: bool,
+    /// 「记住密码」用的系统加密；默认不可用（[`NoVault`]），运行时由 [`Store::set_vault`] 换成本平台的
+    vault: Arc<dyn Vault>,
 }
 
 impl Store {
@@ -274,7 +294,7 @@ impl Store {
         };
         let data = raw.as_ref().map(Config::from_json).unwrap_or_default();
         let legacy = data.fixed_password.starts_with("enc:");
-        let st = Store { dir: dir.to_path_buf(), file, data, legacy_encrypted_password: legacy };
+        let st = Store { dir: dir.to_path_buf(), file, data, legacy_encrypted_password: legacy, vault: Arc::new(NoVault) };
         st.save();
         st
     }
@@ -348,6 +368,55 @@ impl Store {
         String::new()
     }
 
+    pub fn set_vault(&mut self, v: Arc<dyn Vault>) {
+        self.vault = v;
+    }
+
+    // ---- 控制端「记住密码」：对方的固定密码，系统加密后存在历史设备里（不可用就不存，绝不明文） ----
+
+    pub fn can_save_passwords(&self) -> bool {
+        self.vault.available()
+    }
+
+    /// 保存某台设备的密码；设备不在历史里、密码不合法或加密不可用返回 false（不保存）
+    pub fn set_device_password(&mut self, id: &str, pw: &str) -> bool {
+        if pw.is_empty() || js_len(pw) > vault::MAX_PW_CHARS || !self.vault.available() {
+            return false;
+        }
+        if !self.data.devices.iter().any(|x| x.id == id) {
+            return false;
+        }
+        let Some(token) = self.vault.seal(id, pw) else { return false };
+        if let Some(d) = self.data.devices.iter_mut().find(|x| x.id == id) {
+            d.saved_pw = token;
+        }
+        self.save();
+        true
+    }
+
+    /// 解密保存的密码；没有、或解不开（换了系统账户 / 钥匙串）返回 None（解不开顺带清掉）
+    pub fn get_device_password(&mut self, id: &str) -> Option<String> {
+        let token = self.data.devices.iter().find(|x| x.id == id).map(|d| d.saved_pw.clone()).filter(|t| !t.is_empty())?;
+        if let Some(pw) = self.vault.open(id, &token).filter(|p| !p.is_empty()) {
+            return Some(pw);
+        }
+        log::warn!("[store] 保存的设备密码解不开，已清除");
+        self.clear_device_password(id);
+        None
+    }
+
+    pub fn has_device_password(&self, id: &str) -> bool {
+        self.find_device(id).is_some_and(|d| !d.saved_pw.is_empty())
+    }
+
+    /// 清除保存的密码；原来有才返回 true
+    pub fn clear_device_password(&mut self, id: &str) -> bool {
+        let Some(d) = self.data.devices.iter_mut().find(|x| x.id == id && !x.saved_pw.is_empty()) else { return false };
+        d.saved_pw.clear();
+        self.save();
+        true
+    }
+
     pub fn find_device(&self, id: &str) -> Option<&Device> {
         self.data.devices.iter().find(|d| d.id == id)
     }
@@ -367,6 +436,7 @@ impl Store {
                         remark: String::new(),
                         favorite: false,
                         last_connected_at: now_ms,
+                        saved_pw: String::new(),
                     },
                 );
                 0
@@ -476,6 +546,59 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_device_password_encrypted_and_hidden_from_ui() {
+        let dir = tmpdir("savedpw");
+        let mut s = Store::open(&dir);
+        // 默认没有系统加密：不保存
+        s.upsert_device("987654321", "对方", "win", 1.0);
+        assert!(!s.can_save_passwords());
+        assert!(!s.set_device_password("987654321", "Fixed#123"));
+        s.set_vault(Arc::new(vault::FakeVault));
+        assert!(!s.set_device_password("111111111", "Fixed#123"), "不在历史里的设备不保存");
+        assert!(!s.set_device_password("987654321", ""), "空密码不保存");
+        assert!(!s.set_device_password("987654321", &"x".repeat(65)), "超过 64 字符不保存");
+        assert!(s.set_device_password("987654321", "Fixed#123"));
+        assert!(s.has_device_password("987654321"));
+        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!text.contains("Fixed#123"), "不明文落盘");
+        assert!(text.contains("\"savedPw\": \"fake:"));
+        // 界面只拿布尔值
+        let ui = s.find_device("987654321").unwrap().to_ui_json();
+        assert_eq!(ui["savedPassword"], json!(true));
+        assert!(ui.get("savedPw").is_none());
+        // 重启后还能解出来
+        let mut s2 = Store::open(&dir);
+        s2.set_vault(Arc::new(vault::FakeVault));
+        assert_eq!(s2.get_device_password("987654321").as_deref(), Some("Fixed#123"));
+        // 解不开（换了加密后端）：清除
+        let mut s3 = Store::open(&dir);
+        s3.set_vault(Arc::new(NoVault));
+        assert_eq!(s3.get_device_password("987654321"), None);
+        assert!(!s3.has_device_password("987654321"));
+        assert!(!Store::open(&dir).has_device_password("987654321"), "清除已写盘");
+        // 清除 / 删除设备
+        s2.set_device_password("987654321", "Fixed#123");
+        assert!(s2.clear_device_password("987654321"));
+        assert!(!s2.clear_device_password("987654321"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_pw_sanitized_on_load() {
+        let raw = json!({"devices": [
+            {"id": "111111111", "savedPw": "enc:QUJDREVG"},
+            {"id": "222222222", "savedPw": "Fixed#123"},
+            {"id": "333333333", "savedPw": "kc:QUJDREVG"},
+        ]});
+        let c = Config::from_json(&raw);
+        assert_eq!(c.devices[0].saved_pw, "", "Electron 的 enc: 解不开，丢弃");
+        assert_eq!(c.devices[1].saved_pw, "", "明文一律丢弃");
+        assert_eq!(c.devices[2].saved_pw, "kc:QUJDREVG");
+        assert_eq!(c.to_json()["devices"][2]["savedPw"], json!("kc:QUJDREVG"));
+        assert!(c.to_json()["devices"][0].get("savedPw").is_none());
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ppdesk-store-{name}-{}", std::process::id()));

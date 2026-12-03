@@ -184,6 +184,14 @@ pub struct Controller {
     ys: Option<Value>,
     pake_keys: Option<Vec<(VerifyType, SessionKey)>>,
     key: Option<SessionKey>,
+    /// 「记住密码」（docs/protocol.md）：这个会话已经用保存的密码自动试过（只试一次；「重新连接」算新会话）
+    auto_tried: bool,
+    /// 当前这次认证用的是保存的密码
+    auto_auth: bool,
+    /// 手动输入时勾了「记住密码」
+    remember_pw: bool,
+    /// 勾了记住时，等认证结果期间暂存的密码（只在内存里，不进日志）
+    pending_pw: Option<String>,
     pub started_at: u64,
     queue: Vec<Value>,
     subscribed: bool,
@@ -508,6 +516,10 @@ impl SessionManager {
             ys: None,
             pake_keys: None,
             key: None,
+            auto_tried: false,
+            auto_auth: false,
+            remember_pw: false,
+            pending_pw: None,
             started_at: 0,
             queue: vec![],
             subscribed: false,
@@ -532,6 +544,9 @@ impl SessionManager {
         c.ys = None;
         c.pake_keys = None;
         c.key = None;
+        c.auto_tried = false; // 「重新连接」时照样先用保存的密码
+        c.auto_auth = false;
+        c.pending_pw = None;
         c.started_at = 0;
         let peer = c.peer_id.clone();
         self.fx(Effect::Schedule(CONNECT_TIMEOUT_MS, Timer::ControllerConnect(conn_id.into())));
@@ -631,8 +646,26 @@ impl SessionManager {
                 if c.state == CState::Connecting {
                     c.state = CState::Auth;
                 }
-                let out = json!({"kind": "challenge", "nonce": nonce, "hostName": c.peer_name, "hostPlatform": c.peer_platform});
+                // 记住了这台设备的固定密码：第一个 challenge 自动用它认证（每个会话只试一次），viewer 不弹输入框。
+                // 对方没开固定密码（ys 里没有 fixed）时不试，免得白白消耗对方的失败次数；保存的密码保留
+                let has_fixed = c.ys.as_ref().and_then(|y| y.get("fixed")).is_some_and(|v| v.is_string());
+                let try_auto = !c.auto_tried && has_fixed;
+                let peer = c.peer_id.clone();
+                let auto_pw = if try_auto { self.store.get_device_password(&peer) } else { None };
+                let c = &mut self.controllers[i];
+                c.auto_auth = auto_pw.is_some();
+                if auto_pw.is_some() {
+                    c.auto_tried = true;
+                }
+                let out = json!({
+                    "kind": "challenge", "nonce": nonce, "hostName": c.peer_name, "hostPlatform": c.peer_platform,
+                    "autoAuth": c.auto_auth,
+                });
                 self.deliver_viewer(&conn_id, out);
+                if let Some(pw) = auto_pw {
+                    log::info!("[session] 使用保存的密码自动认证 {conn_id}");
+                    self.respond_code(i, &pw, true);
+                }
             }
             "auth-result" => {
                 let ok = data.get("ok") == Some(&Value::Bool(true));
@@ -644,7 +677,19 @@ impl SessionManager {
                     if let Some(r) = data.get("remaining").filter(|r| r.is_number()) {
                         out.insert("remaining".into(), r.clone());
                     }
-                    self.controllers[i].pake_keys = None;
+                    let c = &mut self.controllers[i];
+                    c.pake_keys = None;
+                    c.pending_pw = None;
+                    // 保存的密码不对了（对方改了密码 / 关了固定密码）：清除，viewer 照常弹验证框并提示
+                    let was_auto = std::mem::take(&mut c.auto_auth);
+                    if was_auto && out.get("reason").and_then(|r| r.as_str()) == Some("bad-code") {
+                        let peer = c.peer_id.clone();
+                        log::info!("[session] 保存的密码已失效，已清除 {conn_id}");
+                        if self.store.clear_device_password(&peer) {
+                            self.fx(Effect::Devices);
+                        }
+                        out.insert("savedInvalid".into(), json!(true));
+                    }
                 } else {
                     if self.controllers[i].state != CState::Auth {
                         return;
@@ -664,7 +709,15 @@ impl SessionManager {
                     c.key = Some(key);
                     c.state = CState::Active;
                     c.started_at = now;
-                    log::info!("[session] 控制端认证通过 {conn_id} via {via}");
+                    let auto = c.auto_auth;
+                    log::info!("[session] 控制端认证通过 {conn_id} via {via}{}", if auto { "（保存的密码）" } else { "" });
+                    if !auto {
+                        let matched = data.get("matched").map(|m| m.as_str().unwrap_or("?"));
+                        let saved = self.remember_password(i, via, matched);
+                        out.insert("pwSaved".into(), json!(saved));
+                    }
+                    out.insert("autoAuth".into(), json!(auto));
+                    self.controllers[i].pending_pw = None;
                     self.changed();
                 }
                 self.deliver_viewer(&conn_id, Value::Object(out));
@@ -742,13 +795,62 @@ impl SessionManager {
         }
     }
 
-    pub fn viewer_submit_code(&mut self, label: &str, code: &str) {
+    /// 手动提交验证码；remember = 勾了「记住密码」（认证成功且对方确认是固定密码时才保存）
+    pub fn viewer_submit_code(&mut self, label: &str, code: &str, remember: bool) {
         let Some(i) = self.ctl_idx_label(label) else { return };
+        let c = &mut self.controllers[i];
+        if c.state != CState::Auth || c.nonce.is_none() {
+            return;
+        }
+        c.auto_auth = false;
+        c.remember_pw = remember;
+        c.pending_pw = remember.then(|| code.to_string());
+        self.respond_code(i, code, false);
+    }
+
+    /// 手动输入验证码认证成功后：勾了「记住密码」且这次匹配的是固定密码 → 加密保存；没勾 → 清除以前保存的。返回是否保存了
+    fn remember_password(&mut self, i: usize, via: &str, matched: Option<&str>) -> bool {
+        let c = &mut self.controllers[i];
+        let pending = c.pending_pw.take();
+        let peer = c.peer_id.clone();
+        let (name, platform) = (c.peer_name.clone(), c.peer_platform.clone());
+        let conn_id = c.conn_id.clone();
+        match auth::remember_decision(c.remember_pw, via, matched) {
+            auth::Remember::Clear => {
+                if self.store.clear_device_password(&peer) {
+                    self.fx(Effect::Devices);
+                }
+                false
+            }
+            auth::Remember::Keep => false,
+            auth::Remember::Save => {
+                let Some(pw) = pending else { return false };
+                // 第一次连接时设备还不在历史里（viewer 收到 ok 后才 remember），先记上
+                if self.store.find_device(&peer).is_none() {
+                    let now = self.now() as f64;
+                    self.store.upsert_device(&peer, &name, &platform, now);
+                }
+                let ok = self.store.set_device_password(&peer, &pw);
+                log::info!("[session] {} {conn_id}", if ok { "已保存对方的固定密码（系统加密）" } else { "系统加密不可用，不保存密码" });
+                if ok {
+                    self.fx(Effect::Devices);
+                }
+                ok
+            }
+        }
+    }
+
+    /// 用 code 回应当前 challenge；fixed_only = 用保存的密码自动认证（只回应 fixed 份额，不拿它去碰临时码）
+    fn respond_code(&mut self, i: usize, code: &str, fixed_only: bool) {
         let c = &self.controllers[i];
         let (CState::Auth, Some(nonce)) = (c.state, c.nonce.clone()) else { return };
         let ctx = auth::Ctx { nonce, host_id: c.peer_id.clone(), viewer_id: self.device_id() };
         let ys = c.ys.clone().unwrap_or(Value::Null);
-        let r = auth::viewer_respond(|t| ys.get(t.as_str()).and_then(|v| v.as_str()), code, &ctx);
+        let r = auth::viewer_respond(
+            |t| if fixed_only && t != VerifyType::Fixed { None } else { ys.get(t.as_str()).and_then(|v| v.as_str()) },
+            code,
+            &ctx,
+        );
         let conn_id = c.conn_id.clone();
         let c = &mut self.controllers[i];
         c.nonce = None; // 每个 challenge 只提交一次，失败后被控端会发新的
@@ -1270,7 +1372,8 @@ impl SessionManager {
         let (peer_id, peer_platform) = (h.peer_id.clone(), h.peer_platform.clone());
         self.send_signal(
             conn_id,
-            json!({"kind": "auth-result", "ok": true, "via": result.t.as_str(), "confirm": auth::host_confirm(&result.key)}),
+            // matched：这次匹配的是固定密码还是临时验证码（控制端只记住固定密码，见 docs/protocol.md）；与 via 相同
+            json!({"kind": "auth-result", "ok": true, "via": result.t.as_str(), "matched": result.t.as_str(), "confirm": auth::host_confirm(&result.key)}),
         );
         // 告诉服务器会话已建立（不再计入控制端「未完成会话」上限；信令短暂掉线时保留）
         self.transport.send(&json!({"type": "session-active", "connId": conn_id}));
@@ -1514,7 +1617,7 @@ impl SessionManager {
             .devices
             .iter()
             .map(|d| {
-                let mut v = d.to_json();
+                let mut v = d.to_ui_json();
                 let p = if online { self.presence.get(&d.id).map(|b| json!(b)).unwrap_or(Value::Null) } else { Value::Null };
                 v["online"] = p;
                 v

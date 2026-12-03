@@ -3259,9 +3259,12 @@ dependencies = [
  "log",
  "ppdesk-auth",
  "ppdesk-signal",
+ "ring",
+ "security-framework",
  "serde_json",
  "tokio",
  "uuid",
+ "windows 0.101.0",
 ]
 
 [[package]]

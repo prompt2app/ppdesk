@@ -171,6 +171,13 @@ fn app_remove_device(w: WebviewWindow, core: State<Core>, id: Option<Value>) -> 
     core.with(|a| a.remove_device(&arg(id)))
 }
 
+/// 设备列表「更多」→「清除保存的密码」
+#[tauri::command]
+fn app_clear_device_password(w: WebviewWindow, core: State<Core>, id: Option<Value>) -> R<bool> {
+    need(&w, Role::App)?;
+    core.with(|a| a.clear_device_password(&arg(id)))
+}
+
 #[tauri::command]
 fn app_copy_text(w: WebviewWindow, v: Option<Value>) -> R<()> {
     need(&w, Role::App)?;
@@ -238,13 +245,15 @@ fn session_send_signal(w: WebviewWindow, core: State<Core>, v: Option<Value>) ->
 }
 
 #[tauri::command]
-fn viewer_submit_code(w: WebviewWindow, core: State<Core>, v: Option<Value>) -> R<()> {
+fn viewer_submit_code(w: WebviewWindow, core: State<Core>, v: Option<Value>, remember: Option<Value>) -> R<()> {
     need(&w, Role::Viewer)?;
     let v = arg(v);
     let Some(code) = v.as_str().filter(|s| js_len(s) <= 64 && !s.trim_matches(ppdesk_core::auth::is_js_space).is_empty()) else {
         return Ok(());
     };
-    core.with(|a| a.sm.viewer_submit_code(w.label(), code));
+    // remember：验证框里勾了「记住密码」（只有对方确认匹配的是固定密码时才保存，见 SessionManager::remember_password）
+    let remember = arg(remember) == Value::Bool(true);
+    core.with(|a| a.sm.viewer_submit_code(w.label(), code, remember));
     Ok(())
 }
 
@@ -414,6 +423,16 @@ fn overlay_hide(w: WebviewWindow, app: AppHandle) -> R<()> {
     Ok(())
 }
 
+/// 右键提示条：弹「隐藏 / 断开」菜单（v = 当前展开的会话 connId，可为空）
+#[tauri::command]
+fn overlay_context_menu(w: WebviewWindow, app: AppHandle, v: Option<Value>) -> R<()> {
+    need(&w, Role::Overlay)?;
+    let v = arg(v);
+    let conn = v.as_str().filter(|s| !s.is_empty() && js_len(s) <= 128);
+    app.state::<crate::overlay::OverlayMgr>().context_menu(&app, conn);
+    Ok(())
+}
+
 /// 页面量出的完整条宽度（CSS 像素）
 #[tauri::command]
 fn overlay_width(w: WebviewWindow, app: AppHandle, v: Option<Value>) -> R<()> {
@@ -468,6 +487,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         app_set_device_favorite,
         app_set_device_remark,
         app_remove_device,
+        app_clear_device_password,
         app_copy_text,
         app_open_external,
         app_check_permissions,
@@ -490,6 +510,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         overlay_get_sessions,
         overlay_disconnect,
         overlay_hide,
+        overlay_context_menu,
         overlay_width,
         log_page,
         crate::e2e::e2e_result,

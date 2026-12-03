@@ -136,6 +136,15 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
         "quit" | "tray-quit" => crate::quit_app(app),
         "show-main" | "tray-show" => show_main(app),
         "tray-overlay" => app.state::<crate::overlay::OverlayMgr>().show(app),
+        // 提示条右键菜单（overlay.rs context_menu）
+        id if id.starts_with(crate::overlay_logic::MENU_PREFIX) => match crate::overlay_logic::MenuAction::parse(id) {
+            Some(crate::overlay_logic::MenuAction::Hide) => app.state::<crate::overlay::OverlayMgr>().hide(app),
+            Some(crate::overlay_logic::MenuAction::Disconnect(t)) => {
+                log::info!("[overlay] 右键菜单：断开 {t}");
+                app.state::<Core>().with(|a| a.sm.overlay_disconnect(&t));
+            }
+            None => {}
+        },
         "tray-id" => {
             let id = app.state::<Core>().with(|a| a.sm.store.data.device_id.clone());
             if let Some(id) = id {

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "PP远程 Rust预览版",
+  "productName": "PP远程 Rust",
   "mainBinaryName": "PPDeskRS",
   "version": "0.2.1",
   "identifier": "dev.prompt2app.ppdesk.rs",
@@ -19,7 +19,7 @@
     "targets": ["dmg", "nsis"],
     "category": "Utility",
     "publisher": "prompt2app",
-    "shortDescription": "PP远程 Rust 预览版：远程桌面协助（与 PP远程 并存）",
+    "shortDescription": "PP远程 Rust：远程桌面协助（新版本，可与 PP远程 同时安装）",
     "copyright": "Copyright © 2026 prompt2app",
     "license": "AGPL-3.0-only",
     "resources": { "../THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt", "../../LICENSE": "LICENSE" },

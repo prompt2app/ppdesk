@@ -2,6 +2,7 @@
 //! 时钟可快进。覆盖认证、名额、尝试次数、锁定、disabled、busy、requireConfirm、kicked、pendingByes、fmac。
 use ppdesk_core::session::*;
 use ppdesk_core::store::Store;
+use ppdesk_core::vault::FakeVault;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -199,17 +200,17 @@ fn rs_to_rs_full_auth_and_fmac() {
     assert_eq!(ch["hostPlatform"], "mac");
 
     // 错误验证码
-    b.sm.viewer_submit_code(&label, "WRONG234");
+    b.sm.viewer_submit_code(&label, "WRONG234", false);
     srv.pump(&mut [&mut a, &mut b]);
     let res: Vec<Value> = viewer_msgs(&b, &label).into_iter().filter(|m| m["kind"] == "auth-result").collect();
     assert_eq!(res.last().unwrap(), &json!({"kind": "auth-result", "ok": false, "reason": "bad-code", "remaining": 4}));
     assert_eq!(viewer_msgs(&b, &label).iter().filter(|m| m["kind"] == "challenge").count(), 2, "失败后发新 challenge");
 
     // 正确（小写、带空格）
-    b.sm.viewer_submit_code(&label, " lr7b wupq ");
+    b.sm.viewer_submit_code(&label, " lr7b wupq ", false);
     srv.pump(&mut [&mut a, &mut b]);
     let res = viewer_msgs(&b, &label).into_iter().rfind(|m| m["kind"] == "auth-result").unwrap();
-    assert_eq!(res, json!({"kind": "auth-result", "ok": true}), "via/confirm 不交给 viewer");
+    assert_eq!(res, json!({"kind": "auth-result", "ok": true, "pwSaved": false, "autoAuth": false}), "via/confirm 不交给 viewer");
     let started = host_started(&a);
     assert_eq!(started.len(), 1);
     let conn = started[0].clone();
@@ -218,6 +219,7 @@ fn rs_to_rs_full_auth_and_fmac() {
     assert!(!srv.sent_by("111111111", |m| m["type"] == "session-active").is_empty());
     let ok = srv.sent_by("111111111", |m| m["data"]["kind"] == "auth-result" && m["data"]["ok"] == true);
     assert_eq!(ok[0]["data"]["via"], "temp");
+    assert_eq!(ok[0]["data"]["matched"], "temp", "0.1.10 起被控端带 matched（同 via），见 docs/protocol.md");
     assert_eq!(ok[0]["data"]["confirm"].as_str().unwrap().len(), 64);
 
     // 被控端发 offer（附 fmac），控制端校验后交给 viewer
@@ -264,7 +266,7 @@ fn five_wrong_attempts_end_session() {
     let mut srv = Server::default();
     let label = open(&mut srv, &mut a, &mut b);
     for i in 1..=5 {
-        b.sm.viewer_submit_code(&label, "WRONG234");
+        b.sm.viewer_submit_code(&label, "WRONG234", false);
         srv.pump(&mut [&mut a, &mut b]);
         let res = viewer_msgs(&b, &label).into_iter().rfind(|m| m["kind"] == "auth-result").unwrap();
         assert_eq!(res["remaining"], 5 - i);
@@ -284,7 +286,7 @@ fn peer_lock_after_ten_failures_and_global_lock() {
     for _ in 0..2 {
         let label = open(&mut srv, &mut a, &mut b);
         for _ in 0..5 {
-            b.sm.viewer_submit_code(&label, "WRONG234");
+            b.sm.viewer_submit_code(&label, "WRONG234", false);
             srv.pump(&mut [&mut a, &mut b]);
         }
         b.sm.viewer_window_closed(&label);
@@ -307,7 +309,7 @@ fn peer_lock_after_ten_failures_and_global_lock() {
     for o in others.iter_mut() {
         let label = open(&mut srv, &mut a, o);
         for _ in 0..5 {
-            o.sm.viewer_submit_code(&label, "WRONG234");
+            o.sm.viewer_submit_code(&label, "WRONG234", false);
             srv.pump(&mut [&mut a, o]);
         }
     }
@@ -328,7 +330,7 @@ fn clock_moving_backwards_keeps_failure_count() {
     let mut srv = Server::default();
     let label = open(&mut srv, &mut a, &mut b);
     for _ in 0..5 {
-        b.sm.viewer_submit_code(&label, "WRONG234");
+        b.sm.viewer_submit_code(&label, "WRONG234", false);
         srv.pump(&mut [&mut a, &mut b]);
     }
     b.sm.viewer_window_closed(&label);
@@ -336,7 +338,7 @@ fn clock_moving_backwards_keeps_failure_count() {
     clock.0.store(5_000_000, Ordering::SeqCst);
     let label = open(&mut srv, &mut a, &mut b);
     for _ in 0..5 {
-        b.sm.viewer_submit_code(&label, "WRONG234");
+        b.sm.viewer_submit_code(&label, "WRONG234", false);
         srv.pump(&mut [&mut a, &mut b]);
     }
     assert!(viewer_msgs(&b, &label).iter().any(|m| m == &json!({"kind": "bye", "reason": "locked"})), "累计 10 次仍应锁定");
@@ -360,7 +362,7 @@ fn disabled_busy_and_pending_limits() {
     let mut vs: Vec<Node> = (0..4).map(|i| node(&format!("40000000{i}"), "V", &clock)).collect();
     for (i, v) in vs.iter_mut().enumerate() {
         let label = open(&mut srv, &mut a, v);
-        v.sm.viewer_submit_code(&label, &a.sm.store.data.temp_code.clone());
+        v.sm.viewer_submit_code(&label, &a.sm.store.data.temp_code.clone(), false);
         srv.pump(&mut [&mut a, v]);
         let res = viewer_msgs(v, &label).into_iter().rfind(|m| m["kind"] == "auth-result");
         if i < 3 {
@@ -405,7 +407,7 @@ fn require_confirm_timeout_and_allow() {
     let mut srv = Server::default();
     a.sm.store.data.require_confirm = true;
     let label = open(&mut srv, &mut a, &mut b);
-    b.sm.viewer_submit_code(&label, "LR7BWUPQ");
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", false);
     srv.pump(&mut [&mut a, &mut b]);
     let (conn, seq) =
         a.fx.iter()
@@ -425,7 +427,7 @@ fn require_confirm_timeout_and_allow() {
     // 再来一次，用户允许
     b.sm.viewer_window_closed(&label);
     let label = open(&mut srv, &mut a, &mut b);
-    b.sm.viewer_submit_code(&label, "LR7BWUPQ");
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", false);
     srv.pump(&mut [&mut a, &mut b]);
     let (conn, seq) =
         a.fx.iter()
@@ -450,7 +452,7 @@ fn kicked_pending_byes_and_offline() {
     let mut b = node("222222222", "B", &clock);
     let mut srv = Server::default();
     let label = open(&mut srv, &mut a, &mut b);
-    b.sm.viewer_submit_code(&label, "LR7BWUPQ");
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", false);
     srv.pump(&mut [&mut a, &mut b]);
     // B 信令离线，期间关闭窗口：bye 进 pendingByes，重新上线后补发
     b.tr.online.store(false, Ordering::SeqCst);
@@ -525,7 +527,7 @@ fn connect_validation_and_signal_from_check() {
     b.sm.on_server_message(&json!({"type": "signal", "connId": conn, "from": "111111111", "data": {"kind": "ice", "candidate": {}}}));
     assert!(b.sm.take_effects().is_empty());
     // 对方没有任何验证方式（ys 空）：仍发空 auth
-    b.sm.viewer_submit_code(&label, "abc");
+    b.sm.viewer_submit_code(&label, "abc", false);
     let out = b.tr.out.lock().unwrap().last().cloned().unwrap();
     assert_eq!(out["data"], json!({"kind": "auth", "xs": {}, "tags": {}}));
     // 连接超时 30s：connecting 状态才生效（这里已是 auth，不应结束）
@@ -568,7 +570,7 @@ fn native_fx(n: &Node) -> Vec<Effect> {
 fn native_setup(srv: &mut Server, a: &mut Node, b: &mut Node) -> (String, String) {
     b.sm.native_viewer = true;
     let label = open(srv, a, b);
-    b.sm.viewer_submit_code(&label, "LR7BWUPQ");
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", false);
     srv.pump(&mut [a, b]);
     let conn = host_started(a)[0].clone();
     a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_HOST}));
@@ -670,4 +672,157 @@ fn stale_native_result_keeps_current_pending() {
     assert!(viewer_msgs(&b, &label).iter().any(|m| m == &json!({"kind": "offer", "native": true})));
     assert_eq!(native_fx(&b).iter().filter(|e| matches!(e, Effect::NativeSignal { .. })).count(), 1);
     assert!(!native_fx(&b).iter().any(|e| matches!(e, Effect::NativeStop { .. })));
+}
+
+// ---------------------------------------------------------------- 控制端「记住密码」（docs/protocol.md）
+
+const FIXED: &str = "Fixed#123";
+
+fn fixed_host(id: &str, clock: &Arc<FakeClock>) -> Node {
+    let mut a = node(id, "被控端", clock);
+    a.sm.store.data.verify_mode = "both".into();
+    a.sm.store.set_fixed_password(FIXED);
+    a
+}
+
+fn viewer_node(clock: &Arc<FakeClock>) -> Node {
+    let mut b = node("222222222", "控制端", clock);
+    b.sm.store.set_vault(Arc::new(FakeVault));
+    b
+}
+
+fn last_kind(n: &Node, label: &str, kind: &str) -> Value {
+    viewer_msgs(n, label).into_iter().rfind(|m| m["kind"] == kind).unwrap_or(Value::Null)
+}
+
+/// 结束这个控制会话并关窗
+fn close(srv: &mut Server, a: &mut Node, b: &mut Node, label: &str) {
+    b.sm.viewer_close(label, "closed");
+    b.sm.viewer_window_closed(label);
+    srv.pump(&mut [a, b]);
+}
+
+#[test]
+fn remember_fixed_password_then_auto_auth() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = fixed_host("111111111", &clock);
+    let mut b = viewer_node(&clock);
+    let mut srv = Server::default();
+
+    // 第一次：手动输入固定密码、勾记住 → 保存（设备还不在历史里也先记上），不明文落盘
+    let label = open(&mut srv, &mut a, &mut b);
+    assert_eq!(last_kind(&b, &label, "challenge")["autoAuth"], false);
+    b.sm.viewer_submit_code(&label, FIXED, true);
+    srv.pump(&mut [&mut a, &mut b]);
+    let res = last_kind(&b, &label, "auth-result");
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["pwSaved"], true);
+    assert!(b.sm.store.has_device_password("111111111"));
+    let cfg = std::fs::read_to_string(b.sm.store.file()).unwrap();
+    assert!(!cfg.contains(FIXED), "密码不明文落盘");
+    let dev = b.sm.devices_with_presence();
+    assert_eq!(dev[0]["savedPassword"], true);
+    assert!(dev[0].get("savedPw").is_none(), "界面只拿到布尔值");
+    close(&mut srv, &mut a, &mut b, &label);
+
+    // 第二次：不弹框，只用 fixed 份额自动认证
+    let label = open(&mut srv, &mut a, &mut b);
+    assert_eq!(last_kind(&b, &label, "challenge")["autoAuth"], true);
+    let auth = srv.sent_by("222222222", |m| m["data"]["kind"] == "auth").pop().unwrap();
+    let xs = auth["data"]["xs"].as_object().unwrap();
+    assert_eq!(xs.keys().collect::<Vec<_>>(), ["fixed"], "保存的密码只回应 fixed 份额，不拿它去碰临时码");
+    let res = last_kind(&b, &label, "auth-result");
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["autoAuth"], true);
+    assert_eq!(a.sm.get_active_sessions().len(), 1);
+    close(&mut srv, &mut a, &mut b, &label);
+
+    // 对方改了密码：自动认证失败 → 清除、提示「已失效」、新 challenge 照常弹框（不再自动试）
+    a.sm.store.set_fixed_password("New#4567");
+    let label = open(&mut srv, &mut a, &mut b);
+    let res = last_kind(&b, &label, "auth-result");
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["reason"], "bad-code");
+    assert_eq!(res["savedInvalid"], true);
+    assert!(!b.sm.store.has_device_password("111111111"), "失效的密码已清除");
+    assert!(b.fx.iter().any(|e| matches!(e, Effect::Devices)));
+    let ch: Vec<Value> = viewer_msgs(&b, &label).into_iter().filter(|m| m["kind"] == "challenge").collect();
+    assert_eq!(ch.len(), 2);
+    assert_eq!(ch[1]["autoAuth"], false, "每个会话只自动试一次");
+    // 手动输入新密码、不勾记住 → 不保存
+    b.sm.viewer_submit_code(&label, "New#4567", false);
+    srv.pump(&mut [&mut a, &mut b]);
+    let res = last_kind(&b, &label, "auth-result");
+    assert_eq!((res["ok"].clone(), res["pwSaved"].clone()), (json!(true), json!(false)));
+    assert!(!b.sm.store.has_device_password("111111111"));
+}
+
+#[test]
+fn temp_code_never_saved_and_unchecked_clears() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = fixed_host("111111111", &clock);
+    let mut b = viewer_node(&clock);
+    let mut srv = Server::default();
+    // 临时验证码 + 勾记住：不保存
+    let label = open(&mut srv, &mut a, &mut b);
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", true);
+    srv.pump(&mut [&mut a, &mut b]);
+    let res = last_kind(&b, &label, "auth-result");
+    assert_eq!((res["ok"].clone(), res["pwSaved"].clone()), (json!(true), json!(false)));
+    assert!(!b.sm.store.has_device_password("111111111"), "临时验证码每次会变，不保存");
+    close(&mut srv, &mut a, &mut b, &label);
+    // 临时码在结束后刷新了，下次用固定密码保存
+    let label = open(&mut srv, &mut a, &mut b);
+    b.sm.viewer_submit_code(&label, FIXED, true);
+    srv.pump(&mut [&mut a, &mut b]);
+    assert!(b.sm.store.has_device_password("111111111"));
+    close(&mut srv, &mut a, &mut b, &label);
+    // 对方关了固定密码（ys 里没有 fixed）：不自动试（不消耗对方的失败次数），保存的密码保留
+    a.sm.store.data.verify_mode = "temp".into();
+    let label = open(&mut srv, &mut a, &mut b);
+    assert_eq!(last_kind(&b, &label, "challenge")["autoAuth"], false);
+    assert!(srv
+        .sent_by("222222222", |m| m["data"]["kind"] == "auth" && m["connId"] == b.sm.controller_by_label(&label).unwrap().conn_id.as_str())
+        .is_empty());
+    assert!(b.sm.store.has_device_password("111111111"));
+    // 手动输入临时码、没勾记住 → 清除以前保存的
+    let code = a.sm.store.data.temp_code.clone();
+    b.sm.viewer_submit_code(&label, &code, false);
+    srv.pump(&mut [&mut a, &mut b]);
+    assert_eq!(last_kind(&b, &label, "auth-result")["ok"], true);
+    assert!(!b.sm.store.has_device_password("111111111"), "没勾记住密码：清除以前保存的");
+}
+
+#[test]
+fn old_host_without_matched_still_saves_fixed() {
+    // 0.1.9 及更早的被控端 auth-result 没有 matched：via 已被 confirm 认证，照样保存；matched 与 via 不一致则不保存
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    for (matched, want) in [(None, true), (Some(json!("temp")), false)] {
+        let mut a = fixed_host("111111111", &clock);
+        let mut b = viewer_node(&clock);
+        let mut srv = Server::default();
+        let label = open(&mut srv, &mut a, &mut b);
+        b.sm.viewer_submit_code(&label, FIXED, true);
+        // 被控端回包在路由前改写：去掉 / 篡改 matched
+        let out: Vec<Value> = std::mem::take(&mut *b.tr.out.lock().unwrap());
+        for m in out {
+            srv.route(&mut [&mut a, &mut b], "222222222", &m);
+        }
+        let mut host_out: Vec<Value> = std::mem::take(&mut *a.tr.out.lock().unwrap());
+        for m in host_out.iter_mut() {
+            if m["data"]["kind"] == "auth-result" {
+                let o = m["data"].as_object_mut().unwrap();
+                o.remove("matched");
+                if let Some(v) = &matched {
+                    o.insert("matched".into(), v.clone());
+                }
+            }
+        }
+        for m in host_out {
+            srv.route(&mut [&mut a, &mut b], "111111111", &m);
+        }
+        srv.pump(&mut [&mut a, &mut b]);
+        assert_eq!(last_kind(&b, &label, "auth-result")["ok"], true);
+        assert_eq!(b.sm.store.has_device_password("111111111"), want, "matched = {matched:?}");
+    }
 }

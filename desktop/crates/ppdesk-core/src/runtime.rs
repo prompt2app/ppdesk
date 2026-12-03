@@ -53,6 +53,8 @@ pub struct CoreConfig {
     pub auto_accept: bool,
     /// 测试钩子目录（dev-flags）：AppState 变化时原子写 state.json
     pub e2e_dir: Option<PathBuf>,
+    /// 「记住密码」的系统加密（[`crate::vault::platform`]；测试用 FakeVault）
+    pub vault: Arc<dyn crate::vault::Vault>,
 }
 
 struct Inner {
@@ -75,7 +77,8 @@ pub struct Core(Arc<Inner>);
 impl Core {
     /// 在当前 tokio 运行时里创建核心（需在运行时上下文内调用）；`ui` 稍后用 [`Core::start`] 提供
     pub fn new(cfg: CoreConfig) -> Core {
-        let store = Store::open(&cfg.user_data);
+        let mut store = Store::open(&cfg.user_data);
+        store.set_vault(cfg.vault.clone());
         let transport = Arc::new(SignalTransport(OnceLock::new()));
         let sm = SessionManager::new(
             store,

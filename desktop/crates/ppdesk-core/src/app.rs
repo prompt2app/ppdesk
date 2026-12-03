@@ -250,6 +250,16 @@ impl AppCore {
         self.sm.store.remove_device(id);
         Ok(())
     }
+
+    /// 清除「记住密码」保存的对方密码；原来有才返回 true
+    pub fn clear_device_password(&mut self, id: &Value) -> Result<bool, String> {
+        let id = id.as_str().filter(|s| crate::store::is_device_id(s)).ok_or("参数错误")?;
+        let had = self.sm.store.clear_device_password(id);
+        if had {
+            log::info!("[app] 已清除保存的设备密码");
+        }
+        Ok(had)
+    }
 }
 
 #[cfg(test)]

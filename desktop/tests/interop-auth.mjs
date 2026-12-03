@@ -238,9 +238,9 @@ async function main() {
   let st = await startRust();
   assert(st.allowRemote === true && st.verifyMode === 'both' && st.hasFixedPassword === true, 'Rust 配置读取：' + JSON.stringify(st));
   assert(/^[A-HJ-NP-Z2-9]{8}$/.test(st.tempCode), '临时码格式：' + st.tempCode);
-  // 发布名与 Electron 版不同（SPEC-RS §19）：启动日志里是预览版名字与 Bundle ID，界面版本带「Rust预览版」
-  assert(/PP远程 Rust预览版 \d+\.\d+\.\d+ Rust预览版（dev\.prompt2app\.ppdesk\.rs）启动/.test(rustLog()), 'Rust 启动日志应带预览版名字与标识：' + rustLog().split('\n')[0]);
-  assert(/^\d+\.\d+\.\d+ Rust预览版$/.test(st.version), 'AppState.version 应带「Rust预览版」：' + st.version);
+  // 发布名与 Electron 版不同（SPEC-RS §19）：启动日志里是「PP远程 Rust」与 Bundle ID，界面版本带「Rust」
+  assert(/PP远程 Rust \d+\.\d+\.\d+ Rust（dev\.prompt2app\.ppdesk\.rs）启动/.test(rustLog()), 'Rust 启动日志应带产品名与标识：' + rustLog().split('\n')[0]);
+  assert(/^\d+\.\d+\.\d+ Rust$/.test(st.version), 'AppState.version 应是「<版本> Rust」：' + st.version);
   const rsId = st.deviceId;
   const code1 = st.tempCode;
 

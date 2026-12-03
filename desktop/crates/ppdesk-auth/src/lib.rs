@@ -359,6 +359,35 @@ pub fn viewer_finish(keys: &[(VerifyType, SessionKey)], via: &str, confirm: &str
     }
 }
 
+// ---------------------------------------------------------------- 控制端「记住密码」（docs/protocol.md，与 Electron 版 auth.rememberDecision 相同）
+
+/// 认证成功后对这台设备保存的密码怎么处理
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remember {
+    Save,
+    Clear,
+    Keep,
+}
+
+/// - `remember`：用户在验证框里勾没勾「记住密码」；没勾就清除以前保存的
+/// - `via`：auth-result 里被 confirm 认证过的验证方式（viewer_finish 用 keys[via] 校验，改不了）
+/// - `matched`：0.1.10 起被控端显式给出的同一个值；有且与 via 不一致就不保存（保守）。老被控端没有这个字段，照样按 via 保存
+///
+/// 只保存固定密码（临时验证码每次会变）
+pub fn remember_decision(remember: bool, via: &str, matched: Option<&str>) -> Remember {
+    if !remember {
+        return Remember::Clear;
+    }
+    if matched.is_some_and(|m| m != via) {
+        return Remember::Keep;
+    }
+    if via == VerifyType::Fixed.as_str() {
+        Remember::Save
+    } else {
+        Remember::Keep
+    }
+}
+
 // ---------------------------------------------------------------- DTLS 指纹绑定
 
 /// 在 `s[i..]` 上尝试匹配 JS 正则 `^a=fingerprint:([A-Za-z0-9-]+)\s+([0-9A-Fa-f:]+)\s*$`（m 标志），
@@ -443,6 +472,17 @@ pub fn gen_temp_code() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remember_decision_like_electron() {
+        assert_eq!(remember_decision(true, "fixed", Some("fixed")), Remember::Save);
+        assert_eq!(remember_decision(true, "fixed", None), Remember::Save, "老被控端没有 matched：via 已被 confirm 认证，照样保存");
+        assert_eq!(remember_decision(true, "temp", Some("temp")), Remember::Keep, "临时验证码不保存");
+        assert_eq!(remember_decision(true, "temp", None), Remember::Keep);
+        assert_eq!(remember_decision(true, "fixed", Some("temp")), Remember::Keep, "matched 与 via 不一致不保存");
+        assert_eq!(remember_decision(false, "fixed", Some("fixed")), Remember::Clear, "没勾记住密码：清除以前保存的");
+        assert_eq!(remember_decision(false, "temp", None), Remember::Clear);
+    }
 
     #[test]
     fn roundtrip_random_handshakes() {

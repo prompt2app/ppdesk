@@ -28,6 +28,11 @@ pub fn fake_screen_count() -> u32 {
     std::env::var("PPDESK_FAKE_SCREEN").ok().and_then(|v| v.parse::<u32>().ok()).map(|n| n.min(2)).unwrap_or(0)
 }
 
+/// PPDESK_FAKE_SAFESTORAGE=1（与 Electron 版同名）：「记住密码」用假的加密，不碰系统钥匙串 / DPAPI（e2e）
+pub fn fake_safe_storage() -> bool {
+    flag("PPDESK_FAKE_SAFESTORAGE")
+}
+
 pub fn fake_input() -> bool {
     flag("PPDESK_FAKE_INPUT")
 }
@@ -116,6 +121,9 @@ pub fn describe() -> String {
     }
     if fake_input() {
         v.push("FAKE_INPUT");
+    }
+    if fake_safe_storage() {
+        v.push("FAKE_SAFESTORAGE");
     }
     if fake_loss() > 0.0 {
         v.push("FAKE_LOSS");

@@ -1,14 +1,14 @@
-// 安装包检查（SPEC-RS §19）：Rust 预览版的 dmg / NSIS 安装包与 Electron 版 PP远程 并存、互不覆盖，第三方声明在包里。
+// 安装包检查（SPEC-RS §19）：PP远程 Rust 的 dmg / NSIS 安装包与 Electron 版 PP远程 并存、互不覆盖，第三方声明在包里。
 //   mac：node desktop/tests/package-check.mjs --dmg <文件> [--arch arm64|x64] [--launch]
 //     挂载 dmg（只读、不弹 Finder）→ 核对 .app 名、Info.plist（CFBundleIdentifier / CFBundleName / CFBundleExecutable / 版本、权限用途说明）、
 //     THIRD_PARTY_NOTICES.txt（含 libvpx LICENSE / PATENTS）与 LICENSE、可执行文件架构、ad-hoc 签名、dmg 里的 /Applications 链接；
 //     --launch：把 .app 复制到临时目录后启动一次（--hidden，信令指向不存在的本机端口，不在线上服务器注册设备），
 //     核对日志写在新的配置目录 ~/Library/Application Support/dev.prompt2app.ppdesk.rs、Electron 版的 PP远程 目录没被改动，然后只停自己启动的进程。
 //   Windows：node desktop/tests/package-check.mjs --nsis <文件> [--launch]
-//     静默安装到临时目录（/S /D=）→ 核对 PPDeskRS.exe、THIRD_PARTY_NOTICES.txt、LICENSE、卸载项（HKCU …\Uninstall\PP远程 Rust预览版）、
+//     静默安装到临时目录（/S /D=）→ 核对 PPDeskRS.exe、THIRD_PARTY_NOTICES.txt、LICENSE、卸载项（HKCU …\Uninstall\PP远程 Rust）、
 //     快捷方式名；--launch 同上（配置目录 %APPDATA%\dev.prompt2app.ppdesk.rs）；最后静默卸载，核对卸载项与程序文件都已删除。
 //     不碰已安装的 Electron 版（它的安装目录、卸载项、%APPDATA%\PP远程 只读不写）。
-//   静态：node desktop/tests/package-check.mjs --static（只查 tauri.conf、图标与 Electron 版不同且是橙色「RS」版、界面里的应用名）
+//   静态：node desktop/tests/package-check.mjs --static（只查 tauri.conf、图标与 Electron 版不同且带橙色「RS」角标、界面里的应用名）
 // 退出码 0 = 全部通过。结果追加到 $GITHUB_STEP_SUMMARY（若有）。
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -107,11 +107,12 @@ function decodePng(buf) {
   }
   return { w, h, px };
 }
-/** 橙色像素（Rust 预览版的主色）占比 */
-function orangeRatio(file) {
+/** 橙色像素占比；corner = 只看右下角（x ≥ 一半、y ≥ 60%，「RS」角标所在） */
+function orangeRatio(file, corner = false) {
   const { w, h, px } = decodePng(fs.readFileSync(file));
   let n = 0, all = 0;
   for (let i = 0; i < w * h; i++) {
+    if (corner && ((i % w) < w / 2 || Math.floor(i / w) < h * 0.6)) continue;
     const [r, g, b, a] = [px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]];
     if (a < 128) continue;
     all++;
@@ -125,14 +126,14 @@ function checkBranding() {
   const EL_BUILD = path.join(DESKTOP, '..', 'build');
   const elIcons = fs.readdirSync(EL_BUILD).filter((f) => /\.(png|icns|ico)$/.test(f)).map((f) => sha(path.join(EL_BUILD, f)));
   const mine = ['icon.png', '32x32.png', '128x128.png', '128x128@2x.png', 'icon.icns', 'icon.ico'];
-  check(mine.every((f) => fs.existsSync(path.join(ICONS, f)) && !elIcons.includes(sha(path.join(ICONS, f)))), `Rust 预览版图标（${mine.join(' / ')}）与 Electron 版 build/ 下的图标都不同`);
+  check(mine.every((f) => fs.existsSync(path.join(ICONS, f)) && !elIcons.includes(sha(path.join(ICONS, f)))), `PP远程 Rust 图标（${mine.join(' / ')}）与 Electron 版 build/ 下的图标都不同`);
   for (const f of ['32x32.png', '128x128.png']) {
-    const r = orangeRatio(path.join(ICONS, f));
-    check(r > 0.08, `${f} 是橙色「RS」版（橙色像素 ${(r * 100).toFixed(0)}%）`);
+    const r = orangeRatio(path.join(ICONS, f), true);
+    check(r > 0.2, `${f} 右下角有橙色「RS」角标（右下角橙色像素 ${(r * 100).toFixed(0)}%）`);
   }
-  check(orangeRatio(path.join(EL_BUILD, 'icon.png')) < 0.02, 'Electron 版图标不是橙色（两者一眼能区分）');
+  check(orangeRatio(path.join(EL_BUILD, 'icon.png'), true) < 0.02, 'Electron 版图标右下角没有橙色（两者一眼能区分）');
   const ui = (f) => fs.readFileSync(path.join(DESKTOP, 'ui', f), 'utf8');
-  check(/ED\.appName/.test(ui('viewer/viewer.js')) && /appName: boot\.appName/.test(ui('bridge/ppdesk-bridge.js')), '查看窗口标题用壳提供的应用名（Rust 预览版显示「' + PRODUCT + '」）');
+  check(/ED\.appName/.test(ui('viewer/viewer.js')) && /appName: boot\.appName/.test(ui('bridge/ppdesk-bridge.js')), '查看窗口标题用壳提供的应用名（显示「' + PRODUCT + '」）');
   check(!/为PP远程开启|勾选「PP远程」/.test(ui('app/app.js')) && /APP_NAME/.test(ui('app/app.js')), 'mac 授权提示里的应用名用壳提供的名字');
   check(/"appName": crate::brand::PRODUCT_NAME/.test(fs.readFileSync(path.join(DESKTOP, 'src-tauri', 'src', 'ui.rs'), 'utf8')), '壳把 brand::PRODUCT_NAME 注入页面（__PPDESK_BOOT__.appName）');
 }
@@ -162,10 +163,10 @@ async function launchOnce(exe, configBase) {
   const p = spawn(exe, ['--hidden'], { env, stdio: 'ignore' });
   let exited = null;
   p.on('exit', (c, s) => (exited = `${c ?? s}`));
-  const re = new RegExp(`${PRODUCT} ${VERSION.replace(/\./g, '\\.')} Rust预览版（${ID.replace(/\./g, '\\.')}）启动`);
+  const re = new RegExp(`${PRODUCT} ${VERSION.replace(/\./g, '\\.')} Rust（${ID.replace(/\./g, '\\.')}）启动`);
   const line = await waitFor(() => readOr(logFile).slice(logBefore).split('\n').find((l) => re.test(l)), 30000);
   check(!!line, `启动后日志写在新配置目录 ${logFile}${line ? '：' + line.slice(0, 160) : exited ? `（进程已退出 ${exited}）` : '（30 秒内没有启动行）'}`);
-  check(line && line.includes(dataDir), 'userData 是预览版自己的目录');
+  check(line && line.includes(dataDir), 'userData 是 Rust 版自己的目录（' + ID + '）');
   await sleep(2000);
   check(exited === null, `启动 2 秒后进程仍在运行${exited ? `（已退出 ${exited}）` : ''}`);
   check(fs.existsSync(path.join(dataDir, 'config.json')), '新配置目录里生成了 config.json');
@@ -198,7 +199,7 @@ async function checkDmg(dmg) {
     check(pl('CFBundleIdentifier') === ID && ID !== EL.appId, `CFBundleIdentifier = ${pl('CFBundleIdentifier')}（Electron 版 ${EL.appId}）`);
     check(pl('CFBundleName') === PRODUCT && pl('CFBundleName') !== EL.productName, `CFBundleName = ${pl('CFBundleName')}`);
     const icns = path.join(app, 'Contents', 'Resources', pl('CFBundleIconFile').replace(/(\.icns)?$/, '.icns'));
-    check(fs.existsSync(icns) && sha(icns) === sha(path.join(DESKTOP, 'src-tauri', 'icons', 'icon.icns')), `App 图标是 Rust 预览版的橙色「RS」图标（${path.basename(icns)}）`);
+    check(fs.existsSync(icns) && sha(icns) === sha(path.join(DESKTOP, 'src-tauri', 'icons', 'icon.icns')), `App 图标是带橙色「RS」角标的 Rust 版图标（${path.basename(icns)}）`);
     check(pl('CFBundleExecutable') === BIN, `CFBundleExecutable = ${pl('CFBundleExecutable')}`);
     check(pl('CFBundleShortVersionString') === VERSION, `版本 ${pl('CFBundleShortVersionString')}`);
     check(pl('NSScreenCaptureUsageDescription').startsWith(PRODUCT), `屏幕录制用途说明：${pl('NSScreenCaptureUsageDescription')}`);

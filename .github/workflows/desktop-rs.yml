@@ -41,7 +41,7 @@ jobs:
           git diff --exit-code -- testdata/
       - name: desktop/ui 与 src/renderer 同步
         run: node scripts/sync-ui.mjs --check
-      - name: 与 Electron 版区分（图标是橙色「RS」版、窗口标题 / 授权提示用预览版名字）
+      - name: 与 Electron 版区分（图标带橙色「RS」角标、窗口标题 / 授权提示用「PP远程 Rust」）
         run: node tests/package-check.mjs --static
       - name: Rust 工具链（版本由 desktop/rust-toolchain.toml 决定）
         run: rustup show

@@ -1,4 +1,5 @@
-; PP远程 Rust预览版 NSIS 安装钩子（tauri.conf.json → bundle.windows.nsis.installerHooks）
+﻿; PP远程 Rust NSIS 安装钩子（tauri.conf.json → bundle.windows.nsis.installerHooks）
+; 本文件带 UTF-8 BOM：里面有中文字符串（旧产品名），NSIS 靠 BOM 才按 UTF-8 读，否则按系统代码页读成乱码
 ; Tauri 自带模板在静默（/S）安装时也会建桌面快捷方式（完成页被跳过，模板直接创建）。
 ; 批量部署 / 自动化测试里静默安装不该往桌面上放图标：/S 安装默认不新建桌面快捷方式，
 ; 需要时加 /DESKTOP；本来就有的快捷方式（覆盖安装）保留。被动模式（/P，有进度条）和普通安装不变。
@@ -6,7 +7,40 @@
 
 Var PPDeskHadDesktopLnk
 
+; 0.2.0 叫「PP远程 Rust预览版」：安装目录 %LOCALAPPDATA%\PP远程 Rust预览版、卸载项和快捷方式都用这个名字。
+; 0.2.1 起改名「PP远程 Rust」（identifier / 可执行文件名 / 用户数据目录不变，设备 ID 和配置照旧），
+; 安装新版前先静默卸载旧名字的安装（不加 /DELETEAPPDATA，数据保留），免得开始菜单 / 卸载列表里出现两个。
+!define PPDESK_LEGACY_NAME "PP远程 Rust预览版"
+!define PPDESK_LEGACY_UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PPDESK_LEGACY_NAME}"
+
+!macro PPDeskRemoveLegacy
+  Push $R1
+  Push $R2
+  ReadRegStr $R1 HKCU "${PPDESK_LEGACY_UNINSTKEY}" "InstallLocation"
+  ${If} $R1 != ""
+    ; InstallLocation 带引号
+    StrCpy $R2 $R1 1
+    ${If} $R2 == '"'
+      StrCpy $R1 $R1 "" 1
+      StrCpy $R1 $R1 -1
+    ${EndIf}
+    ${If} ${FileExists} "$R1\uninstall.exe"
+    ${AndIf} $R1 != $INSTDIR
+      DetailPrint "卸载旧名字的安装「${PPDESK_LEGACY_NAME}」（保留数据）：$R1"
+      ; _?= 让卸载程序就地运行并等它结束（不复制到临时目录）；之后自己删掉卸载程序和空目录
+      ExecWait '"$R1\uninstall.exe" /S _?=$R1'
+      Delete "$R1\uninstall.exe"
+      RMDir "$R1"
+    ${EndIf}
+    DeleteRegKey HKCU "${PPDESK_LEGACY_UNINSTKEY}"
+    DeleteRegKey HKCU "${MANUKEY}\${PPDESK_LEGACY_NAME}"
+  ${EndIf}
+  Pop $R2
+  Pop $R1
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro PPDeskRemoveLegacy
   StrCpy $PPDeskHadDesktopLnk 0
   IfFileExists "$DESKTOP\${PRODUCTNAME}.lnk" 0 +2
     StrCpy $PPDeskHadDesktopLnk 1

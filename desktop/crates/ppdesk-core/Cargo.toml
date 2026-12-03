@@ -12,3 +12,11 @@ serde_json.workspace = true
 tokio.workspace = true
 log.workspace = true
 uuid.workspace = true
+# 「记住密码」：mac 用钥匙串里的主密钥 + AES-256-GCM（ring 已经因 rustls 在依赖树里）
+ring = "0.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography"] }

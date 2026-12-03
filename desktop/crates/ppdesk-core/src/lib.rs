@@ -5,6 +5,7 @@ pub mod filelog;
 pub mod runtime;
 pub mod session;
 pub mod store;
+pub mod vault;
 
 pub use app::{platform_name, AppCore, AppInfo};
 pub use ppdesk_auth as auth;

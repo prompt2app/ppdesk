@@ -1070,6 +1070,9 @@ M3 完成后的代码审查列出 14 条（含 1 blocker、6 major），逐条�
 | 22 | 图标、窗口标题和 Electron 版分不清；mac 授权提示里写「PP远程」 | 成立 | 新图标由 `scripts/build-rs-icons.mjs` 从 build/icon.svg 派生（下半个 P 改橙色 + 右下角「RS」角标，Windows 底板铺满），icns / ico / png / 托盘全换；壳把 `brand::PRODUCT_NAME` 注入页面（`__PPDESK_BOOT__.appName`），查看窗口标题、mac 授权提示用它。`package-check.mjs --static`（CI vectors 任务）核对图标与 Electron 版不同且是橙色版、界面用壳提供的名字；dmg 检查核对 .app 里的 icns |
 | 23 | 同一局域网却走了中转时（mac 本地网络权限被关）只在工具栏小字提示 | 成立 | rtc-common `localNetworkPrompt`（单测在 test/unit/network.test.js，CI interop-mac 跑）：mac 上弹系统提示框（每次运行一次），「打开系统设置」→ `x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork`（与 Electron 版 openPermissionSettings('localNetwork') 同一链接） |
 | 24 | Windows libvpx 声明写 1.17.0，实际 vcpkg 给的是 1.16.0；静默安装 /S 也建桌面快捷方式 | 成立 | `check-licenses.mjs` 分别登记 mac 1.17.0 / Windows 1.16.0（vcpkg spdx 版本不符时 CI 失败，提示改登记）；NSIS `installerHooks`（`src-tauri/windows/hooks.nsh`）：/S 安装默认不新建桌面快捷方式（`/DESKTOP` 可要），覆盖安装保留原有的；package-check 核对 |
+| 25 | （0.2.1 用户决定）产品显示名去掉「预览版」 | — | 产品名「PP远程 Rust」（brand.rs / tauri.conf / Info.plist / 托盘 / 窗口标题）；主界面左上角「PP远程」后加橙色「Rust」小标（app.js 按壳注入的 appName 显示，Electron 版没有），左下角版本「v0.2.1 Rust」；安装包名去掉 `-preview`。identifier、可执行名、userData **不变**（保住已授权的权限和设备 ID）。Windows 安装目录 / 卸载项随产品名变，`hooks.nsh`（带 UTF-8 BOM，NSIS 才按 UTF-8 读中文旧名）在 PREINSTALL 里读旧卸载项 `PP远程 Rust预览版` 的 InstallLocation，`uninstall.exe /S _?=<目录>` 就地静默卸载（不加 /DELETEAPPDATA）并删旧注册表项；mac 旧 .app 由用户删。图标改用用户选定的方案 A：原图标不动、右下角橙色「RS」角标（package-check 核对右下角橙色占比） |
+| 26 | （0.2.1 用户需求）被控端提示条加右键菜单 | — | 与 Electron 版 3577447 / 6c525c7 一致：`overlay_logic::context_menu_items`（纯函数 + 单测）给「隐藏提示条（本次远控期间）/ 断开此远程控制 / 全部断开」，`overlay.rs context_menu` 用 Tauri 原生菜单 `popup_menu`，点击在 `on_menu_event` 按 `ovm:` 前缀分派；隐藏仍走 `OverlayMgr::hide`（远程输入后 1.5s 内拒绝）。Tauri 版拖动用 `startDragging`（只在左键），右键照常触发页面 contextmenu，不需要 Electron e435ddc 的 system-context-menu 拦截 |
+| 27 | （0.2.1 用户需求）控制端「记住密码」，与 Electron 0.1.10（5782dbd）互通 | — | 协议见仓库 docs/protocol.md（main 分支）：被控端成功回包加 `matched`（同 via）；控制端 `auth::remember_decision`（勾了 + via=fixed + matched 缺省或一致才保存，临时码不存，没勾则清除）；第一个带 `ys.fixed` 的 challenge 且有保存的密码 → 只回应 fixed 份额自动认证，viewer 不弹框（challenge 带 `autoAuth`）；bad-code → 清除并 `savedInvalid` 提示；每个会话只试一次，「重新连接」重置。存储 `ppdesk-core::vault`：mac 钥匙串里一把随机主密钥 + AES-256-GCM（AAD=设备 ID，`kc:`），Windows DPAPI（附加熵含设备 ID，`dpapi:`），Linux 不保存；config.json `devices[].savedPw` 只认这些前缀，界面只拿 `savedPassword` 布尔值。测试：ppdesk-auth / store / vault 单测、ppdesk-core/tests/session.rs 3 个流程、rs-to-electron e2e 4 步（PPDESK_FAKE_SAFESTORAGE=1 不碰钥匙串）、mac 真钥匙串 `--ignored` 测试 |
 
 ## 19. 预览版发布：与 Electron 版并存（2026-12-03）
 
@@ -1079,16 +1082,16 @@ M3 完成后的代码审查列出 14 条（含 1 blocker、6 major），逐条�
 
 | 项 | Electron 版 | Rust 预览版 | 由什么决定 |
 |---|---|---|---|
-| productName | `PP远程` | `PP远程 Rust预览版` | mac .app 名 / CFBundleName / 菜单名；NSIS 安装目录、卸载项键名、开始菜单与桌面快捷方式名 |
+| productName | `PP远程` | `PP远程 Rust`（0.2.0 为 `PP远程 Rust预览版`） | mac .app 名 / CFBundleName / 菜单名；NSIS 安装目录、卸载项键名、开始菜单与桌面快捷方式名 |
 | identifier | `dev.prompt2app.ppdesk` | `dev.prompt2app.ppdesk.rs` | CFBundleIdentifier（TCC 授权、~/Library/WebKit 与 Caches）、单实例锁（mac `/tmp/<id>_…_si.sock`，Windows 互斥量 `<id>-sim`）、快捷方式 AppUserModelID |
 | mainBinaryName | `PP远程(.exe)` | `PPDeskRS(.exe)` | 进程名（Clash PROCESS-NAME 规则）、NSIS 安装 / 卸载时检查「程序是否在运行」 |
 | userData | `<配置目录>/PP远程` | `<配置目录>/dev.prompt2app.ppdesk.rs` | config.json（设备 ID、deviceKey、历史设备、设置）、`logs/ppdesk.log`、WebView2 数据 `webview/`；NSIS 卸载勾「删除应用数据」删的正是它 |
-| Windows 安装 | `%LOCALAPPDATA%\Programs\ppdesk`，`HKCU\…\Uninstall\{GUID}` | `%LOCALAPPDATA%\PP远程 Rust预览版`，`HKCU\…\Uninstall\PP远程 Rust预览版`、`HKCU\Software\prompt2app\PP远程 Rust预览版` | Tauri NSIS 模板（currentUser） |
+| Windows 安装 | `%LOCALAPPDATA%\Programs\ppdesk`，`HKCU\…\Uninstall\{GUID}` | `%LOCALAPPDATA%\PP远程 Rust`，`HKCU\…\Uninstall\PP远程 Rust`、`HKCU\Software\prompt2app\PP远程 Rust`（0.2.1 安装时 hooks.nsh 静默卸载 0.2.0 的「PP远程 Rust预览版」并删它的注册表项，数据保留） | Tauri NSIS 模板（currentUser） |
 | 开机自启 | Login Items / Run | **未实现**（`launchAtLogin` 只记设置），默认关 | — |
 | URL scheme / 计划任务 | 无 | 无 | — |
-| 界面显示的版本 | `0.1.9` | `0.2.1 Rust预览版`（也上报信令 `register.version`，≤ 32 字符） | `brand::display_version` |
+| 界面显示的版本 | `0.1.9` | `0.2.1 Rust`（也上报信令 `register.version`，≤ 32 字符） | `brand::display_version` |
 
-托盘提示、主窗口 / 悬浮条标题、mac 应用菜单（关于 / 隐藏 / 退出）都用 productName；Info.plist 的权限用途说明以「PP远程 Rust预览版」开头，系统授权弹窗里能分清两个版本。
+托盘提示、主窗口 / 悬浮条标题、mac 应用菜单（关于 / 隐藏 / 退出）都用 productName；Info.plist 的权限用途说明以「PP远程 Rust」开头，系统授权弹窗里能分清两个版本。
 界面（`ui/`，从 Electron 同步的生成物）里的「PP远程」文案大多不改；查看窗口标题、mac 授权提示用壳注入的 `__PPDESK_BOOT__.appName`（0.2.1 起，§18.17 #22）。环境变量 `PPDESK_SERVER` / `PPDESK_USER_DATA` 与 Electron 版同名（只在显式设置时生效）。
 
 ### 19.2 打包与发布（`.github/workflows/release-rs.yml`）

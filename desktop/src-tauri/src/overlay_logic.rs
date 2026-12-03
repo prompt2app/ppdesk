@@ -265,6 +265,54 @@ pub fn restore_anchor(saved: Option<&Saved>, displays: &[(Rect, Rect, f64)]) -> 
     Some((default_anchor(*wa, *sc), false, 0))
 }
 
+/// 右键提示条的菜单项（与 Electron 版 overlay-logic.contextMenuItems 一致）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    /// 隐藏提示条（仍走 [`crate::overlay::OverlayMgr::hide`]：远程输入刚发生时拒绝，控制端不能借右键替本机用户隐藏）
+    Hide,
+    /// 断开某个会话（connId）或全部（"all"）
+    Disconnect(String),
+}
+
+/// 菜单项 id 的前缀（app.on_menu_event 里按它分派）
+pub const MENU_PREFIX: &str = "ovm:";
+
+impl MenuAction {
+    pub fn id(&self) -> String {
+        match self {
+            MenuAction::Hide => format!("{MENU_PREFIX}hide"),
+            MenuAction::Disconnect(t) => format!("{MENU_PREFIX}disconnect:{t}"),
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<MenuAction> {
+        let rest = id.strip_prefix(MENU_PREFIX)?;
+        if rest == "hide" {
+            return Some(MenuAction::Hide);
+        }
+        let t = rest.strip_prefix("disconnect:")?;
+        (!t.is_empty()).then(|| MenuAction::Disconnect(t.to_string()))
+    }
+}
+
+/// 右键菜单：
+/// - 托盘图标不在时不给「隐藏」：隐藏后本机用户得能从托盘找回来
+/// - 当前展开的会话有 connId 才给「断开此远程控制」
+/// - 同时有多个会话才给「全部断开」
+pub fn context_menu_items(can_hide: bool, conn_id: Option<&str>, session_count: usize) -> Vec<(MenuAction, &'static str)> {
+    let mut items = vec![];
+    if can_hide {
+        items.push((MenuAction::Hide, "隐藏提示条（本次远控期间）"));
+    }
+    if let Some(c) = conn_id.filter(|c| !c.is_empty()) {
+        items.push((MenuAction::Disconnect(c.to_string()), "断开此远程控制"));
+    }
+    if session_count > 1 {
+        items.push((MenuAction::Disconnect("all".into()), "全部断开"));
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +398,26 @@ mod tests {
         assert_eq!(full_width(Some(100.0), 1920.0), FULL_MIN_W);
         assert_eq!(full_width(Some(2000.0), 1920.0), FULL_MAX_W);
         assert_eq!(full_width(Some(500.0), 400.0), 400.0);
+    }
+
+    #[test]
+    fn context_menu_items_like_electron() {
+        let labels = |v: Vec<(MenuAction, &str)>| v.into_iter().map(|(_, l)| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(labels(context_menu_items(true, Some("c1"), 1)), ["隐藏提示条（本次远控期间）", "断开此远程控制"]);
+        assert_eq!(labels(context_menu_items(false, Some("c1"), 1)), ["断开此远程控制"], "没有托盘不给隐藏");
+        assert_eq!(labels(context_menu_items(true, None, 1)), ["隐藏提示条（本次远控期间）"]);
+        assert_eq!(labels(context_menu_items(true, Some(""), 1)), ["隐藏提示条（本次远控期间）"], "空 connId 不给断开");
+        let v = context_menu_items(true, Some("c2"), 2);
+        assert_eq!(v[1].0, MenuAction::Disconnect("c2".into()));
+        assert_eq!(v[2], (MenuAction::Disconnect("all".into()), "全部断开"));
+        assert!(context_menu_items(false, None, 1).is_empty());
+        // id 往返
+        for (a, _) in v {
+            assert_eq!(MenuAction::parse(&a.id()), Some(a));
+        }
+        assert_eq!(MenuAction::parse("tray-quit"), None);
+        assert_eq!(MenuAction::parse("ovm:disconnect:"), None);
+        assert_eq!(MenuAction::parse("ovm:other"), None);
     }
 
     #[test]

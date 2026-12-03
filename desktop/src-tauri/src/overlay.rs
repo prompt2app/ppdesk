@@ -295,6 +295,38 @@ impl OverlayMgr {
         });
     }
 
+    /// 右键提示条（完整条；小标签点击穿透收不到右键）：弹「隐藏提示条 / 断开此远程控制 / 全部断开」菜单，
+    /// 与 Electron 版 3577447 / 6c525c7 相同。菜单点击在 [`crate::ui::setup_menu`] 的 on_menu_event 里按 `ovm:` 前缀分派
+    pub fn context_menu(&self, app: &AppHandle, conn_id: Option<&str>) {
+        let (can_hide, ids) = {
+            let g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(inner) = g.as_ref() else { return };
+            (inner.can_hide, inner.conn_ids.clone())
+        };
+        // 只认当前确实在被控的会话
+        let conn_id = conn_id.filter(|c| ids.iter().any(|x| x == c));
+        let items = lg::context_menu_items(can_hide, conn_id, ids.len());
+        if items.is_empty() {
+            return;
+        }
+        let Some(w) = app.get_webview_window(OVERLAY) else { return };
+        let built: tauri::Result<tauri::menu::Menu<tauri::Wry>> = (|| {
+            let menu = tauri::menu::Menu::new(app)?;
+            for (a, label) in &items {
+                menu.append(&tauri::menu::MenuItem::with_id(app, a.id(), *label, true, None::<&str>)?)?;
+            }
+            Ok(menu)
+        })();
+        match built {
+            Ok(menu) => {
+                if let Err(e) = w.popup_menu(&menu) {
+                    log::warn!("[overlay] 弹出右键菜单失败 {e}");
+                }
+            }
+            Err(e) => log::warn!("[overlay] 建右键菜单失败 {e}"),
+        }
+    }
+
     /// 托盘「显示提示条」
     pub fn show(&self, app: &AppHandle) {
         self.with(app, |inner| {
