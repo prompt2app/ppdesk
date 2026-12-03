@@ -1061,6 +1061,7 @@ M3 完成后的代码审查列出 14 条（含 1 blocker、6 major），逐条�
 | 13 | libvpx 等静态链接的原生库不在许可检查范围，安装包没附第三方声明 | 成立 | `check-licenses.mjs` 登记原生依赖（版本须与构建脚本一致），`--native-dir` 核对实际链接的 libvpx（vcpkg 看 spdx 的版本与许可）；生成 `THIRD_PARTY_NOTICES.txt`（libvpx LICENSE / PATENTS + 全部 Rust 依赖的许可文本，相同文本合并）提交进仓库，`bundle.resources` 打进安装包，依赖变了没重新生成时 CI 失败。vcpkg 端口仍未锁版本（manifest baseline 要改 CI 的 vcpkg 用法，留到 M6） |
 | 14 | RTP 通道无界（与 #7、#8 同源） | 成立 | 见 #7、#8 |
 | 15 | （处理后 CI 新发现）Windows 原生 5% 丢包步骤 30 秒不出画面：接收 30fps、解码 0 | 成立 | 开局关键帧第一个包（SPS/PPS）丢了时，组帧器会从 IDR slice 组出没有参数集的关键帧；新建的 MF 解码器只会一直要输入、不报错，也没人再请求关键帧（VT 会报错所以 mac 能恢复）。解码前检查：H.264 解码器还没见过参数集时，缺 SPS/PPS 的关键帧按解码失败请求关键帧；任何解码器连续 30 帧没有输出也请求关键帧。CI 复跑：Windows 丢包 5 秒解码 155 帧、恢复 35 包、放弃 0 |
+| 16 | （预览版真机测试，win188）Rust 被控端在 win188（Win11 22000，GTX 1050 Ti 未接显示器，另有 GameViewer 虚拟显卡）上一直不出画面：控制端停在「验证通过，正在等待对方画面」 | 成立（`probe` 复现：DuplicateOutput 成功，AcquireNextFrame 一直超时，4 秒 0 帧；Electron 被控端在同一台机器有画面） | 抓屏线程记录 DXGI 建好的时刻，1 秒内一帧都没给就本次抓屏改用 GDI、不再重试 DXGI（log `DXGI 1000ms 内没有给出画面…改用 GDI 抓屏`）。修复后同一台机器 `probe` 4 秒 41 帧（GDI 2560×1440 约 13fps）。正常机器上 DXGI 第一次取帧就给整屏，不受影响 |
 
 ## 19. 预览版发布：与 Electron 版并存（2026-12-03）
 

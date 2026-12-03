@@ -426,7 +426,7 @@
         mode = !!on;
         if (OrigPC) window.RTCPeerConnection = mode ? NativePeer : OrigPC;
         document.documentElement.classList.toggle('ppdesk-native', mode);
-        console.log('[native] 控制端画面：' + (mode ? '原生（Rust 收流 + Metal）' : 'WebView 播放'));
+        console.log('[native] 控制端画面：' + (mode ? '原生（Rust 收流 + ' + (platform === 'win' ? 'D3D11' : 'Metal') + '）' : 'WebView 播放'));
       },
       active: function () { return mode; },
     };

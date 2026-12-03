@@ -6,6 +6,8 @@
 //! - 按画质档位限宽缩小后转 NV12（BT.709 limited），帧率不超过档位上限。
 //! - ACCESS_LOST（UAC 安全桌面、锁屏、分辨率变化）时重建；重建失败先用 GDI 顶上，每 2 秒再试 DXGI。
 //! - 远程桌面会话里 DuplicateOutput 通常失败（E_ACCESSDENIED / UNSUPPORTED），直接走 GDI。
+//! - DuplicateOutput 成功但 1 秒内一帧都不给（win188 实测：GTX 1050 Ti 没接显示器、另有虚拟显卡时 AcquireNextFrame 一直超时；
+//!   显示器休眠时也可能这样），本次抓屏改用 GDI，不再重试 DXGI —— 否则控制端一直等不到画面。正常机器上 DXGI 建好后第一次取帧会立刻给出整屏。
 //! - 抓屏线程用 [`crate::catch_panic`] 包住，出错时经 [`CaptureStream::failed`] 报告，只结束本会话。
 
 use super::{ensure_com, wide_eq};
@@ -80,6 +82,9 @@ pub fn start(display: &DisplayInfo, params: CaptureParams, sink: FrameSink) -> R
     Ok(Box::new(WinCapture { stop, thread: Some(thread), size, failed }))
 }
 
+/// DXGI 建好后最多等这么久拿第一帧，拿不到就改用 GDI
+const DXGI_FIRST_FRAME: Duration = Duration::from_millis(1000);
+
 /// 一张原始分辨率的 BGRA 画面（紧凑行宽）
 struct Desk {
     w: usize,
@@ -98,13 +103,19 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
     let mut scaled = vec![];
     let mut nv12 = vec![];
     let mut using_gdi_logged = false;
+    // DXGI 建好的时刻和之后是否给过画面：超过 DXGI_FIRST_FRAME 还没有就改用 GDI（见文件头）
+    let mut dxgi_since: Option<Instant> = None;
+    let mut dxgi_got_frame = false;
+    let mut dxgi_disabled = false;
     while !stop.load(Ordering::SeqCst) {
-        if dxgi.is_none() && last_dxgi_try.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+        if dxgi.is_none() && !dxgi_disabled && last_dxgi_try.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             last_dxgi_try = Some(Instant::now());
             match Dxgi::new(&d) {
                 Ok(x) => {
                     log::info!("[capture] DXGI 抓屏 {} {}x{}", d.id, d.width, d.height);
                     dxgi = Some(x);
+                    dxgi_since = Some(Instant::now());
+                    dxgi_got_frame = false;
                     using_gdi_logged = false;
                 }
                 Err(e) => {
@@ -119,12 +130,26 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
         if let Some(x) = dxgi.as_mut() {
             // 等下一帧，最多等到该出帧的时刻（画面没变时超时，交给视频管线重复上一帧）
             match x.next(wait.max(Duration::from_millis(1)), &mut desk) {
-                Ok(changed) => dirty |= changed,
+                Ok(changed) => {
+                    dirty |= changed;
+                    dxgi_got_frame |= changed;
+                }
                 Err(e) => {
                     log::info!("[capture] DXGI 需要重建：{e}");
                     dxgi = None;
                     continue;
                 }
+            }
+            if !dxgi_got_frame && dxgi_since.is_some_and(|t| t.elapsed() > DXGI_FIRST_FRAME) {
+                log::warn!(
+                    "[capture] DXGI {}ms 内没有给出画面（显示器休眠 / 未接显示器？），改用 GDI 抓屏 {}",
+                    DXGI_FIRST_FRAME.as_millis(),
+                    d.id
+                );
+                dxgi = None;
+                dxgi_disabled = true;
+                using_gdi_logged = true;
+                continue;
             }
         } else {
             std::thread::sleep(wait);
