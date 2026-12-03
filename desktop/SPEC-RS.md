@@ -511,7 +511,7 @@ jobs:
   build-mac (macos-latest)  tauri build --target aarch64-apple-darwin 与 x86_64-apple-darwin → dmg；check-size.mjs；上传 artifact
   build-win (windows-latest) tauri build（nsis）；check-size.mjs；上传 artifact
   e2e-mac   (macos-latest)  dev-flags 构建 + npm ci（Electron）+ electron-to-rs / rs-to-electron / rs-to-rs（FakeScreen，无需权限）
-  e2e-win   (windows-latest) 同上（已跑 electron-to-rs；M3-C 起加原生模式）
+  e2e-win   (windows-latest) 同上（electron-to-rs、rs-native、rs-to-electron 原生 / webview 两种）
 ```
 
 - Windows 只能在 CI 编译链接（本机缺 MSVC）；推送 `git push origin feat/rust` 后用 `gh run watch` / `gh run view --log-failed` 看结果。
@@ -602,6 +602,10 @@ jobs:
 | M3-B：被控端出口丢包下的恢复 | 5%：缺 15 包全部经 NACK 补回、放弃 0、冻结 0；20%：缺 72 包补回 69、放弃 3 次（PLI）、冻结 1 次 | 同上，`fake_net_loss` | 同上 |
 | M3-B：原生 vs WebView 播放延迟（GUI） | 抓屏 → 显示：原生 p50 22ms / p95 57ms（42 帧；首包 14、组帧 0、解码 3、提交 → 完成 2）；WebView 播放（rVFC）p50 45ms / p95 56ms（90 帧）；原生在被控端出口丢包 5% 时 p50 20ms / p95 45ms | macos-latest 虚拟机，同机，测试画面 1280×720 约 10fps，debug + dev-flags；本机测时 Mac 锁屏未取得 | `tests/rs-native.mjs`（CI interop-mac） |
 | M3-B：CI 虚拟机上的 Metal 呈现 | `presentedTime` 恒为 0，presentedHandler 晚到约 1s 且之后不再回调；整屏截图确认画面层在透明 WebView 下正常显示 | macos-latest | 这类机器改用命令缓冲完成时刻作「上屏」时刻（比真正上屏早不到一个刷新周期），真机仍用 presentedTime |
+| M3-C：Windows 原生控制端回环（同进程） | MF 软件 H.264 解码；抓屏 → 上屏中位 5ms（NullPresenter；首包 3、解码 2）；被控端出口丢包 5%：4 秒 120 帧、缺 33 包恢复 32、PLI 0、冻结 0；20%：缺 156 恢复 152、放弃 1、PLI 2、冻结 5 | windows-latest，无 GPU，debug | `ppdesk-viewer/tests/loopback.rs` |
+| M3-C：Windows 原生 vs WebView2 播放延迟（GUI） | 抓屏 → 显示：原生（MF 软件解码 + D3D11 WARP + DComp）p50 26ms / p95 36ms（123 帧；首包 3、组帧 0、解码 2、解码 → 上屏 20）；WebView2 播放（rVFC）p50 36ms / p95 50ms；原生在丢包 5% 时 p50 27ms / p95 59ms，NACK 恢复平均 0.8ms | windows-latest（Server 2025，Basic Render Driver），同机，测试画面 1280×720 约 30fps，debug + dev-flags | `tests/rs-native.mjs`（CI interop-win） |
+| M3-C：C1 实验（H-W1） | DComp 视觉 `topmost=FALSE` + 窗口模糊透明（默认 `dcomp`）、不做模糊透明（`dcomp-noblur`）：读合成后的屏幕像素，画面层时间条码与页面品红方块都读得到；子窗口方案（`child`）：页面可见、画面层不可见（黑） | windows-latest；gwin（Server 2022）整屏截图同样确认画面透出、工具栏把手在画面上方 | 默认用 `dcomp`；`PPDESK_WIN_SURFACE` 保留三种方式便于真机排查 |
+| M3-C：gwin 原生控制端（真机，无 GPU） | Rust 被控端测试画面（H.264，MF 软件解码）：抓屏 → 上屏 p50 32ms / p95 48ms（185 帧；首包 7、解码 5、解码 → 上屏 18），同机 WebView2 播放 p50 54ms / p95 70ms，`PPDESK_VSYNC=0` 时原生 p50 28ms / p95 52ms；控制端 CPU 约 1.1 核（1280×720 30fps）。Electron 被控端真实桌面 1920×1080（VP8 → libvpx）：约 27–29fps，解码平均 8–11ms，解码 → 上屏平均 45–50ms，约 20% 的帧在 50ms 内没等到合成（不计入已上屏），控制端 CPU 约 1.4 核 | gwin：Windows Server 2022、4 核、无 GPU（D3D11 用 Basic Render Driver），同机经正式信令直连；需先装 WebView2 运行时（gwin 原本没有，见 §18.15 C 段完成情况） | CI 产物 `ppdesk-rs-windows-devflags`（debug + dev-flags），经 cmd.jsonl 驱动 |
 
 ## 18. M3 原生收流与显示（控制端）
 
@@ -987,11 +991,35 @@ C 段验收：
 - gwin 作控制端（无 GPU：软件解码 + WARP）连 Rust 被控端（FakeScreen 探针模式）和 Electron 被控端：画面、键鼠、文件、降级都正常；鼠标 → 画面 p50 ≤ RTT + 80ms；1080p60 控制端 CPU 记录在 §17。
 - Windows N 版行为符合 §18.7（VP8 可用，H.264 降级并提示）——没有真机时用卸载 H.264 MFT 的方式在 CI 模拟能力检测分支。
 
+C 段完成情况（2026-12-03，Windows）：
+- 代码：`ppdesk-viewer/src/win/`（`mod.rs` 共享 D3D11 设备与能力检测、`mf.rs` Media Foundation H.264 解码、`render.rs` D3D11 着色呈现 + DirectComposition 画面层）；
+  `decode.rs` 新增 `Planes::Nv12` 与 `Planes::Texture`（DXVA 输出的 D3D11 纹理不回读 CPU）；`present.rs` 的 `color_rows` 由 mac / Windows 共用；
+  `src-tauri/src/native.rs` 的 Windows 分支（主线程挂画面层、WebView2 背景设为透明）；libvpx 经 vcpkg `libvpx:x64-windows-static-md`（CI 缓存）。
+- C1 结论（H-W1 通过）：DComp 视觉 `CreateTargetForHwnd(topmost=FALSE)` 放在窗口内容下面，窗口用 DWM 模糊透明（空区域）去掉 GDI 背景，WebView2 背景色 A=0，
+  页面内容（工具栏、菜单、提示）照常盖在画面上，事件都到页面；CI 上读合成后的屏幕像素同时读出画面层条码和页面方块，gwin 整屏截图同样。
+  备选的子窗口方案画面不可见（WebView2 自己的 DComp 视觉盖住），不用；`dcomp-noblur` 在 CI 上也可见，保留作排查开关。
+- 与上表 / 设计的差异：
+  - 解码：先试 DXVA（`IMFDXGIDeviceManager`，只在硬件适配器上），不行用软件 MFT；`CODECAPI_AVLowLatencyMode` 在设类型前打开；输出 NV12，
+    DXVA 输出拷进自己的 4 个 NV12 纹理环（解码器的纹理数组不直接绑着色器），软件输出按 `MF_MT_MINIMUM_DISPLAY_APERTURE` 裁掉对齐行（1080 → 1088）。
+    色彩按 `MF_MT_YUV_MATRIX` / `MF_MT_VIDEO_NOMINAL_RANGE`，缺省按 720p 以上 BT.709、limited。
+  - 「上屏」时刻：Present 之后等交换链可等待对象置位（最多 50ms，DWM 已取走这一帧），没等到的帧不计入已上屏（统计里 `notShown`）；
+    渲染前也等可等待对象（最多 100ms，超时这一帧不画，窗口最小化 / 被遮住时不空转）。
+  - 能力检测在临时线程里做：主线程如果先被 Media Foundation 初始化成 MTA，tao 之后在主线程 `OleInitialize`（拖放）会失败（RPC_E_CHANGED_MODE）。
+  - 垫片修正（mac 同样受益）：页面晚接上原生会话时，排队的 `dc-open` 之后紧跟的消息原来会被丢掉（通道下一轮事件循环才 open），CI 上偶发收不到显示器列表；现在先攒着、open 后按序补发。
+  - Windows N 模拟用 `PPDESK_FAKE_NATIVE_FAIL=no-h264`（能力检测当作没有 H.264 MFT）：Rust 被控端只给 H.264 时 answer 前改用 WebView2 播放；真 N 版没测。
+  - 测试：`tests/rs-native.mjs` 在 Windows 上跑全流程，另用 e2e 命令 `screenPixels`（一次 BitBlt 读合成后的屏幕）验证两层都可见；`rs-to-electron.mjs` 原生（VP8 + libvpx）与 webview 两种都进 CI interop-win（不再 continue-on-error）。
+- gwin 真机（2026-12-03，先查占用：本机无测量进程、gwin 上别的任务的 pp019 已停 10 分钟后才开始；只启停自己的进程，测完全部停掉）：
+  - gwin（Windows Server 2022）原本没有 WebView2 运行时，Rust 版直接 panic「Could not find the webview runtime」；装了微软签名的 Evergreen 独立安装包（158.0.4370.45）后正常。
+    正式安装包 `webviewInstallMode = embedBootstrapper` 会自动装；单独拷 exe 的情况（便携版 / 测试）启动时应给出提示而不是 panic —— 留到 M6 打包时做。
+  - Rust 原生控制端 → gwin 上的 Electron 被控端（开发运行时，独立 userData，真实桌面 1920×1080）：VP8 → libvpx，原生画面 + 工具栏正常，鼠标移动到达被控端，断开正常；
+    → Rust 被控端（测试画面）：H.264 → MF 软件解码，键鼠经 input 通道到达（10 条，迟到丢弃 0），延迟见 §17。
+  - 没测：跨公网（gwin ↔ 用户 Mac）、鼠标 → 画面的外部尺子测量、文件 / 剪贴板（CI 覆盖）、DXVA 硬件解码路径（CI 与 gwin 都没有 GPU）、真 Windows N、1080p60 的真实动态画面。
+
 ### 18.16 风险清单
 
 | # | 风险 | 影响 | 应对 |
 |---|---|---|---|
-| 1 | 透明 WebView2 透不出父窗口的 DComp 视觉（H-W1） | Windows 原生画面被 WebView 盖住 | C1 先验证。备选 ①：画面放在 WebView2 上方的子窗口，用 `SetWindowRgn` 挖出工具栏等界面区域（页面报告矩形），画面区的键鼠改原生捕获（§18.10 的可选项提前做）；备选 ②：Windows 暂用 webview 模式（加 field trial），mac 先上原生 |
+| 1 | 透明 WebView2 透不出父窗口的 DComp 视觉（H-W1） | Windows 原生画面被 WebView 盖住 | **已验证不成立（C1 通过，见 C 段完成情况）**。C1 先验证。备选 ①：画面放在 WebView2 上方的子窗口，用 `SetWindowRgn` 挖出工具栏等界面区域（页面报告矩形），画面区的键鼠改原生捕获（§18.10 的可选项提前做）；备选 ②：Windows 暂用 webview 模式（加 field trial），mac 先上原生 |
 | 2 | webrtc-rs 接收侧不够成熟：轨道事件队列 256 满了丢 RTP、与 Chromium offer 的协商细节（extmap、RTX/RED 的拒绝方式）、控制端也不支持 TCP/TLS 中转 | 丢包变多、连不上 | B1 实验；RTP 泵只做转发；溢出计数并 PLI；ICE 失败按 §18.13 用 webview 模式重连；必要时给 webrtc-rs 提 PR 或在 `=` 锁版本下打补丁 |
 | 3 | 不再有 libwebrtc 的平滑、FEC、RTX、成熟的接收端带宽反馈 | 网络抖动时画面「一顿一顿」，高丢包时恢复慢 | 远程桌面以低延迟优先（Parsec 同样不做平滑缓冲）；冻结、追帧、恢复时间都进统计，B5 真机评估；需要时加 FlexFEC（webrtc-rs 有实现）或一个用户可选的「平滑」档（≤ 1 帧缓冲） |
 | 4 | NativePeer 垫片跟不上 viewer.js 的变化 | 原生模式下某个功能失效 | 垫片对未实现属性记日志；CI 原生模式 e2e 断言没有这类日志；同步 main 的 renderer 时必跑 |

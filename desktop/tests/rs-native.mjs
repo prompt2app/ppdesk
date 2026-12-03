@@ -719,6 +719,11 @@ if (failed || errors.length) {
   console.error('\n失败：', failed ? failed.stack || failed.message : `有 ${errors.length} 条错误输出`);
   process.exit(1);
 }
-fs.rmSync(TMP, { recursive: true, force: true });
+// Windows 上 WebView2 子进程退出稍晚，缓存文件可能还被占着：重试几次，仍失败就忽略（与 electron-to-rs / robustness 相同）
+try {
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+} catch (e) {
+  log('清理临时目录失败（忽略）：' + e.message);
+}
 log(`全部通过 ✅（${step} 个步骤）`);
 process.exit(0);
