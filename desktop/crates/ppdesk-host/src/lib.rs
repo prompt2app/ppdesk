@@ -132,3 +132,8 @@ impl HostSession {
         let _ = self.tx.send(Cmd::Stop);
     }
 }
+
+/// 测试画面里画延迟探针块（PPDESK_FAKE_SCREEN_MODE=probe，见 ppdesk_media::fake）
+pub fn set_fake_probe(v: bool) {
+    ppdesk_media::cursor::set_fake_probe(v);
+}

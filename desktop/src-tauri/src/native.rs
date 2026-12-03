@@ -277,17 +277,22 @@ pub fn native_close(w: WebviewWindow, mgr: State<NativeManager>) -> R<()> {
     Ok(())
 }
 
-/// 测量钩子：on=true 开始（清空样本），on=false 停止；返回目前的样本（抓屏 / 首包 / 组帧 / 解码 / 上屏，毫秒墙钟）
+/// 测量钩子：on=true 开始（清空样本），on=false 停止；返回目前的样本（抓屏 / 首包 / 组帧 / 解码 / 上屏，毫秒墙钟）。
+/// probe=[x, y, w, h]（画面相对坐标）时每帧另记这块的平均亮度（「鼠标事件 → 画面变化」测量，desktop/tests/latency-rs.mjs）；
+/// probe=[] 清除。
 #[tauri::command]
-pub fn native_lat(w: WebviewWindow, mgr: State<NativeManager>, on: Option<bool>) -> R {
+pub fn native_lat(w: WebviewWindow, mgr: State<NativeManager>, on: Option<bool>, probe: Option<Vec<f32>>) -> R {
     let s = session(&w, &mgr)?;
+    if let Some(r) = probe {
+        s.set_probe(<[f32; 4]>::try_from(r.as_slice()).ok());
+    }
     if let Some(on) = on {
         s.measure(on);
     }
     let samples: Vec<Value> = s
         .lat_samples()
         .iter()
-        .map(|x| json!({"capture": x.capture, "recv": x.recv, "assembled": x.assembled, "decoded": x.decoded, "presented": x.presented}))
+        .map(|x| json!({"capture": x.capture, "recv": x.recv, "assembled": x.assembled, "decoded": x.decoded, "presented": x.presented, "probe": x.probe}))
         .collect();
     Ok(Value::Array(samples))
 }

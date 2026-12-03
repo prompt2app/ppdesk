@@ -6,6 +6,8 @@
 //! - `{"id":2,"blockMainMs":3000}`：让主线程（窗口和事件循环所在的 UI 线程）卡住这么久，模拟远程拖被控端自己窗口标题栏时的模态循环，
 //!   验证注入、光标、心跳不依赖主线程（test/e2e/input-block.mjs 的 Rust 版，desktop/tests/robustness.mjs）。
 //! - `{"id":3,"window":"viewer","resize":[900,600]}`：把窗口改成这个逻辑尺寸。
+//! - `{"id":5,"window":"viewer","onTop":true,"position":[x,y]}`：窗口置顶（不抢焦点）并移到这个逻辑位置
+//!   （延迟测量 desktop/tests/latency-rs.mjs：用户在用电脑时测试窗口被别的窗口盖住，Metal 不上屏、rAF 暂停）。
 //! - `{"id":4,"window":"viewer","screenPixels":[[x,y],...]}`：读屏幕上该窗口客户区这些点（物理像素）的颜色 `[[r,g,b],...]`
 //!   （Windows；读的是合成后的屏幕，用来验证原生画面层确实透过透明 WebView2 显示出来）。
 //! - 剪贴板打桩：读 `<dir>/clipboard.txt`（不存在为空），写追加到 `<dir>/clipboard-writes.jsonl`，
@@ -118,6 +120,17 @@ fn run(app: &AppHandle, cmd: &Value, viewers: &[String]) {
             append_line("result.jsonl", &json!({"id": id, "ok": r.is_ok(), "value": [cw, ch]}));
             return;
         }
+    }
+    if let Some(on) = cmd["onTop"].as_bool() {
+        // 所有桌面（Space）都显示：用户在别的桌面 / 全屏应用里时窗口也可见，不必激活本程序
+        let mut ok = w.set_visible_on_all_workspaces(on).is_ok() && w.set_always_on_top(on).is_ok() && w.show().is_ok();
+        if let Some([x, y]) = cmd["position"].as_array().map(|a| [a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)]) {
+            if let (Some(x), Some(y)) = (x, y) {
+                ok &= w.set_position(tauri::LogicalPosition::new(x, y)).is_ok();
+            }
+        }
+        append_line("result.jsonl", &json!({"id": id, "ok": ok, "value": on}));
+        return;
     }
     if let Some(pts) = cmd["screenPixels"].as_array() {
         let r = screen_pixels(&w, pts);

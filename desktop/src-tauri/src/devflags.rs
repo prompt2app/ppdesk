@@ -83,6 +83,11 @@ pub fn fake_cursor_in_frame() -> bool {
     cfg!(feature = "dev-flags") && std::env::var("PPDESK_FAKE_SCREEN_MODE").map(|v| v == "cursor").unwrap_or(false)
 }
 
+/// PPDESK_FAKE_SCREEN_MODE=probe：测试画面左上角画延迟探针块（鼠标在左半边黑、右半边白，desktop/tests/latency-rs.mjs）
+pub fn fake_probe() -> bool {
+    cfg!(feature = "dev-flags") && std::env::var("PPDESK_FAKE_SCREEN_MODE").map(|v| v == "probe").unwrap_or(false)
+}
+
 /// PPDESK_DOWNLOAD_DIR：接收文件存到这里（测试用，不往用户的「下载」里写）
 pub fn download_dir() -> Option<PathBuf> {
     if !cfg!(feature = "dev-flags") {
@@ -124,7 +129,7 @@ pub fn describe() -> String {
     if fake_panic() != ppdesk_host::FakePanic::None {
         v.push("FAKE_PANIC");
     }
-    if fake_cursor_in_frame() {
+    if fake_cursor_in_frame() || fake_probe() {
         v.push("FAKE_SCREEN_MODE");
     }
     if download_dir().is_some() {

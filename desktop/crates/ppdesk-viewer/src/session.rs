@@ -346,6 +346,15 @@ impl ViewerSession {
         }
     }
 
+    /// 测量钩子的探针区域（相对坐标 x, y, w, h），None 清除
+    pub fn set_probe(&self, r: Option<[f32; 4]>) {
+        if let Ok(p) = self.shared.pipeline.lock() {
+            if let Some(p) = p.as_ref() {
+                p.set_probe(r);
+            }
+        }
+    }
+
     pub fn lat_samples(&self) -> Vec<LatSample> {
         self.shared.pipeline.lock().ok().and_then(|p| p.as_ref().map(Pipeline::lat_samples)).unwrap_or_default()
     }

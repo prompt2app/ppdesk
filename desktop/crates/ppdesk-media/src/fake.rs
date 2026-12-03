@@ -2,6 +2,9 @@
 //! 画渐变背景、网格、移动方块、时间文字、四角黄色标记（与 Electron 版 host.js 的假画面同构），
 //! 另在顶部画一行 64 位「时间条码」（被控端系统时间毫秒数，大端，每位 16×16 黑白块），供延迟测量。
 //! 测试画面也走真实编码器，所以测试模式同样覆盖编码和发送。
+//! 打开 [`crate::cursor::set_fake_probe`]（`PPDESK_FAKE_SCREEN_MODE=probe`）时左上角画延迟探针块：
+//! 与 test/latency/probe.ps1 相同，注入的鼠标在左半边为黑、右半边为白（每帧按最新注入位置画），
+//! 控制端看这块变色就能测「鼠标事件 → 画面变化」（desktop/tests/latency-rs.mjs）。
 //! 默认不画光标（与真实抓屏一致，cur-caps inFrame:false）；[`crate::cursor::set_fake_in_frame`] 打开后在
 //! [`crate::cursor::fake_position`] 处画一个箭头（覆盖 inFrame:true 的分支）。
 
@@ -109,6 +112,10 @@ fn run(stop: Arc<AtomicBool>, sink: FrameSink, fps: u32, size: (u32, u32), label
         let mut buf = bg.clone();
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         draw(&mut buf, w, h, start.elapsed().as_secs_f64(), now_ms, label);
+        if crate::cursor::fake_probe() {
+            let right = crate::cursor::fake_position(display_id).map(|(x, _)| x >= 0.5).unwrap_or(false);
+            draw_probe(&mut Canvas::new(&mut buf, w, h), w, h, right);
+        }
         if crate::cursor::fake_in_frame() {
             if let Some((x, y)) = crate::cursor::fake_position(display_id) {
                 draw_arrow(&mut Canvas::new(&mut buf, w, h), (x * w as f64) as i64, (y * h as f64) as i64);
@@ -172,6 +179,14 @@ fn draw(buf: &mut [u8], w: usize, h: usize, t: f64, now_ms: u64, label: &str) {
         c.fill_rect(x, y, m, m, (0xff, 0xcc, 0x00));
     }
     draw_barcode(&mut c, now_ms);
+}
+
+/// 延迟探针块：与 probe.ps1 的指示块同样的像素位置（0..320 × 0..240，按 1280 宽的测试画面缩放），
+/// 让开顶部的时间条码（y 40 起）；控制端读块中间 (140..180, 100..140)。右半边 = 白，左半边 = 黑
+pub fn draw_probe(c: &mut Canvas, w: usize, _h: usize, right: bool) {
+    let k = w as f64 / FAKE_W as f64;
+    let (x1, y0, y1) = ((320.0 * k) as i64, (40.0 * k) as i64, (240.0 * k) as i64);
+    c.fill_rect(0, y0, x1, y1 - y0, if right { (255, 255, 255) } else { (0, 0, 0) });
 }
 
 /// 画一个 12×18 的箭头光标（黑边白芯），尖端在 (x, y)

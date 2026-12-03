@@ -70,6 +70,7 @@ impl HostManager {
         };
         let env = Arc::new(Env { core: core.clone() });
         let _guard = core.runtime().enter();
+        ppdesk_host::set_fake_probe(crate::devflags::fake_probe());
         let s = HostSession::start(cfg, env);
         if let Some(old) = self.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(conn_id, s) {
             old.stop();

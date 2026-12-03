@@ -184,6 +184,9 @@ jobs:
         env:
           SKIP_BUILD: '1'
         run: node tests/robustness.mjs
+      - name: 鼠标事件 → 画面变化延迟（同一把尺子：WebView 播放 vs 原生，各 60 次；debug 构建、虚拟机，只作参考）
+        if: ${{ !cancelled() }}
+        run: node tests/latency-rs.mjs --exe target/debug/ppdesk --n 60 --label ci-mac
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -261,6 +264,9 @@ jobs:
         env:
           SKIP_BUILD: '1'
         run: node tests/robustness.mjs
+      - name: 鼠标事件 → 画面变化延迟（同一把尺子：WebView2 播放 vs 原生，各 60 次；debug 构建、无 GPU 虚拟机，只作参考）
+        if: ${{ !cancelled() }}
+        run: node tests/latency-rs.mjs --exe target/debug/ppdesk.exe --n 60 --label ci-win
       - uses: actions/upload-artifact@v4
         if: always()
         with:

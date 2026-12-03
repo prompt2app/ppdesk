@@ -115,6 +115,7 @@ struct Fake {
 
 static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
 static FAKE_IN_FRAME: AtomicBool = AtomicBool::new(false);
+static FAKE_PROBE: AtomicBool = AtomicBool::new(false);
 
 /// 测试画面：注入的鼠标移动（FakeInput 不动真实光标，由会话把相对坐标记到这里）
 pub fn fake_move(display_id: &str, x: f64, y: f64) {
@@ -128,6 +129,15 @@ pub fn set_fake_in_frame(v: bool) {
 
 pub fn fake_in_frame() -> bool {
     FAKE_IN_FRAME.load(Ordering::SeqCst)
+}
+
+/// 测试画面里画延迟探针块（`PPDESK_FAKE_SCREEN_MODE=probe`，与 test/latency/probe.ps1 同样的规则）
+pub fn set_fake_probe(v: bool) {
+    FAKE_PROBE.store(v, Ordering::SeqCst);
+}
+
+pub fn fake_probe() -> bool {
+    FAKE_PROBE.load(Ordering::SeqCst)
 }
 
 /// 测试画面里模拟的一个窗口（相对坐标 0.25..0.75），与 Electron 版假桌面同样的规则：

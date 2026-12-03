@@ -10,3 +10,4 @@ desktop/node_modules/
 desktop/src-tauri/gen/
 desktop/tests/screenshots/
 test/latency/results/
+desktop/tests/results/
