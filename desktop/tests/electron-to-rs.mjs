@@ -118,6 +118,31 @@ async function startRust(extraEnv = {}) {
   log(`Rust 被控端 pid=${proc.pid} ID ${fmt(st.deviceId)} 临时码 ${st.tempCode}`);
   return st;
 }
+let cmdId = 1000;
+/** 在 Rust 被控端某个窗口（main / overlay）里执行 async 函数体，返回其返回值（经 PPDESK_E2E_DIR 的 cmd.jsonl / result.jsonl） */
+async function rsEval(win, js, timeout = 10000) {
+  const id = ++cmdId;
+  fs.appendFileSync(path.join(RS_E2E, 'cmd.jsonl'), JSON.stringify({ id, window: win, js }) + '\n');
+  const r = await waitFor(() => {
+    let lines = [];
+    try {
+      lines = fs.readFileSync(path.join(RS_E2E, 'result.jsonl'), 'utf8').split('\n').filter(Boolean);
+    } catch (_) {
+      return null;
+    }
+    for (const l of lines) {
+      try {
+        const x = JSON.parse(l);
+        if (x && x.id === id) return x;
+      } catch (_) {
+        /* 半行 */
+      }
+    }
+    return null;
+  }, `rsEval#${id} 在 ${win} 执行`, timeout, 50);
+  if (!r.ok) throw new Error(`rsEval#${id}（${win}）失败：${r.error}`);
+  return r.value;
+}
 async function stopRust() {
   const p = rustProc;
   if (!p || p.exitCode !== null) return;
@@ -332,6 +357,16 @@ async function main() {
   }, 'Rust 被控端有 1 个活动会话', 5000);
   assert(host.role === 'host' && host.peerId === el.id, '会话对端应为 Electron 控制端：' + JSON.stringify(host));
   await viewer.screenshot({ path: path.join(SHOTS, 'e2r-01-streaming.png') }).catch(() => {});
+
+  stepLog('被控端提示条：不是系统拖动区（Windows WebView2 在 -webkit-app-region: drag 上右键会弹系统窗口菜单，收不到「隐藏 / 断开」菜单）');
+  const region = await waitFor(
+    () => rsEval('overlay', `const b = document.getElementById('bar'); if (!b) return null; const cs = getComputedStyle(b); return { bar: cs.getPropertyValue('-webkit-app-region') || cs.getPropertyValue('app-region') || '', text: getComputedStyle(document.getElementById('text')).getPropertyValue('-webkit-app-region') || '' };`).catch(() => null),
+    '提示条页面可执行脚本',
+    10000,
+    300,
+  );
+  log(`  #bar app-region=${JSON.stringify(region)}`);
+  assert(region.bar !== 'drag' && region.text !== 'drag', '提示条不应是 -webkit-app-region: drag：' + JSON.stringify(region));
 
   stepLog('ctrl 通道 ping/pong（双向）');
   await waitFor(() => /收到 pong/.test(rustLog()), 'Rust 被控端收到控制端的 pong（被控端 ping → 控制端回 pong）', 8000);

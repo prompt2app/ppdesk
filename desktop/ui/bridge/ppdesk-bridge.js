@@ -69,7 +69,7 @@
   window.addEventListener('error', function (e) { console.error('pageerror', e.message, e.filename + ':' + e.lineno); });
   window.addEventListener('unhandledrejection', function (e) { console.error('unhandledrejection', e.reason && (e.reason.message || e.reason)); });
 
-  // ---- mac：.drag 区域拖动窗口（对应 Electron 的 -webkit-app-region: drag） ----
+  // ---- .drag 区域 / 提示条拖动窗口（对应 Electron 的 -webkit-app-region: drag）：只在左键按下时 startDragging ----
   document.addEventListener('mousedown', function (e) {
     if (e.button !== 0 || !e.target || !e.target.closest) return;
     var d = e.target.closest('.drag, #bar');
@@ -77,6 +77,14 @@
     var w = currentWin();
     if (w && w.startDragging) w.startDragging().catch(function () {});
   });
+  // 提示条：Windows 的 WebView2 会把 overlay.css 里的 -webkit-app-region: drag 当成标题栏，
+  // 在上面右键弹出系统窗口菜单（还原 / 移动 / 大小 / 关闭 Alt+F4），收不到页面的 contextmenu（我们的「隐藏 / 断开」菜单）。
+  // 拖动已由上面的 startDragging 实现，这里把提示条的 app-region 关掉（overlay.css 是从 Electron 同步的生成物，不能手改）
+  if (kind === 'overlay') {
+    var noDrag = document.createElement('style');
+    noDrag.textContent = '.bar, .mini, .bar * { -webkit-app-region: no-drag !important; }';
+    (document.head || document.documentElement).appendChild(noDrag);
+  }
 
 
   // ---- 原生控制端（SPEC-RS §18）：页面里的 RTCPeerConnection / RTCDataChannel 垫片 ----
