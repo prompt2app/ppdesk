@@ -681,7 +681,7 @@ impl Session {
         if self.send.pace_bps.swap(pace, Ordering::Relaxed) != pace {
             log::debug!("[host] 发送限速 {}", abr::format_bitrate(pace));
         }
-        let (next, changed, action) = self.abr.step(loss, now_ms());
+        let (next, changed, action) = self.abr.step_rtt(loss, rtt, now_ms());
         self.abr = next;
         if changed {
             self.apply_rate();

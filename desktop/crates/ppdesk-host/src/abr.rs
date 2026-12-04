@@ -56,6 +56,13 @@ pub const RECOVER_AFTER_MS: u64 = 10_000;
 pub const UP_STEP: f64 = 0.1;
 pub const MIN_BITRATE: u32 = 300_000;
 pub const MIN_PACKETS: u64 = 20;
+// 随机丢包（与 rtc-common.js ABR.RANDOM_* 相同）：跨境 / 无线链路常有与发送速率无关的丢包（win188↔gwin 原始 UDP
+// 0.5–8 Mbps 各档都丢约 12%）。降了码率丢包没少、RTT 没涨 → 退回原码率，之后只在 RTT 涨（排队）或丢包 > RANDOM_MAX 时才降。
+pub const RANDOM_MAX: f64 = 0.25;
+pub const RANDOM_KEEP: f64 = 0.7;
+pub const RANDOM_KEEP_HIGH: f64 = 0.5;
+pub const QUEUE_MS: f64 = 30.0;
+pub const QUEUE_RATIO: f64 = 0.3;
 
 /// JS Math.round（.5 向正无穷）
 fn js_round(x: f64) -> f64 {
@@ -85,6 +92,12 @@ pub struct AbrState {
     pub ceiling: u32,
     pub bitrate: u32,
     pub good_since: Option<u64>,
+    /// 本次连接见过的最小 RTT（ms）
+    pub rtt_base: Option<u64>,
+    /// 上一步刚因丢包降过码率：(降之前的码率, 当时的丢包率)
+    pub probe: Option<(u32, f64)>,
+    /// 判定为随机丢包：丢包高也不降（除非 RTT 涨或丢包 > RANDOM_MAX）
+    pub random: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,11 +105,13 @@ pub enum Action {
     Down,
     Up,
     Hold,
+    /// 判为随机丢包，退回降之前的码率
+    Random,
 }
 
 impl AbrState {
     pub fn new(ceiling: u32) -> AbrState {
-        AbrState { ceiling, bitrate: ceiling, good_since: None }
+        AbrState { ceiling, bitrate: ceiling, good_since: None, rtt_base: None, probe: None, random: false }
     }
 
     pub fn auto(&self) -> bool {
@@ -111,26 +126,67 @@ impl AbrState {
         (next, next.bitrate != self.bitrate)
     }
 
-    /// 纯函数版 abrStep：返回 (新状态, 码率是否变化, 动作)
+    /// 纯函数版 abrStep（没有 RTT）：返回 (新状态, 码率是否变化, 动作)
     pub fn step(&self, loss: Option<f64>, now: u64) -> (AbrState, bool, Action) {
+        self.step_rtt(loss, None, now)
+    }
+
+    /// RTT 是否明显高于最小值（在排队 = 拥塞）
+    fn queued(&self, rtt: Option<u64>) -> bool {
+        match (self.rtt_base, rtt) {
+            (Some(b), Some(r)) => (r as f64) > b as f64 + QUEUE_MS.max(b as f64 * QUEUE_RATIO),
+            _ => false,
+        }
+    }
+
+    /// 与 rtc-common.js abrStep 相同（含随机丢包判断，有 RTT 时才判断）
+    pub fn step_rtt(&self, loss: Option<f64>, rtt: Option<u64>, now: u64) -> (AbrState, bool, Action) {
         let mut next = *self;
         let Some(loss) = loss.filter(|l| l.is_finite()) else { return (next, false, Action::Hold) };
+        if let Some(r) = rtt {
+            next.rtt_base = Some(next.rtt_base.map_or(r, |b| b.min(r)));
+        }
+        let queued = next.queued(rtt);
+        if queued || loss > RANDOM_MAX {
+            next.random = false;
+        }
+        if let Some((from, ploss)) = next.probe.take() {
+            if rtt.is_some() && !queued && loss <= RANDOM_MAX && loss > LOSS_LOW
+                && (loss >= ploss * RANDOM_KEEP || (loss > LOSS_HIGH && loss >= ploss * RANDOM_KEEP_HIGH))
+            {
+                next.random = true;
+                next.good_since = Some(now);
+                next.bitrate = next.bitrate.max(from);
+                return (next, next.bitrate != self.bitrate, Action::Random);
+            }
+        }
         if loss > LOSS_HIGH {
+            if next.random {
+                return next.recover(now, self);
+            }
+            let from = next.bitrate;
             next.bitrate = floor_of(next.ceiling).max(js_round(next.bitrate as f64 * DOWN_FACTOR) as u32);
             next.good_since = None;
+            if rtt.is_some() && !queued && loss <= RANDOM_MAX && next.bitrate != from {
+                next.probe = Some((from, loss));
+            }
             let changed = next.bitrate != self.bitrate;
             return (next, changed, if changed { Action::Down } else { Action::Hold });
         }
-        if loss < LOSS_LOW {
-            let since = *next.good_since.get_or_insert(now);
-            if next.bitrate < next.ceiling && now.saturating_sub(since) >= RECOVER_AFTER_MS {
-                next.bitrate = next.ceiling.min(js_round(next.bitrate as f64 + next.ceiling as f64 * UP_STEP) as u32);
-                return (next, true, Action::Up);
-            }
-            return (next, false, Action::Hold);
+        if loss < LOSS_LOW || (next.random && !queued) {
+            return next.recover(now, self);
         }
         next.good_since = None;
         (next, false, Action::Hold)
+    }
+
+    fn recover(mut self, now: u64, prev: &AbrState) -> (AbrState, bool, Action) {
+        let since = *self.good_since.get_or_insert(now);
+        if self.bitrate < self.ceiling && now.saturating_sub(since) >= RECOVER_AFTER_MS {
+            self.bitrate = self.ceiling.min(js_round(self.bitrate as f64 + self.ceiling as f64 * UP_STEP) as u32);
+            return (self, self.bitrate != prev.bitrate, Action::Up);
+        }
+        (self, false, Action::Hold)
     }
 }
 
@@ -202,7 +258,7 @@ mod tests {
         let (n, ch, a) = g3.step(None, 72_000);
         assert!(!ch && a == Action::Hold && n == g3);
         // 回到上限后不再变化
-        let mut top = AbrState { ceiling: 5_000_000, bitrate: 4_900_000, good_since: Some(0) };
+        let mut top = AbrState { bitrate: 4_900_000, good_since: Some(0), ..AbrState::new(5_000_000) };
         top = top.step(Some(0.0), 20_000).0;
         assert_eq!(top.bitrate, 5_000_000);
         assert!(!top.auto());
@@ -241,5 +297,39 @@ mod tests {
         assert_eq!(format_bitrate(12_000_000), "12 Mbps");
         assert_eq!(format_bitrate(3_500_000), "3.5 Mbps");
         assert_eq!(format_bitrate(500_000), "500 Kbps");
+    }
+
+    #[test]
+    fn random_loss_reverts_and_holds() {
+        let (s1, _, a) = AbrState::new(5_000_000).step_rtt(Some(0.12), Some(45), 0);
+        assert_eq!(a, Action::Down);
+        assert_eq!(s1.bitrate, 3_500_000);
+        let (s2, ch, a) = s1.step_rtt(Some(0.11), Some(46), 2000);
+        assert_eq!(a, Action::Random);
+        assert!(ch);
+        assert_eq!(s2.bitrate, 5_000_000);
+        let mut s = s2;
+        for t in (4000..60_000).step_by(2000) {
+            let (n, _, a) = s.step_rtt(Some(0.13), Some(47), t);
+            assert_ne!(a, Action::Down, "t={t}");
+            s = n;
+        }
+        assert_eq!(s.bitrate, 5_000_000);
+        let (q, _, a) = s.step_rtt(Some(0.12), Some(120), 62_000);
+        assert_eq!(a, Action::Down, "RTT 涨了：拥塞");
+        assert!(!q.random);
+        let (_, _, a) = s.step_rtt(Some(0.4), Some(45), 62_000);
+        assert_eq!(a, Action::Down, "丢包 > 25% 一律当拥塞");
+    }
+
+    #[test]
+    fn congestive_loss_keeps_going_down() {
+        let (s1, _, _) = AbrState::new(5_000_000).step_rtt(Some(0.15), Some(50), 0);
+        let (s2, _, a) = s1.step_rtt(Some(0.06), Some(52), 2000);
+        assert_eq!(a, Action::Down);
+        assert_eq!(s2.bitrate, 2_450_000);
+        assert!(!s2.random);
+        let (_, _, a) = AbrState::new(5_000_000).step_rtt(Some(0.14), Some(50), 0).0.step_rtt(Some(0.07), Some(51), 2000);
+        assert_eq!(a, Action::Random, "降后 7%（≥ 一半且 > 5%）：随机丢包");
     }
 }
