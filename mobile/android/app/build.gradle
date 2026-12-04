@@ -93,6 +93,7 @@ def checkReleaseWebAssets = tasks.register('checkReleaseWebAssets') {
             if (cfg.android?.allowMixedContent == true) bad << 'capacitor.config.json: android.allowMixedContent = true'
             if (cfg.server?.cleartext == true) bad << 'capacitor.config.json: server.cleartext = true'
             if (cfg.server?.url) bad << 'capacitor.config.json: server.url = ' + cfg.server.url
+            if (cfg.server?.allowNavigation) bad << 'capacitor.config.json: server.allowNavigation 已配置（导航白名单）'
         }
         if (new File(mainDir, 'assets/public/ppdesk-dev-build.txt').exists()) bad << 'assets/public 是联调构建（默认信令服务器不是正式服务器）'
         if (!new File(mainDir, 'assets/public/index.html').exists()) bad << '缺少 assets/public/index.html（没有运行过 npm run sync）'

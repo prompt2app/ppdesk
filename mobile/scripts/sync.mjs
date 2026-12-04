@@ -31,6 +31,10 @@ try {
   }
   const r = spawnSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['cap', 'sync', 'android'], { cwd: MOBILE, stdio: 'inherit' });
   if (r.status !== 0) process.exit(r.status || 1);
+  // cap sync 从 Cordova 模板生成 res/xml/config.xml，里面的 <access origin="*" /> 在 Capacitor 上不生效，
+  // 但看上去像「允许所有来源」，这里去掉（导航白名单只看 capacitor.config.json 的 server.allowNavigation，发版检查会确认它没配）
+  const cfgXml = path.join(MOBILE, 'android/app/src/main/res/xml/config.xml');
+  if (fs.existsSync(cfgXml)) fs.writeFileSync(cfgXml, fs.readFileSync(cfgXml, 'utf8').replace(/^\s*<access origin="\*"\s*\/>\s*\n/gm, ''));
 } finally {
   fs.writeFileSync(CONFIG, original);
 }

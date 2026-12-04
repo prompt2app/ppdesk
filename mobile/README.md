@@ -69,6 +69,11 @@ node scripts/icons.mjs   # 由桌面端 logo 重新生成安卓图标与启动�
 - 版本号在 `app/build.gradle`（`versionCode` 每次发版加 1，`versionName` 与 `package.json` 的 `version` 一致）。
 - 正式包：`debuggable=false`、WebView 远程调试关闭、不允许明文流量、不带联调默认服务器、`allowBackup=false`、R8 压缩
   （Capacitor 自带混淆保留规则；正式包已在模拟器上跑完整验收确认插件都能用）。
+  - 明文流量：清单里没有 `usesCleartextTraffic`，靠 targetSdk 37 的系统默认（禁止明文），再加上正式构建只认 `wss://`，两道都在。
+  - 诊断日志：手机页面的 `log()` 只在联调构建输出；共享 viewer 窗口（和桌面端同一份代码）的 ICE 诊断仍会进 WebView 控制台，
+    安卓上可用 logcat 读到，里面是连接类型和地址摘要，不含验证码、会话密钥。
+  - `cap sync` 从 Cordova 模板生成的 `res/xml/config.xml` 里 `<access origin="*" />` 在 Capacitor 上不生效，`sync` 脚本会去掉；
+    导航白名单只看 `capacitor.config.json` 的 `server.allowNavigation`，发版检查会确认它没配。
 
 ## 安全与隐私（手机端特有）
 

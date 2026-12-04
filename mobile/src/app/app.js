@@ -34,8 +34,9 @@ try {
 let i18n = createI18n(store.get('lang') || detectLang(navigator.languages || [navigator.language]));
 const t = (k, v) => i18n.t(k, v);
 
+// 诊断日志只在联调构建输出；正式包不打（logcat 能读到 WebView 控制台）
 function log(...a) {
-  console.log('[ppdesk]', ...a);
+  if (Core.DEV_BUILD) console.log('[ppdesk]', ...a);
 }
 
 function fmtId(id) {
