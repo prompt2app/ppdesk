@@ -87,6 +87,12 @@ pub struct AsmStats {
     pub depack_errors: u64,
     /// 关键帧之前被跳过的等待帧
     pub skipped_frames: u64,
+    /// 放弃原因：期限到 / NACK 次数用完 / 大缺口
+    pub giveup_timer: u64,
+    pub giveup_exhausted: u64,
+    pub giveup_gap: u64,
+    /// 补回的包按「到达前已发 NACK 次数」分布：0（NACK 前就到了：乱序 / FEC）、1、2、3、4+
+    pub recover_tries: [u64; 5],
 }
 
 #[derive(Clone, Debug)]
@@ -124,7 +130,15 @@ pub struct Assembler {
     pending_bytes: usize,
     rtt: Duration,
     want_pli: bool,
+    /// NACK 最多发几次（PPDESK_ASM_TRIES，默认 [`MAX_NACK_TRIES`]）
+    max_tries: u32,
+    /// 放弃期限覆盖（PPDESK_ASM_GIVEUP_MS；None = 按 RTT 算）
+    giveup_ms: Option<u64>,
     pub stats: AsmStats,
+}
+
+fn env_u64(k: &str) -> Option<u64> {
+    std::env::var(k).ok().and_then(|v| v.trim().parse().ok())
 }
 
 fn unwrap_seq(highest: Option<u64>, s: u16) -> u64 {
@@ -151,6 +165,8 @@ impl Assembler {
             pending_bytes: 0,
             rtt: Duration::from_millis(100),
             want_pli: false,
+            max_tries: env_u64("PPDESK_ASM_TRIES").map_or(MAX_NACK_TRIES, |v| v.clamp(1, 20) as u32),
+            giveup_ms: env_u64("PPDESK_ASM_GIVEUP_MS").map(|v| v.clamp(50, 5000)),
             stats: AsmStats::default(),
         }
     }
@@ -174,6 +190,9 @@ impl Assembler {
 
     /// 放弃期限
     pub fn giveup_after(&self) -> Duration {
+        if let Some(ms) = self.giveup_ms {
+            return Duration::from_millis(ms);
+        }
         (self.rtt.mul_f64(2.5) + Duration::from_millis(30)).clamp(Duration::from_millis(80), Duration::from_millis(700))
     }
 
@@ -203,6 +222,7 @@ impl Assembler {
         self.last_progress = Some(now);
         let recovered = match self.missing.remove(&ext) {
             Some(m) => {
+                self.stats.recover_tries[(m.tries as usize).min(4)] += 1;
                 if m.tries > 0 {
                     self.stats.recovered += 1;
                     self.stats.recover_ms_total += now.saturating_duration_since(m.detected).as_millis() as u64;
@@ -216,7 +236,8 @@ impl Assembler {
                 let gap = ext - h - 1;
                 if gap > MAX_GAP {
                     // 大面积丢包：不 NACK，放弃当前参考链
-                    log::debug!("[viewer] 缺口 {gap} 包，放弃重传");
+                    log::info!("[viewer] 组帧器放弃：缺口 {gap} 包（不重传）");
+                    self.stats.giveup_gap += 1;
                     self.give_up(now);
                 } else {
                     self.stats.missing += gap;
@@ -436,8 +457,27 @@ impl Assembler {
             let exhausted = self
                 .missing
                 .values()
-                .any(|m| m.tries >= MAX_NACK_TRIES && m.last_sent.is_some_and(|t| now.saturating_duration_since(t) >= self.resend_after()));
+                .any(|m| m.tries >= self.max_tries && m.last_sent.is_some_and(|t| now.saturating_duration_since(t) >= self.resend_after()));
             if now.saturating_duration_since(since) >= self.giveup_after() || exhausted {
+                if exhausted {
+                    self.stats.giveup_exhausted += 1;
+                } else {
+                    self.stats.giveup_timer += 1;
+                }
+                let oldest = self.missing.iter().min_by_key(|(_, m)| m.detected);
+                log::info!(
+                    "[viewer] 组帧器放弃：{}，最早缺包已等 {}ms、NACK {} 次，缺 {} 包，RTT {}ms，期限 {}ms，累计 补回次数分布 {:?} 放弃 期限{}/次数{}/缺口{}",
+                    if exhausted { "NACK 次数用完" } else { "期限到" },
+                    now.saturating_duration_since(since).as_millis(),
+                    oldest.map_or(0, |(_, m)| m.tries),
+                    self.missing.len(),
+                    self.rtt.as_millis(),
+                    self.giveup_after().as_millis(),
+                    self.stats.recover_tries,
+                    self.stats.giveup_timer,
+                    self.stats.giveup_exhausted,
+                    self.stats.giveup_gap,
+                );
                 self.give_up(now);
             }
         }
@@ -453,7 +493,7 @@ impl Assembler {
         for (&s, m) in self.missing.iter_mut() {
             let due = match m.last_sent {
                 None => true,
-                Some(t) => m.tries < MAX_NACK_TRIES && now.saturating_duration_since(t) >= resend,
+                Some(t) => m.tries < self.max_tries && now.saturating_duration_since(t) >= resend,
             };
             if due && out.nack.len() < MAX_GAP as usize {
                 m.tries += 1;
@@ -850,5 +890,101 @@ mod tests {
         assert_eq!(unwrap_seq(Some((1 << 32) + 65535), 0), (1 << 32) + 65536);
         assert_eq!(unwrap_seq(Some((1 << 32) + 65536), 65535), (1 << 32) + 65535);
         assert_eq!(unwrap_seq(Some((1 << 32) + 100), 90), (1 << 32) + 90);
+    }
+
+    /// 随机丢包仿真：发送端按 27fps 发 P 帧、收到 PLI 后发大关键帧（间隔 ≥500ms），原包和重传包都按同一概率丢，
+    /// 单程延迟 RTT/2 + 0–5ms 抖动。返回 (放弃次数, PLI 次数, 冻结总时长 ms, 输出帧数)
+    pub(crate) fn simulate(loss_pm: u64, rtt_ms: u64, secs: u64, p_size: usize, key_size: usize, seed: u64) -> (u64, u64, u64, u64) {
+        use std::collections::HashMap;
+        let mut rng = seed | 1;
+        let mut rnd = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut g = Gen::new(1000);
+        let t0 = g.t0;
+        let mut a = Assembler::new(Codec::H264);
+        a.set_rtt(Duration::from_millis(rtt_ms));
+        let total = secs * 1000;
+        let mut inbox: Vec<Vec<RtpIn>> = vec![vec![]; (total + 2000) as usize];
+        let mut sent: HashMap<u16, RtpIn> = HashMap::new();
+        let mut want_key = true; // 开头先发关键帧
+        let mut last_key_ms: Option<u64> = None;
+        let mut pli_arrive: Option<u64> = None;
+        let mut send_free_ms = 0f64; // 限速：10Mbps，1000 字节/包 ≈ 0.8ms
+        let (mut last_out, mut freeze_ms, mut frames) = (None::<u64>, 0u64, 0u64);
+        let half = rtt_ms / 2;
+        for t in 0..total {
+            // 发送端
+            if pli_arrive.is_some_and(|x| x <= t) {
+                pli_arrive = None;
+                want_key = true;
+            }
+            if t % 37 == 0 {
+                let key = want_key && last_key_ms.is_none_or(|k| t >= k + 500);
+                if key {
+                    want_key = false;
+                    last_key_ms = Some(t);
+                }
+                let pk = g.frame(key, if key { key_size } else { p_size });
+                send_free_ms = send_free_ms.max(t as f64);
+                for p in pk {
+                    let st = send_free_ms;
+                    send_free_ms += 0.8;
+                    sent.insert(p.seq, p.clone());
+                    if rnd() % 1000 >= loss_pm {
+                        let at = st as u64 + half + rnd() % 6;
+                        inbox[at as usize].push(p);
+                    }
+                }
+            }
+            // 接收端
+            let now = t0 + Duration::from_millis(t);
+            let arrived = std::mem::take(&mut inbox[t as usize]);
+            for p in arrived {
+                a.push(RtpIn { arrival: now, ..p });
+            }
+            let o = a.poll(now);
+            for f in &o.frames {
+                let _ = f;
+                if let Some(l) = last_out {
+                    let gap = t - l;
+                    if gap > 187 {
+                        freeze_ms += gap;
+                    }
+                }
+                last_out = Some(t);
+                frames += 1;
+            }
+            for s in o.nack {
+                if let Some(p) = sent.get(&s) {
+                    if rnd() % 1000 >= loss_pm {
+                        let at = t + rtt_ms + rnd() % 6;
+                        if (at as usize) < inbox.len() {
+                            inbox[at as usize].push(p.clone());
+                        }
+                    }
+                }
+            }
+            if o.pli && rnd() % 1000 >= loss_pm {
+                pli_arrive = Some(t + half);
+            }
+        }
+        (a.stats.giveups, a.stats.pli_count, freeze_ms, frames)
+    }
+
+    #[test]
+    #[ignore]
+    fn sim_random_loss() {
+        for (loss, rtt) in [(0u64, 45u64), (50, 45), (120, 45), (120, 90), (200, 45)] {
+            let mut r = (0, 0, 0, 0);
+            for seed in 1..=5u64 {
+                let x = simulate(loss, rtt, 120, 12_000, 150_000, seed * 7919);
+                r = (r.0 + x.0, r.1 + x.1, r.2 + x.2, r.3 + x.3);
+            }
+            eprintln!("[sim] 丢包 {}‰ RTT {rtt}ms 5×120s：放弃 {} PLI {} 冻结 {}ms 帧 {}", loss, r.0, r.1, r.2, r.3);
+        }
     }
 }

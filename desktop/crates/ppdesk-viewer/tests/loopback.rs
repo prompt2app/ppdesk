@@ -274,3 +274,45 @@ async fn native_viewer_recovers_from_5pct_loss() {
 async fn native_viewer_survives_20pct_loss() {
     loss_case(0.20, 10).await;
 }
+
+/// 诊断（手动跑）：LOOPBACK_DIAG_LOSS=0.12 cargo test -p ppdesk-viewer --test loopback diag_loss -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn diag_loss() {
+    if skip() {
+        return;
+    }
+    let loss: f64 = std::env::var("LOOPBACK_DIAG_LOSS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.12);
+    let secs: u64 = std::env::var("LOOPBACK_DIAG_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let p = connect(loss).await;
+    wait("出帧", 30, || (p.viewer.pipe_stats().frames_decoded >= 10).then_some(())).await;
+    let a = p.viewer.pipe_stats();
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    let s = p.viewer.pipe_stats();
+    let d = |x: u64, y: u64| x - y;
+    eprintln!(
+        "[diag] loss {:.0}% {}s: 解码 {} 关键帧 {} 解码错误 {} 积压重同步 {} 冻结 {} ({:.0}ms) | 包 {} 重复 {} 迟到 {} 缺 {} NACK次 {} NACK包 {} 恢复 {} 放弃 {} PLI {} 跳帧 {} 解包错 {} 组帧 {}",
+        loss * 100.0,
+        secs,
+        d(s.frames_decoded, a.frames_decoded),
+        d(s.key_frames_decoded, a.key_frames_decoded),
+        d(s.decode_errors, a.decode_errors),
+        d(s.backlog_resyncs, a.backlog_resyncs),
+        d(s.freeze_count, a.freeze_count),
+        s.total_freezes_ms - a.total_freezes_ms,
+        d(s.asm.packets, a.asm.packets),
+        d(s.asm.duplicates, a.asm.duplicates),
+        d(s.asm.late, a.asm.late),
+        d(s.asm.missing, a.asm.missing),
+        d(s.asm.nack_count, a.asm.nack_count),
+        d(s.asm.nack_packets, a.asm.nack_packets),
+        d(s.asm.recovered, a.asm.recovered),
+        d(s.asm.giveups, a.asm.giveups),
+        d(s.asm.pli_count, a.asm.pli_count),
+        d(s.asm.skipped_frames, a.asm.skipped_frames),
+        d(s.asm.depack_errors, a.asm.depack_errors),
+        d(s.asm.frames, a.asm.frames),
+    );
+    p.viewer.close().await;
+    p.pump.abort();
+}
