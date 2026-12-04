@@ -252,6 +252,12 @@ async fn loss_case(loss: f64, min_frames: u64) {
         s.asm.pli_count,
         s.freeze_count
     );
+    // 两端都是 Rust：offer 带 FlexFEC，answer 应协商上（PPDESK_FLEXFEC=0 时两端都不开）
+    let fec_off = std::env::var("PPDESK_FLEXFEC").is_ok_and(|v| v.trim() == "0");
+    let st = p.viewer.stats().await;
+    let fec = st.as_array().unwrap().iter().find_map(|v| v.pointer("/ppdeskNative/flexfec").and_then(|f| f.as_bool()));
+    eprintln!("[loopback] FlexFEC {:?}", fec);
+    assert_eq!(fec, Some(!fec_off), "FlexFEC 协商状态");
     assert!(s.frames_decoded - before.frames_decoded >= min_frames, "丢包下应持续出帧");
     assert!(s.asm.nack_count > 0 && s.asm.recovered > 0, "应发 NACK 并恢复");
     assert!(p.env.fatal.lock().unwrap().is_none());

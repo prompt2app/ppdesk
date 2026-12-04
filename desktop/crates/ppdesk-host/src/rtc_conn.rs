@@ -1,8 +1,10 @@
 //! webrtc-rs 连接的搭建（SPEC-RS §4.5）：只注册 H.264（PT 102，42e01f，packetization-mode=1），
-//! NACK 响应（发送缓冲 [`NACK_BUFFER`] 包）、RTCP 报告、TWCC 拦截器 + 把 PLI/FIR 交给应用的拦截器；ICE 服务器只用 stun: 和 UDP 的 turn:
+//! NACK 响应（发送缓冲 [`NACK_BUFFER`] 包）、FlexFEC-03 修复流（[`FLEXFEC_PT`]，对方 answer 不带就不发）、RTCP 报告、TWCC 拦截器 + 把 PLI/FIR 交给应用的拦截器；ICE 服务器只用 stun: 和 UDP 的 turn:
 //! （webrtc-rs 不支持 TURN over TCP/TLS）；本机所有网卡的 UDP 候选，mDNS 只查询（能解析浏览器的 .local 候选）。
 
-use rtc::interceptor::{Attribute, Interceptor, NackResponderBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtc::interceptor::{
+    Attribute, FlexFec03SendBuilder, Interceptor, NackResponderBuilder, Packet, Registry, Slot, StreamInfo, TaggedPacket,
+};
 use rtc::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
@@ -25,6 +27,35 @@ pub use ppdesk_rtc::{ice_servers, sdp_summary, MAX_ICE_SERVERS, MAX_MESSAGE_SIZE
 /// NACK 响应的发送缓冲（包数，须为 2 的幂）：默认 1024 包在 12Mbps 时不到 1 秒，大 IDR 之后的 NACK 可能已找不到包；
 /// 4096 包约 3 秒（SPEC-RS §18.6）
 pub const NACK_BUFFER: u16 = 4096;
+
+/// FlexFEC-03 修复流的 PT（offer 里 H.264 之后；对方不支持时 answer 里没有它，就只靠 NACK）
+pub const FLEXFEC_PT: u8 = 118;
+/// 每块媒体包数 / 修复包数：5+2（带宽多 40%）。win188↔gwin 各档速率都有约 12% 与速率无关的随机丢包，
+/// 只靠 NACK 时每丢一个包整帧要多等一个 RTT（~85ms），快滚每 10 秒卡 2–3 秒；5+2 时一块 7 包里丢 ≤2 都能当场恢复
+/// （12% 丢包下约 96% 的块），剩下的再由 NACK 补。环境变量 PPDESK_FLEXFEC=0 关闭，`媒体包数,修复包数` 自定。
+pub const FLEXFEC_DEFAULT: (u32, u32) = (5, 2);
+
+/// 解析 PPDESK_FLEXFEC：None = 关闭
+pub fn flexfec_config(v: Option<&str>) -> Option<(u32, u32)> {
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Some(FLEXFEC_DEFAULT) };
+    if v == "0" || v.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let (m, n) = v.split_once(',')?;
+    let (m, n) = (m.trim().parse::<u32>().ok()?, n.trim().parse::<u32>().ok()?);
+    // 掩码最多描述 48 个媒体包；修复包至少 1 个、不多于媒体包
+    ((1..=48).contains(&m) && (1..=m).contains(&n)).then_some((m, n))
+}
+
+pub fn flexfec_codec() -> RTCRtpCodec {
+    RTCRtpCodec {
+        mime_type: "video/flexfec-03".to_owned(),
+        clock_rate: 90000,
+        channels: 0,
+        sdp_fmtp_line: "repair-window=10000000".to_owned(),
+        rtcp_feedback: vec![],
+    }
+}
 
 pub fn h264_codec() -> RTCRtpCodec {
     RTCRtpCodec {
@@ -199,6 +230,14 @@ pub async fn build(ice: &Value, net_loss: f64, events: mpsc::UnboundedSender<PcE
         RtpCodecKind::Video,
     );
     let reg = interceptors(&mut me)?;
+    let reg = match flexfec_config(std::env::var("PPDESK_FLEXFEC").ok().as_deref()) {
+        Some((m, n)) => {
+            me.register_codec(RTCRtpCodecParameters { rtp_codec: flexfec_codec(), payload_type: FLEXFEC_PT }, RtpCodecKind::Video)
+                .map_err(|e| format!("注册 FlexFEC 失败：{e}"))?;
+            reg.with(Slot::FecEncoder, FlexFec03SendBuilder::new().with_num_media_packets(m).with_num_fec_packets(n).build())
+        }
+        None => reg,
+    };
     let reg = reg.with(Slot::from(14_000), KeyframeRequestInterceptor::default());
     // 比所有内置拦截器都靠近网络（发送方向最后经过）
     let reg = if net_loss > 0.0 { reg.with(Slot::from(500), NetLossInterceptor::new(net_loss)) } else { reg };
@@ -222,4 +261,21 @@ pub async fn build(ice: &Value, net_loss: f64, events: mpsc::UnboundedSender<PcE
 /// answer 里 webrtc-rs 实际会用的 DTLS 指纹必须全部在 fmac 覆盖的集合里（见 [`ppdesk_rtc::check_fingerprints`]）
 pub fn check_answer_fingerprints(desc: &rtc::peer_connection::sdp::RTCSessionDescription) -> Result<(), String> {
     ppdesk_rtc::check_fingerprints(desc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flexfec_env() {
+        assert_eq!(flexfec_config(None), Some(FLEXFEC_DEFAULT));
+        assert_eq!(flexfec_config(Some("")), Some(FLEXFEC_DEFAULT));
+        assert_eq!(flexfec_config(Some("0")), None);
+        assert_eq!(flexfec_config(Some("off")), None);
+        assert_eq!(flexfec_config(Some("10, 2")), Some((10, 2)));
+        assert_eq!(flexfec_config(Some("2,3")), None);
+        assert_eq!(flexfec_config(Some("49,1")), None);
+        assert_eq!(flexfec_config(Some("x")), None);
+    }
 }

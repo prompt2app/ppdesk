@@ -50,6 +50,22 @@ pub trait ViewerEnv: Send + Sync + 'static {
     fn fatal(&self, detail: &str);
 }
 
+/// offer 里 FlexFEC-03 修复流的 (PT, fmtp)：有就一起注册，answer 里带上它对方才会发修复包
+pub fn flexfec_in_offer(sdp: &str) -> Option<(u8, String)> {
+    let mut pt = None;
+    for line in sdp.lines().map(|l| l.trim_end_matches('\r')) {
+        if let Some((p, name)) = line.strip_prefix("a=rtpmap:").and_then(|r| r.split_once(' ')) {
+            if pt.is_none() && name.to_ascii_lowercase().starts_with("flexfec-03/") {
+                pt = p.parse::<u8>().ok();
+            }
+        }
+    }
+    let pt = pt?;
+    let prefix = format!("a=fmtp:{pt} ");
+    let fmtp = sdp.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix(prefix.as_str()).map(str::to_string)).unwrap_or_default();
+    Some((pt, fmtp))
+}
+
 /// offer 里本机能解的第一个视频编码：(编码, PT, rtpmap 名, fmtp)
 pub fn choose_codec(sdp: &str) -> Option<(Codec, u8, String, String)> {
     let mut order: Vec<u8> = vec![];
@@ -161,6 +177,8 @@ struct Shared {
     /// 对方视频流的 SSRC（NACK / PLI 的 media_ssrc）
     ssrc: AtomicU32,
     conn_id: String,
+    /// answer 里协商了 FlexFEC（统计 ppdeskNative.flexfec）
+    fec: bool,
 }
 
 impl Shared {
@@ -209,10 +227,33 @@ impl ViewerSession {
             RtpCodecKind::Video,
         )
         .map_err(|e| format!("注册编码失败：{e}"))?;
+        // FlexFEC：随机丢包时当场恢复，不用等 NACK 重传多一个 RTT（PPDESK_FLEXFEC=0 不协商）
+        let fec = flexfec_in_offer(&cfg.offer_sdp).filter(|_| std::env::var("PPDESK_FLEXFEC").map_or(true, |v| v.trim() != "0"));
+        if let Some((fpt, ffmtp)) = &fec {
+            me.register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: RTCRtpCodec {
+                        mime_type: "video/flexfec-03".into(),
+                        clock_rate: 90000,
+                        channels: 0,
+                        sdp_fmtp_line: ffmtp.clone(),
+                        rtcp_feedback: vec![],
+                    },
+                    payload_type: *fpt,
+                },
+                RtpCodecKind::Video,
+            )
+            .map_err(|e| format!("注册 FlexFEC 失败：{e}"))?;
+        }
         for (typ, parameter) in [("nack", ""), ("nack", "pli"), ("ccm", "fir")] {
             me.register_feedback(RTCPFeedback { typ: typ.into(), parameter: parameter.into() }, RtpCodecKind::Video);
         }
         let reg = rtc::interceptor::Registry::new();
+        let reg = if fec.is_some() {
+            reg.with(rtc::interceptor::Slot::FecDecoder, rtc::interceptor::FlexFec03ReceiveBuilder::new().build())
+        } else {
+            reg
+        };
         let reg = configure_twcc_receiver_only(reg, &mut me).map_err(|e| format!("注册 TWCC 失败：{e}"))?;
         let reg = configure_rtcp_reports(reg);
         let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
@@ -242,6 +283,7 @@ impl ViewerSession {
                 return Err(e);
             }
         };
+        let fec_on = fec.as_ref().is_some_and(|(fpt, _)| sdp.contains(&format!("a=rtpmap:{fpt} flexfec-03/")));
         let tx2 = tx.clone();
         let pipeline = Pipeline::start(
             codec,
@@ -263,9 +305,15 @@ impl ViewerSession {
             rtt_src: AtomicU32::new(0),
             ssrc: AtomicU32::new(0),
             conn_id: cfg.conn_id.clone(),
+            fec: fec_on,
         });
         env.send_signal(json!({"kind": "answer", "sdp": sdp}));
-        log::info!("[viewer] 原生控制端已发送 answer {}（{} PT {pt}）", cfg.conn_id, codec.name());
+        log::info!(
+            "[viewer] 原生控制端已发送 answer {}（{} PT {pt}，FlexFEC {}）",
+            cfg.conn_id,
+            codec.name(),
+            if fec_on { "开" } else { "关" }
+        );
         let sh = shared.clone();
         let tx_out = tx.clone();
         let task = tokio::spawn(async move {
@@ -651,7 +699,10 @@ async fn stats_json(sh: &Shared) -> Value {
             }
             _ => None,
         };
-        if let Some(v) = v {
+        if let Some(mut v) = v {
+            if let Some(n) = v.get_mut("ppdeskNative").and_then(Value::as_object_mut) {
+                n.insert("flexfec".into(), json!(sh.fec));
+            }
             out.push(normalize_stats(v));
         }
     }
@@ -783,6 +834,10 @@ a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01
         assert!(choose_codec(only_mode0).is_none());
         assert!(choose_codec("m=video 9 X 45\r\na=rtpmap:45 AV1/90000\r\n").is_none());
         assert!(choose_codec("").is_none());
+        let fec =
+            "m=video 9 X 102 118\r\na=rtpmap:102 H264/90000\r\na=rtpmap:118 flexfec-03/90000\r\na=fmtp:118 repair-window=10000000\r\n";
+        assert_eq!(flexfec_in_offer(fec), Some((118, "repair-window=10000000".to_string())));
+        assert_eq!(flexfec_in_offer(CHROME_OFFER), None);
     }
 
     #[test]
