@@ -101,6 +101,16 @@ pub fn download_dir() -> Option<PathBuf> {
     std::env::var_os("PPDESK_DOWNLOAD_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// PPDESK_WEBVIEW_DEBUG_PORT=<端口>：Windows WebView2 打开远程调试端口（测试脚本经 CDP 操作页面，真机稳定性测试用）；
+/// 返回要加到 WebView2 启动参数里的内容。正式安装包没有
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn webview_debug_port() -> Option<u16> {
+    if !cfg!(feature = "dev-flags") {
+        return None;
+    }
+    std::env::var("PPDESK_WEBVIEW_DEBUG_PORT").ok().and_then(|v| v.trim().parse::<u16>().ok()).filter(|p| *p >= 1024)
+}
+
 /// PPDESK_E2E_DIR：AppState 变化时写 state.json，供互通测试读取设备 ID 和验证码
 pub fn e2e_dir() -> Option<PathBuf> {
     if !cfg!(feature = "dev-flags") {

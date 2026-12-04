@@ -38,6 +38,14 @@ pub(crate) fn with_data_dir<'a>(
     app: &AppHandle,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     let dir = app.state::<Core>().user_data().join("webview");
+    // 测试：WebView2 远程调试端口（dev-flags 构建 + PPDESK_WEBVIEW_DEBUG_PORT）；Tauri 默认参数要保留，同一数据目录的窗口参数必须一致
+    #[cfg(windows)]
+    let b = match crate::devflags::webview_debug_port() {
+        Some(port) => b.additional_browser_args(&format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"
+        )),
+        None => b,
+    };
     b.data_directory(dir)
         .on_navigation(|url| {
             let ok = is_app_url(url);
