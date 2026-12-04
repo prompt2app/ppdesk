@@ -15,7 +15,8 @@ function subscribe(channel, cb, onSubscribe) {
 contextBridge.exposeInMainWorld('ppdesk', {
   platform,
   getSession: () => ipcRenderer.invoke('viewer:getSession'),
-  submitCode: (code) => ipcRenderer.send('viewer:submitCode', code),
+  // remember：勾了「记住密码（下次自动连接）」；只有对方确认是固定密码时主进程才加密保存
+  submitCode: (code, remember) => ipcRenderer.send('viewer:submitCode', code, remember === true),
   sendSignal: (data) => ipcRenderer.send('session:sendSignal', data),
   // 订阅后主进程才开始投递（之前收到的 challenge 等消息会排队补发）
   onSignal: (cb) => subscribe('session:signal', cb, () => ipcRenderer.send('session:subscribe')),
@@ -29,6 +30,8 @@ contextBridge.exposeInMainWorld('ppdesk', {
   verifyDtls: (certs) => ipcRenderer.invoke('session:verifyDtls', certs),
   readClipboard: () => ipcRenderer.invoke('clip:read'),
   writeClipboard: (text) => ipcRenderer.invoke('clip:write', text),
+  // 公共服务器人数已满时打开自建服务器教程（地址由主进程固定）
+  openSelfHostGuide: () => ipcRenderer.send('viewer:openSelfHostGuide'),
   setFullScreen: (v) => ipcRenderer.send('viewer:setFullScreen', !!v),
   isFullScreen: () => ipcRenderer.invoke('viewer:isFullScreen'),
   onWindowFocus: (cb) => subscribe('viewer:focus', cb),

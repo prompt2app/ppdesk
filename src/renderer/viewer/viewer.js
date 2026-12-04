@@ -48,9 +48,11 @@
     sessionPromise: null,
     peerId: query.peerId || '',
     hostName: '',
+    capSlowShown: false,     // 已提示「对方抓屏极慢」（被控端 cap-slow）
     hostPlatform: '',
     hasChallenge: false,
     verifying: false,
+    autoAuth: false,         // 主进程正在用保存的密码自动认证（不弹验证框）
     pc: null,
     iceQueue: null,
     earlyIce: [],
@@ -186,6 +188,7 @@
       insecure: ['连接存在安全风险，已中止', '对方的身份或加密指纹校验失败，可能有人在中间拦截或篡改连接。\n请确认网络和信令服务器可信后再试。'],
       'host-disabled': ['对方已关闭远程协助', '对方关闭了「允许他人远程协助」，本次远程控制已结束。'],
       'too-many-sessions': ['同时控制的设备过多', '请先断开一些正在进行的远程控制后再试。'],
+      'server-full': ['免费服务器使用人数已满', '官方免费服务器同时使用的人数已达上限，请稍后再试。\n也可以自己搭建服务器（免费开源，一条命令部署），搭好后在主界面「设置 → 信令服务器地址」里填入自己的地址。'],
       busy: ['对方正忙', '对方同时被远程控制的会话已达上限，请稍后再试。'],
       'host-disconnected': ['对方已结束远程控制', '对方在悬浮条上点击了「断开」。'],
       'host-crashed': ['对方会话异常退出', '请重新连接。'],
@@ -226,6 +229,7 @@
     $('ended-icon').innerHTML = normalEnd ? ICONS.info : ICONS.error;
     $('ended-icon').classList.toggle('info', normalEnd);
     $('btn-reconnect').style.display = info.retry ? '' : 'none';
+    $('btn-selfhost').style.display = reason === 'server-full' && ED.openSelfHostGuide ? '' : 'none';
     updateTitle(wasStreaming ? '已断开' : info.title);
     if (st.fullscreen) setFullScreen(false);
   }
@@ -327,7 +331,8 @@
     setAuthMsg('');
     refreshSubmit();
     try {
-      ED.submitCode(code);
+      var rp = $('remember-pw');
+      ED.submitCode(code, !!(rp && rp.checked));
     } catch (err) {
       st.verifying = false;
       st.hasChallenge = true;
@@ -348,7 +353,19 @@
     if (typeof data.hostPlatform === 'string') st.hostPlatform = data.hostPlatform;
     $('tb-peer-name').textContent = peerLabel();
     renderKeysMenu();
-    if (st.phase === 'connecting') {
+    if (data.autoAuth) {
+      // 主进程正在用保存的密码自动认证：不弹输入框，显示等待；失败时会收到 auth-result（savedInvalid）和新的 challenge
+      st.hasChallenge = false;
+      st.verifying = true;
+      st.autoAuth = true;
+      setPhase('waiting');
+      $('waiting-title').textContent = '正在使用保存的密码连接…';
+      $('waiting-sub').textContent = st.hostName || R.formatId(st.peerId);
+      updateTitle('连接中');
+      setTimer('verify', function () { if (st.verifying) end('verify-timeout'); }, VERIFY_TIMEOUT);
+      return;
+    }
+    if (st.phase === 'connecting' || st.phase === 'waiting') {
       setPhase('auth');
       $('auth-host-name').textContent = st.hostName || '远程设备';
       $('auth-platform-icon').innerHTML = ICONS[st.hostPlatform] || ICONS.other;
@@ -379,11 +396,19 @@
       return;
     }
     var reason = data.reason;
+    var wasAuto = st.autoAuth;
+    st.autoAuth = false;
     if (reason === 'bad-code') {
       var remaining = Number(data.remaining);
       if (isFinite(remaining) && remaining <= 0) { end('too-many', { fromPeer: true }); return; }
-      if (st.phase !== 'auth') setPhase('auth');
-      setAuthMsg(isFinite(remaining) ? '验证码错误，还可以尝试 ' + remaining + ' 次' : '验证码错误，请重新输入');
+      if (st.phase !== 'auth') {
+        setPhase('auth');
+        $('auth-host-name').textContent = st.hostName || '远程设备';
+        $('auth-platform-icon').innerHTML = ICONS[st.hostPlatform] || ICONS.other;
+        updateTitle('输入验证码');
+      }
+      if (data.savedInvalid || wasAuto) setAuthMsg('保存的密码已失效（对方可能改了密码），已清除，请重新输入');
+      else setAuthMsg(isFinite(remaining) ? '验证码错误，还可以尝试 ' + remaining + ' 次' : '验证码错误，请重新输入');
       refreshSubmit();
       codeInput.focus();
       codeInput.select();
@@ -593,6 +618,13 @@
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
         case 'res-auto': onAutoRes(msg); break;
+        case 'cap-slow':
+          if (!st.capSlowShown) {
+            st.capSlowShown = true;
+            vlog('对方抓屏极慢', msg.fps, 'fps');
+            toast(R.slowCaptureText(msg.fps), 15000);
+          }
+          break;
         case 'cur': onRemoteCursor(msg); break;
         case 'cur-caps': onCursorCaps(msg); break;
         case 'res-list': onResList(msg); break;
@@ -1468,13 +1500,12 @@
   toolbar.addEventListener('mousedown', function (e) { e.preventDefault(); });
 
   // ---------------------------------------------------------------- 工具栏自动收起
-  // 出画面约 3 秒后自动收起成顶部小把手；鼠标移到窗口最顶部几像素（工具栏左右范围内）或悬停把手时展开，
+  // 出画面约 3 秒后自动收起成顶部中间的小把手；只有鼠标在把手上停一下（或点它）才展开——
+  // 不再用「窗口顶部一整条」做热区，免得操作远端顶部（标签页、地址栏、菜单栏）时工具栏老是弹出来挡住。
   // 离开工具栏 1.5 秒后再收起；下拉菜单打开期间不收起；「固定工具栏」后不自动收起（记在 localStorage）。
-  // 热区只看 mousemove 的坐标，不拦截事件，顶部的鼠标移动照常发给远端。
   var TB_FIRST_HIDE_MS = 3000;
   var TB_LEAVE_HIDE_MS = 1500;
-  var TB_HOTZONE_PX = 6;
-  var TB_HOTZONE_DWELL_MS = 150; // 鼠标只是快速划过顶部（比如去点远端的菜单栏）不展开
+  var TB_HANDLE_DWELL_MS = 200; // 鼠标只是快速划过把手不展开
   var TB_PIN_KEY = 'ppdesk.viewer.toolbarPinned';
   var tbHover = false;
   var tbPinned = false;
@@ -1528,10 +1559,16 @@
     $(id).addEventListener('mouseenter', function () {
       tbHover = true;
       clearTimer('tbHide');
-      if (id === 'toolbar-handle') tbShow();
+      if (id === 'toolbar-handle') {
+        setTimer('tbHotzone', function () {
+          if (st.phase !== 'streaming' || !tbCollapsed()) return;
+          tbShow();
+        }, TB_HANDLE_DWELL_MS);
+      }
     });
     $(id).addEventListener('mouseleave', function () {
       tbHover = false;
+      if (id === 'toolbar-handle') clearTimer('tbHotzone');
       tbScheduleHide();
     });
   });
@@ -1540,24 +1577,6 @@
     if (tbHover) { tbHover = false; tbScheduleHide(); }
   });
 
-  /** 收起状态下，鼠标停在窗口最顶部几像素（工具栏左右范围内）→ 展开 */
-  function tbCheckHotzone(e) {
-    if (st.phase !== 'streaming' || !tbCollapsed()) return;
-    var inZone = e.clientY >= 0 && e.clientY <= TB_HOTZONE_PX;
-    if (inZone) {
-      var r = $('toolbar').getBoundingClientRect();
-      var slack = 40;
-      inZone = e.clientX >= r.left - slack && e.clientX <= r.right + slack;
-    }
-    if (!inZone) { clearTimer('tbHotzone'); return; }
-    if (st.timers.tbHotzone) return;
-    setTimer('tbHotzone', function () {
-      if (st.phase !== 'streaming' || !tbCollapsed()) return;
-      tbShow();
-      tbScheduleHide(); // 鼠标没移进工具栏，1.5 秒后再收起
-    }, TB_HOTZONE_DWELL_MS);
-  }
-  window.addEventListener('mousemove', tbCheckHotzone, true);
 
   toolbar.addEventListener('click', function (e) {
     var menuBtn = e.target.closest('[data-menu]');
@@ -1674,6 +1693,8 @@
       try { ED.close(st.phase === 'ended' ? 'ended' : 'user-cancel'); } catch (err) { /* ignore */ }
     } else if (act.dataset.action === 'reconnect') {
       reconnect();
+    } else if (act.dataset.action === 'selfhost') {
+      try { ED.openSelfHostGuide(); } catch (err) { /* ignore */ }
     }
   });
 
@@ -1865,10 +1886,11 @@
     if (!data || typeof data !== 'object') return;
     switch (data.kind) {
       case 'challenge':
-        if (st.phase === 'connecting' || st.phase === 'auth') onChallenge(data);
+        if (st.phase === 'connecting' || st.phase === 'auth' || (st.phase === 'waiting' && st.autoAuth)) onChallenge(data);
         break;
       case 'auth-result':
-        if (st.phase === 'auth' || st.phase === 'connecting') onAuthResult(data);
+        // 用保存的密码自动认证时 viewer 停在「等待」页
+        if (st.phase === 'auth' || st.phase === 'connecting' || (st.phase === 'waiting' && st.autoAuth)) onAuthResult(data);
         break;
       case 'offer':
         onOffer(data).catch(function (e) { console.error(e); });
@@ -1877,7 +1899,7 @@
         onRemoteIce(data.candidate);
         break;
       case 'connect-error':
-        end(data.reason || 'offline', { fromPeer: true });
+        end(data.reason || 'offline', { fromPeer: true, detail: typeof data.message === 'string' ? data.message.slice(0, 300) : '' });
         break;
       case 'bye':
         end(data.reason || 'peer-closed', { fromPeer: true });

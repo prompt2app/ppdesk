@@ -57,6 +57,9 @@ const { getDisplays, isFakeScreen, cursorOnDisplay } = require('./displays');
 const { createTray } = require('./tray');
 const cursorShape = require('./cursor-shape');
 const devflags = require('./devflags');
+const permissions = require('./permissions');
+const { contextMenuItems, menuGate } = require('./overlay-logic');
+const overlayMenuGate = menuGate();
 const resolution = require('./resolution');
 const { createProvider: createResolutionProvider } = require('./resolution-providers');
 
@@ -205,6 +208,8 @@ function buildState() {
     requireConfirm: store.get('requireConfirm'),
     launchAtLogin: store.get('launchAtLogin'),
     defaultQuality: store.get('defaultQuality'),
+    overlayShow: store.get('overlayShow') !== false,
+    overlayHidden: sm ? sm.isOverlayHidden() : false,
     activeSessions: sm ? sm.getActiveSessions() : [],
     hostLockedUntil: sm && sm.getHostLock() ? sm.getHostLock().until : 0,
     version: app.getVersion(),
@@ -473,6 +478,8 @@ function on(channel, roles, fn) {
 
 // app:openExternal 允许打开的站点
 const EXTERNAL_HOSTS = new Set(['github.com']);
+// 公共服务器人数已满时，控制端窗口里「自建服务器教程」按钮打开的固定地址（渲染进程不能传入网址）
+const SELF_HOST_GUIDE_URL = 'https://github.com/prompt2app/ppdesk/tree/main/deploy';
 
 class ArgError extends Error {}
 function assert(cond, msg) {
@@ -529,7 +536,7 @@ function registerIpc() {
     return { ok: true };
   });
 
-  handle('app:setSettings', ['app'], (r, e, partial) => {
+  handle('app:setSettings', ['app'], async (r, e, partial) => {
     assert(partial && typeof partial === 'object' && !Array.isArray(partial));
     const patch = {};
     if (partial.deviceName !== undefined) {
@@ -564,6 +571,21 @@ function registerIpc() {
       assert(QUALITIES.includes(partial.defaultQuality));
       patch.defaultQuality = partial.defaultQuality;
     }
+    if (partial.overlayShow !== undefined) {
+      assert(isBool(partial.overlayShow));
+      patch.overlayShow = partial.overlayShow;
+      // 关提示条前看一下是不是控制端在操作（控制端能远程打开设置、点开关）：刚有远程输入就不保存，
+      // 免得控制端借此把远控提示藏起来（等一下再看：注入子进程报告远程输入的消息可能比这个调用晚到）
+      // （只在正被远程控制时检查：会话已结束就没有控制端了）
+      if (!partial.overlayShow && store.get('overlayShow') !== false) {
+        const controlled = sm.getOverlaySessions().length > 0;
+        await new Promise((res) => setTimeout(res, 150));
+        if ((controlled || sm.getOverlaySessions().length > 0) && sm.overlayRemoteBusy()) {
+          log('设置：关闭顶部提示条时刚有远程输入，可能是控制端操作的，不保存');
+          return { ok: false, error: '对方正在操作这台电脑，不能关闭「被远程控制时显示顶部提示条」。请本机用户在对方没有操作时再改' };
+        }
+      }
+    }
     const prevUrl = store.get('serverUrl');
     const prevName = store.get('deviceName');
     store.set(patch);
@@ -574,6 +596,7 @@ function registerIpc() {
       signaling.restart();
     }
     if (patch.launchAtLogin !== undefined) applyLoginItem(patch.launchAtLogin);
+    if (patch.overlayShow !== undefined) sm.onOverlaySettingChanged(patch.overlayShow);
     pushState();
   });
 
@@ -592,6 +615,11 @@ function registerIpc() {
   handle('app:setDeviceRemark', ['app'], (r, e, id, remark) => {
     assert(isDeviceId(id) && isStr(remark, 200));
     store.updateDevice(id, { remark: remark.trim().slice(0, 64) });
+  });
+
+  handle('app:clearDevicePassword', ['app'], (r, e, id) => {
+    assert(isDeviceId(id));
+    store.clearDevicePassword(id);
   });
 
   handle('app:removeDevice', ['app'], (r, e, id) => {
@@ -652,7 +680,8 @@ function registerIpc() {
   });
 
   // 剪贴板：DTLS 远端证书核对通过前不读（不把本机剪贴板发给未确认的对端）也不写
-  handle('clip:read', ['viewer', 'host'], (r) => {
+  // 被控端断开时 host 页面的剪贴板轮询可能正好撞上会话结束（角色已注销）：返回 null（暂时读不到），不在 stderr 报错
+  handleSoft('clip:read', ['viewer', 'host'], null, (r) => {
     if (!sm.peerVerified(r.sess)) return null;
     // 读剪贴板是同步调用，会卡住整个主进程（信令、认证、其它会话都停）。
     // Windows 远程桌面开着剪贴板重定向时，剪贴板内容由 rdpclip 延迟提供，远程桌面客户端不响应时一次读取能卡几十秒；
@@ -683,9 +712,9 @@ function registerIpc() {
   // ===== viewer =====
   handle('viewer:getSession', ['viewer'], (r) => sm.viewerGetSession(r.sess));
 
-  on('viewer:submitCode', ['viewer'], (r, e, code) => {
+  on('viewer:submitCode', ['viewer'], (r, e, code, remember) => {
     if (!isStr(code, 64) || !code.trim()) return;
-    sm.viewerSubmitCode(r.sess, code);
+    sm.viewerSubmitCode(r.sess, code, remember === true);
   });
 
   on('viewer:close', ['viewer'], (r, e, reason) => {
@@ -694,6 +723,10 @@ function registerIpc() {
 
   on('viewer:ended', ['viewer'], (r, e, reason) => {
     sm.viewerEnded(r.sess, isStr(reason, 64) ? reason : 'closed');
+  });
+
+  on('viewer:openSelfHostGuide', ['viewer'], () => {
+    shell.openExternal(SELF_HOST_GUIDE_URL).catch(() => {});
   });
 
   on('viewer:setCaptureKeys', ['viewer'], (r, e, v) => {
@@ -756,7 +789,8 @@ function registerIpc() {
   });
 
   // 分辨率：displayId 为当前显示器 id；w/h 为要改成的分辨率（必须在 resList 列出的档里）
-  handle('host:resList', ['host'], (r, e, displayId) => {
+  // 会话刚结束、host 窗口正在关时 resList 定时器（100ms 去抖）可能还会发一次：给「不支持」而不是抛错
+  handleSoft('host:resList', ['host'], { supported: false, reason: 'unsupported' }, (r, e, displayId) => {
     assert(isStr(displayId, 64));
     return sm.hostResList(r.sess, displayId);
   });
@@ -817,6 +851,26 @@ function registerIpc() {
   on('overlay:disconnect', ['overlay'], (r, e, target) => {
     if (target === 'all' || isStr(target, 128)) sm.overlayDisconnect(target);
   });
+
+  on('overlay:hide', ['overlay'], () => sm.overlayHide());
+
+  // 右键提示条：原生菜单「隐藏提示条 / 断开」。隐藏仍走 overlayHide（远程输入刚发生时会被拒绝并说明原因，
+  // 控制端不能借右键替本机用户隐藏）；托盘图标不在时不给「隐藏」
+  on('overlay:contextMenu', ['overlay'], (r, e, target) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (!win || win.isDestroyed()) return;
+    const connId = isStr(target, 128) ? target : null;
+    const items = contextMenuItems({
+      canHide: !!tray && tray.alive(),
+      connId,
+      sessionCount: sm.getOverlaySessions().length,
+    }).map((it) => ({
+      label: it.label,
+      click: () => (it.id === 'hide' ? sm.overlayHide() : sm.overlayDisconnect(it.target)),
+    }));
+    if (!items.length || !overlayMenuGate()) return;
+    Menu.buildFromTemplate(items).popup({ window: win });
+  });
 }
 
 // ---------- 安全加固 ----------
@@ -834,35 +888,22 @@ function setupSecurity() {
   });
 
   const ses = session.defaultSession;
-  const allow = (wc, permission, url, details) => {
+  // 权限判断见 permissions.js（控制端「检查」摄像头放行是为了收集所有网卡的 ICE 候选，开着代理 TUN 时也能局域网直连）
+  const ctxOf = (wc, url) => {
     const r = wc && sm ? sm.roleOf(wc) : null;
     const pageUrl = url || (wc ? wc.getURL() : '');
-    if (permission === 'media' || permission === 'display-capture') {
-      // 只放行本应用 host 页面，且只要视频（桌面采集；新版 Electron 对 chromeMediaSource:'desktop' 报的是 display-capture）
-      if (!r || r.role !== 'host' || !isOwnPage(pageUrl, 'host')) return false;
-      const types = (details && details.mediaTypes) || [];
-      return !types.includes('audio');
-    }
-    if (permission === 'fullscreen') {
-      return !!r && r.role === 'viewer' && isOwnPage(pageUrl, 'viewer');
-    }
-    if (permission === 'clipboard-sanitized-write') {
-      return isOwnPage(pageUrl);
-    }
-    return false;
+    const page = isOwnPage(pageUrl, 'host') ? 'host' : isOwnPage(pageUrl, 'viewer') ? 'viewer' : isOwnPage(pageUrl) ? 'app' : null;
+    return { role: r ? r.role : null, page };
   };
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
     const url = (details && details.requestingUrl) || (wc ? wc.getURL() : '');
-    const ok = allow(wc, permission, url, details);
+    const ok = permissions.allowRequest(permission, { ...ctxOf(wc, url), mediaTypes: (details && details.mediaTypes) || [] });
     if (!ok || permission === 'media') log('[permission] request', permission, ok ? '允许' : '拒绝', url, JSON.stringify((details && details.mediaTypes) || []));
     callback(ok);
   });
   ses.setPermissionCheckHandler((wc, permission, origin, details) => {
     const url = (details && details.requestingUrl) || (wc ? wc.getURL() : '');
-    if (permission === 'media' || permission === 'display-capture') {
-      return allow(wc, permission, url, { mediaTypes: details && details.mediaType ? [details.mediaType] : ['video'] });
-    }
-    return allow(wc, permission, url, details);
+    return permissions.allowCheck(permission, { ...ctxOf(wc, url), mediaType: details && details.mediaType });
   });
   // 不允许 getDisplayMedia（采集走 getUserMedia + chromeMediaSourceId）
   if (typeof ses.setDisplayMediaRequestHandler === 'function') {
@@ -907,7 +948,7 @@ app.on('will-quit', () => {
 app.whenReady().then(() => {
   require('./filelog').init(app.getPath('userData'));
   store = new Store(app.getPath('userData'), {
-    safeStorage,
+    safeStorage: devflags.FAKE_SAFESTORAGE ? devflags.fakeSafeStorage : safeStorage,
     log: (...a) => log('[store]', ...a),
   });
   log('userData:', app.getPath('userData'), isFakeScreen() ? '(FAKE_SCREEN)' : '');
@@ -950,7 +991,16 @@ app.whenReady().then(() => {
     resMgr.restoreAll('启动时恢复上次残留').catch((e) => log('[分辨率] 启动时恢复失败', e.message));
   }
 
-  sm = new SessionManager({ store, signaling, resolution: resMgr, log: (...a) => log('[session]', ...a) });
+  sm = new SessionManager({
+    store,
+    signaling,
+    resolution: resMgr,
+    log: (...a) => log('[session]', ...a),
+    // 悬浮条隐藏后只剩托盘 / 菜单栏提示「远控中」：托盘图标不在（创建失败）就不让隐藏
+    overlayCanHide: () => !!tray && tray.alive(),
+    // 隐藏时发一条系统通知（Windows 托盘图标常被收进「^」里看不见）
+    onOverlayHidden: (why) => { if (tray) tray.notifyOverlayHidden(why); },
+  });
   // 显示器分辨率 / 缩放 / 增减变化：通知被控会话重新抓屏（尺寸变了才重建采集）
   const { screen: electronScreen } = require('electron');
   for (const ev of ['display-metrics-changed', 'display-added', 'display-removed']) {
@@ -998,6 +1048,8 @@ app.whenReady().then(() => {
       setAllowRemote: (v) => setAllowRemote(!!v),
       quit: quitApp,
       rdpToConsole,
+      showOverlay: () => sm.overlayShow(),
+      disconnectAllHosts: () => sm.overlayDisconnect('all'),
     });
     tray.update(buildState());
   } catch (e) {

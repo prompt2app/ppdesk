@@ -144,3 +144,68 @@ gwin 4 核无 GPU：快速滚动 AV1 1080p CPU 满（18fps），VP8 1080p 码率
    - 0.1.9：两端 `max-bundle`（每端每会话 3 个），所有关闭路径都先 `pc.close()` 再销毁窗口（被控端主进程发本地 bye，页面关完回 `session:tornDown`，最多等 500ms）。gwin 连续快速连接 / 断开 10 次：两端 0 次 486，被控端每次都有 3 个中转候选；同时段 coturn 日志分配 +44 / −48（及时释放）。同一 gwin 上 0.1.8 代码跑完两次会话后第三次就出现 `turns:…:5349?transport=tcp 486`。控制端那一半（Mac）因为 Clash 只有 UDP 中转候选，「每端 3 个」对控制端是按代码（同样 max-bundle + 先 close）推的，没有单独实测。
    - 线上配额放宽见 `deploy/UPGRADE-0.1.9.md`（未上线）。coturn 日志里的 Global allocation count 不准（被拒的分配也加 1）。
 9. **Clash TUN 下 TCP / TLS 中转连不上（环境问题，不是服务器 / 客户端的问题）**：用户 Mac 开着 Clash 时，开发版控制端 `turn:…?transport=tcp` 和 `turns:…:5349` 都报 701，只剩 UDP 中转候选。实测：按域名连（Clash fake-ip 198.18.x，走 Clash 规则 / 代理节点）TCP 3478 被直接关闭、TLS 5349 被 RST；同一台机器直接连真实 IP 34.92.156.98，TCP 和 TLS 的 STUN 请求都正常返回。开发版进程名是 Electron，不在用户的 `PROCESS-NAME,PP远程 → DIRECT` 规则里；安装版走 DIRECT 规则不受影响。建议 Clash 加 `DOMAIN,desk.prompt2app.dev,DIRECT`。
+
+## 0.1.9 比 0.1.8 出画面慢？（0.1.10 交替 A/B，2026-12-03 gwin）
+
+方法：本机控制端 → gwin 独立测量副本（直连 srflx，RTT 50–100ms 间跳），三个版本**交替**跑（每轮 0.1.8 → 0.1.9 → 草稿各一次，共 6 轮，剔除被别的会话 / 用户人工测试干扰的块），被控端 / 控制端都加 `[MEAS]` 打点：offer→ICE、连接→显示、连接→首帧编码、首帧编码耗时、编出→发完、关键帧大小；滚动 / 拖窗口按块记控制端帧率、卡顿、被控端每帧编码耗时与目标码率。差值用 bootstrap 置信区间 + 置换检验（块级再加 Mann-Whitney），不只看中位数。鼠标→画面的原始值受当时 RTT 影响太大（0.1.8 的块恰好都在 RTT 50ms 状态），按本块 RTT 扣掉后再比。
+
+原因（0.1.9 出画面慢约 200ms）：
+1. libaom 编 1080p 首个关键帧约 147ms（VP8 约 41ms），关键帧还大约 45%（61KB vs 42KB）。
+2. WebRTC 发送端带宽估计默认从 300 Kbps 起步，1080p 首个关键帧要排队约 300ms 才发完（两个版本都有）。
+
+草稿做法：answer 视频 fmtp 加 `x-google-start-bitrate=1500` / `x-google-min-bitrate=400`（只在被控端本地设，不发给对方，指纹核对不变）；首帧前把编码器码率上限压到 300 Kbps（起点高了编码器会把关键帧编成约 70KB），约 1 秒后恢复；均衡 / 高清起步先用 VP8 出首帧，画面平静 2 秒（或一开始就在滚动、VP8 码率不够 2 秒；最多 10 秒）后 setParameters 换 AV1。
+
+结论（中位数，n=25/30/25）：
+- 出画面总计：草稿 3029ms vs 0.1.8 3445（−416 [−696, −119]，p<0.001）/ 0.1.9 3283（−254，p=0.006），显著更快；连接→显示 346 vs 524 / 731；首帧编码 44ms（=VP8）；编出→发完 120 vs 301 / 302（起始码率生效）。
+- 鼠标→画面：扣掉 RTT 后草稿 vs 0.1.8 +1.6ms（均衡，p=0.67）/ +2.8ms（高清，p=0.16），无显著差异。
+- 中速滚动：草稿 22.1fps vs 0.1.8 1.0（保留 0.1.9 的改善）。拖大窗口：草稿 20.0fps vs 0.1.9 26.3（p=0.22，不显著），常降到 540p。
+- 码率下限 400 Kbps 没看到拖窗口收益（「去下限」对照组因 gwin 被让给其他测试未跑完），保留：它不影响出画面，也没看到坏处。
+- 坑：先用 `encodings[0].codec` 指定 VP8 再连接，首帧反而晚 300–400ms（控制端选画质时 setParameters 带着 codec，编码器被重建）；改成 offer 里 VP8 排在 AV1 前面。
+
+## 开着 Clash TUN 时控制端局域网直连不了（0.1.9 → 0.1.10，2026-12-03 本机实测）
+
+现场：Mac 开 Clash Verge TUN（auto-route，1/8、2/7…128/1 → utun4 198.18.0.1，默认路由仍是 en0），Electron 0.1.9 控制端 host 候选只有 198.18（`host/udp:proxy`）和 IPv6，没有 en0 的 192.168.1.x；同局域网 Windows 被控端有 `host/udp:lan×2`，结果选中公网 srflx ⇄ prflx 回环，RTT 93–106ms、丢包多。同场景 Rust 预览版 RTT 6ms。
+
+根因：Chromium 收集 ICE 候选（FilteringNetworkManager）前先查页面有没有摄像头 / 麦克风权限，**没有就只用「到公网的默认路由」那块网卡的地址**（UDP 连 8.8.8.8 看系统选哪个源地址）——TUN auto-route 下就是 198.18。被控端抓屏有权限，所以被控端不受影响；控制端页面的权限检查被我们拒了。和 IP handling policy 无关（默认已是 default）。
+
+本机实测（Electron 45，TUN 开着，最小脚本只建 RTCPeerConnection 收集候选）：
+- 检查一律拒绝：`198.18.0.1`、`fdfe:dcba:9876::1` 两个 host 候选（=现场）
+- 检查只放行 media/video：`192.168.1.246`（优先级最高）、`198.18.0.1`、IPv6，udp + tcp 各 3 个；此时 `getUserMedia({video:true})` 仍走请求 handler，照样 NotAllowedError
+- `--force-fieldtrials=WebRTC-LocalIPPermissionCheck/Disabled/`：无效（仍只有 2 个）
+
+修法：`src/main/permissions.js` 的 `allowCheck` 对本应用控制端页面放行 media 的「视频检查」（只检查，不放行请求）。另外 `summarizeIce` 在「同一网段，或本机有 TUN 网卡且公网出口相同」却选中非局域网 host ⇄ host 时标「绕公网，未走局域网」，提示在代理里把局域网设直连或关 TUN（只凭公网出口相同不提示，运营商级 NAT 下不相干的两家也可能出口相同）。
+
+## 被控端没有显示器时 Electron 版抓屏约 1fps（2026-12-03 win188）
+
+现场：win188 没插显示器（GTX 1050 Ti + GameViewer 虚拟显卡，系统报 1 个 2560×1440 显示器），Electron 被控端怎么动都只有约 1fps。Chromium 详细日志（desktop_capture 模块）：
+- 每抓一帧：重新初始化 DXGI 桌面复制（adapter 1/2 `Cannot initialize any DxgiOutputDuplicator`，约 70ms）→ `Failed to capture 1 frames within 500 milliseconds` → `DxgiDuplicatorController failed to capture desktop, error code Duplication failed` → 这一帧退回 GDI。失败算「临时错误」，FallbackDesktopCapturerWrapper 下一帧还先试 DXGI。
+- `last_capture_duration` ≈ 630ms；抓屏 CPU 上限 50%，`capture_period` ≈ 1270ms → 约 0.8fps。
+- `DesktopCaptureOptions: allow_wgc_screen_capturer: 0`。Windows 版 Electron 45 二进制里没有能打开 WGC 抓整屏、或关掉 DXGI 的特性名 / 命令行开关（只有 `WebRtcAllowWgcUsingTexture`、`WebRtcWgcRequireBorder`），Chromium 层改不了。Rust 版自己抓屏，可以「DXGI 1 秒无帧改 GDI」（feat/rust 8312836），Electron 版做不到。
+
+做法：只检测、提示。画面里带系统指针，对方移动鼠标时画面一定在变；被控端每秒采样，连续 4 秒每秒收到 ≥ 5 次鼠标移动、平均采集帧率在 (0.3, 2.5] 之间，就给控制端发 `{t:'cap-slow', fps}`（每会话一次），控制端提示「对方可能没有接显示器，或显示器已关闭 / 休眠」。某一秒采集 > 5fps 重新计；一帧都抓不到（锁屏 / UAC 安全桌面）不算。旧版控制端不认识这条消息，忽略。
+
+## 刚连上就降到 960×540 且不回升（0.1.9 → 0.1.10，2026-12-03 gwin 安装版日志）
+
+现场：经中转（RTT 100ms）连上后带宽估计在爬坡，起步 VP8 编码只有 1–3fps、QP 106、码率 85–136Kbps；res-auto 在 6 秒、12 秒连降两级 1920→1280→960×540（scale 2.00）。30 秒后编码已回到 27fps，但分辨率一直停在 960×540——升级要么等「画面平静」，要么要等 hold（15 秒，起步还可能翻倍）且 QP 低于上限 2/3；码率还紧时 QP 一直偏高，永远不升，用户看到很糊。
+
+原因：判断「编码跟不上」时 QP 到顶也算，但那是带宽不够，不是 CPU 不够；带宽不够时编码器自己会降码率 / 帧率，降分辨率没用，反而每次出关键帧。
+
+做法（rtc-common autoResStep）：
+- 只在 CPU 受限时降：这一秒 qualityLimitationDurations 增量最多的是 `cpu`，或每秒编码耗时 ≥ 700ms（busy）。`bandwidth` / `none` 且编码器不忙，帧率再低也不降。
+- 连上后 15 秒（RAMP_MS，带宽估计爬坡期）不降。0.1.10 起步先用 VP8、起始码率 1500K（SEND_BWE），爬坡本身已经快了很多；起步 VP8 码率不够时 codecWarm 照样 2 秒换 AV1（换编码器不改分辨率）。AV1 太慢退回 VP8 时顺带降一级仍保留（那是每秒编码耗时占满，真 CPU 不够）。
+- 降过之后编码帧率 ≥ 25fps（流畅档按上限 30 × 0.85）、编码器不忙，连续 5 秒就升回一级，逐级回到原分辨率（gwin 现场约 15 秒从 960×540 回到 1080p）。画面平静仍直接回原分辨率。升了 20 秒内又因 CPU 降回（试探失败）时 hold 翻倍，下次稳定升级改等 hold，免得来回切。
+
+## 滚动 / 拖窗口停下后一直糊（0.1.10 真机验证发现，2026-12-03 gwin）
+
+现象：gwin 冒烟时 main 的「静止」阶段采集只有 ~1fps（0.1.9 同时段 33fps），拖窗口停下时最后一帧 QP 176，之后每秒只出 1 帧，QP 176→162→123→140→131，5 秒以上还是糊的；0.1.9 停下 1–2 秒回到 QP 40。均衡档限 250K 复现：main 停下后 QP 196→40 约 16 秒。
+
+原因：Chromium 抓屏画面不变就不出新帧，只有约 1fps 的刷新帧；码率不够时动着编出来的是高 QP 帧，停下后编码器每秒只拿到 1 帧去补清楚。0.1.9 没这个问题是碰巧——被控端顶部提示条一直在跳秒、闪红点，屏幕一直在变，采集一直 30fps+（静止时也要编 33fps，gwin 上被控端 CPU 54%）。0.1.10 提示条平时缩成小标签后屏幕真的静止了，问题就露出来了。之前 AUTO_RES.CALM_CAP 注释里「gwin 静止时也一直采集 30fps+」也是这个原因。
+
+试过（gwin，均衡档限 250K，拖窗口 15 秒后静止 15 秒，看停下后每秒帧数 / 平均 QP）：
+- 不改（main）：1fps，QP 196→40 约 16 秒；
+- applyConstraints `frameRate.min = 0`（WebRTC 零赫兹屏幕共享，按最高帧率重复编码直到质量收敛再降到 1fps）：停下后 ~45fps 重复 5 秒到 QP 94 就降回 1fps，之后照样慢；带宽不够时（RTT 200ms 那次）一直按 50fps+ 重复编码，4 核机器 CPU 吃满，不用；
+- `frameRate.min = 5`：5fps，约 7 秒到 QP 40。每帧分到的码率更多，比零赫兹的 45fps 收敛还快。
+
+做法（rtc-common refreshBoostStep + host captureConstraints）：刚动过（采集 ≥ 12fps）、停下来（< 3fps）后 10 秒内采集下限 5fps，之后撤掉，静止时不多耗 CPU / 流量；动着时开着就一直续期，不来回改约束。没有显示器的机器采集到不了 12fps，不会触发，不影响「抓屏极慢」判定。验证：限 250K 好网停下后 QP 134→40 约 4 秒、差网（RTT 200）205→40 约 13 秒（main 同时段 150→56 18 秒仍未清）。
+
+注意：0.1.10 起 gwin 冒烟的「静止」「中速滚动」帧率（解码帧数）不能再和 0.1.9 / report-011 直接比——那时提示条让静止时也一直出帧，滚动间隙的帧被补满；现在只在画面真的变时出帧，中速滚动的平均帧率看起来低（6 vs 33），但滚动时每秒帧数和 QP 一样（逐秒对比 MEASV：动的那几秒 23–32 帧、QP 40）。比流畅度要看动着的那几秒。

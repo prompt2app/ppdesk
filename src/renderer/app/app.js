@@ -84,11 +84,12 @@
       requireConfirm: false,
       launchAtLogin: false,
       defaultQuality: 'balanced',
+      overlayShow: true,
       activeSessions: qs.get('sessions') === '1' ? [
         { connId: 'mock-1', role: 'controller', peerId: '612408337', peerName: '财务部-王会计', startedAt: now - 754e3 },
         { connId: 'mock-2', role: 'host', peerId: '508113920', peerName: 'IT 支持-小李', startedAt: now - 95e3 }
       ] : [],
-      version: '0.1.9'
+      version: '0.1.10'
     };
     let devices = qs.get('empty') === '1' ? [] : [
       { id: '612408337', name: 'DESKTOP-WANG', platform: 'win', remark: '财务部-王会计', favorite: true, lastConnectedAt: now - 2 * H, online: true },
@@ -122,7 +123,7 @@
       },
       async setSettings(p) {
         await wait();
-        ['deviceName', 'refreshAfterSession', 'requireConfirm', 'serverUrl', 'launchAtLogin', 'defaultQuality'].forEach((k) => { if (p && k in p) state[k] = p[k]; });
+        ['deviceName', 'refreshAfterSession', 'requireConfirm', 'serverUrl', 'launchAtLogin', 'defaultQuality', 'overlayShow'].forEach((k) => { if (p && k in p) state[k] = p[k]; });
         emit();
       },
       async connect(targetId) {
@@ -139,6 +140,7 @@
       async setDeviceFavorite(id, v) { await wait(); const d = devices.find((x) => x.id === id); if (d) d.favorite = !!v; },
       async setDeviceRemark(id, r) { await wait(); const d = devices.find((x) => x.id === id); if (d) d.remark = String(r || ''); },
       async removeDevice(id) { await wait(); devices = devices.filter((x) => x.id !== id); },
+      async clearDevicePassword(id) { await wait(); const d = devices.find((x) => x.id === id); if (d) d.savedPassword = false; },
       async copyText(t) { try { await navigator.clipboard.writeText(t); } catch (e) { /* 预览环境可能无剪贴板权限 */ } },
       async openExternal(url) { if (/^https:\/\//.test(url)) window.open(url, '_blank', 'noopener'); },
       async checkPermissions() {
@@ -580,7 +582,8 @@
       '<div class="dc-top">' +
       '<span class="plat ' + esc(d.platform) + '">' + platIcon(d.platform) + '</span>' +
       '<div class="dc-main"><div class="dc-name" title="' + esc(deviceTitle(d)) + '">' + esc(deviceTitle(d)) + '</div>' +
-      '<div class="dc-id">' + esc(fmtId(d.id)) + '</div>' +
+      '<div class="dc-id">' + esc(fmtId(d.id)) +
+      (d.savedPassword ? ' <span class="dc-saved-pw" title="已记住密码，连接时自动验证（可在「更多」里清除）">' + ic('lock') + '</span>' : '') + '</div>' +
       (d.remark && d.name ? '<div class="dc-sub">' + esc(d.name) + ' · ' + esc(platName(d.platform)) + '</div>' : '<div class="dc-sub">' + esc(platName(d.platform)) + '</div>') +
       '</div>' +
       '<div class="dc-actions">' +
@@ -599,9 +602,16 @@
         { icon: 'link', text: '连接', onClick: () => doConnect(d.id) },
         { icon: 'edit', text: '修改备注', onClick: () => remarkDialog(d) },
         { icon: 'copy', text: '复制设备 ID', onClick: async () => { if (await safe(api.copyText(fmtId(d.id))) === FAIL) return; toast('设备 ID 已复制'); } },
+      ].concat(d.savedPassword ? [
+        { icon: 'lock', text: '清除保存的密码', onClick: async () => {
+          if (await safe(api.clearDevicePassword(d.id)) === FAIL) return;
+          toast('已清除保存的密码，下次连接需要重新输入');
+          loadDevices();
+        } },
+      ] : []).concat([
         { sep: true },
         { icon: 'trash', text: '删除记录', danger: true, onClick: () => removeDialog(d) }
-      ]);
+      ]));
       openPopover(e.currentTarget, menu, { align: 'right' });
     });
     $('.dc-bottom .btn', card).addEventListener('click', () => doConnect(d.id));
@@ -1007,6 +1017,8 @@
       ['smooth', 'balanced', 'hd'].map((q) => '<button type="button" data-q="' + q + '">' + QUALITY_LABEL[q] + '</button>').join('') + '</div></div>' +
       '<div class="form-row form-inline"><div><span class="form-label">开机自动启动</span><div class="form-help" style="margin-top:0">登录系统后在后台运行，随时可被协助</div></div>' +
       '<span class="switch"><input type="checkbox" id="st-login"><span class="slider"></span></span></div>' +
+      '<div class="form-row form-inline"><div><span class="form-label">被远程控制时显示顶部提示条</span><div class="form-help" style="margin-top:0">关闭后，有人连进来时仍会完整显示 3 秒，之后只在' + (((state && state.platform) || api.platform) === 'mac' ? '菜单栏' : '托盘') + '图标上显示「远控中」</div></div>' +
+      '<span class="switch"><input type="checkbox" id="st-overlay"><span class="slider"></span></span></div>' +
       '<div class="form-error" id="st-err"></div>' +
       '<div class="form-row"><span class="form-label">关于</span>' + aboutHtml(false) + '</div>' +
       '</div>');
@@ -1019,6 +1031,7 @@
       $('#st-server', body).nextElementSibling.textContent = '当前为 ws:// 明文连接（非本机/局域网地址），建议服务器配置 TLS 后改用 wss://';
     }
     $('#st-login', body).checked = !!s.launchAtLogin;
+    $('#st-overlay', body).checked = s.overlayShow !== false;
     const seg = $('#st-quality', body);
     const drawSeg = () => $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.q === quality));
     drawSeg();
@@ -1031,14 +1044,21 @@
           const name = $('#st-name', body).value.trim();
           const server = $('#st-server', body).value.trim();
           const login = $('#st-login', body).checked;
+          const overlayShow = $('#st-overlay', body).checked;
           if (!name) { err.textContent = '设备名称不能为空'; $('#st-name', body).classList.add('invalid'); return false; }
           if (!/^wss?:\/\/[^\s/]+/i.test(server)) { err.textContent = '服务器地址需以 ws:// 或 wss:// 开头'; $('#st-server', body).classList.add('invalid'); return false; }
           const partial = {};
           if (name !== s.deviceName) partial.deviceName = name;
           if (server !== s.serverUrl) partial.serverUrl = server;
           if (login !== !!s.launchAtLogin) partial.launchAtLogin = login;
+          if (overlayShow !== (s.overlayShow !== false)) partial.overlayShow = overlayShow;
           if (quality !== s.defaultQuality) partial.defaultQuality = quality;
-          if (Object.keys(partial).length && await safe(api.setSettings(partial)) === FAIL) return false;
+          if (Object.keys(partial).length) {
+            const ret = await safe(api.setSettings(partial));
+            if (ret === FAIL) return false;
+            // 被拒绝（如控制端正在操作时关闭顶部提示条）：显示原因，不关对话框
+            if (ret && ret.ok === false) { err.textContent = ret.error || '保存失败'; return false; }
+          }
           toast('设置已保存');
           return true;
         }

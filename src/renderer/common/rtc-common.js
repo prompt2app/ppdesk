@@ -89,6 +89,73 @@
     return head.concat(codecs.filter(function (c) { return prefer.indexOf(mimeOf(c)) < 0; }));
   }
 
+  // ---------------------------------------------------------------- 发送端带宽估计的起点 / 下限
+  //
+  // 0.1.10 交替 A/B（docs/field-notes.md「0.1.9 比 0.1.8 慢？」）：
+  // 1) WebRTC 发送端带宽估计默认从 300 Kbps 起步，pacer 按 2.5 倍发，1080p 首个关键帧（VP8 约 39KB、AV1 约 55KB）
+  //    要排队 300ms 左右才发完，AV1 关键帧更大、出画面更慢；
+  // 2) 弱网（丢包 5–10%）时带宽估计被限制在「实际发出码率」附近：AV1 静止画面每帧只有 0.1KB（每秒约 20 Kbps），
+  //    估计跟着掉到 40–150 Kbps；一开始拖窗口，编码器只能在这么低的码率下成串丢帧（VP8 静止时每秒 150 Kbps，估计还在 500K 左右）。
+  // 被控端在 setRemoteDescription 前把起点 / 下限写进 answer 里视频编码器的 fmtp（x-google-start-bitrate / x-google-min-bitrate，
+  // Chromium 发送端按它设带宽估计的起点和下限；对方不会看到，指纹不受影响）。
+  var SEND_BWE = { START_KBPS: 1500, MIN_KBPS: 400 };
+  var BWE_CODECS = /^(VP8|VP9|AV1|H264|H265)$/i;
+  /**
+   * 首帧前编码器码率上限：带宽估计起点提高后编码器按 1.2 Mbps 左右编首个关键帧，VP8 1080p 关键帧从约 36KB 变成约 70KB，
+   * 省下的发送时间又被吃掉；首帧前把上限压到这里（关键帧和 0.1.8 一样小），pacer 仍按带宽估计的速度发。
+   */
+  var FIRST_FRAME_BPS = 300000;
+  /** offer 里的编码器顺序：VP8 在前（首帧用 VP8，见 CODEC_WARM），AV1 也协商上，之后 setParameters 切换 */
+  var START_CODEC_ORDER = ['video/vp8', 'video/av1'];
+
+  /**
+   * 纯函数：给 SDP 里每个视频 m 段的 VP8 / VP9 / AV1 / H264 / H265 的 fmtp 加上 x-google-start-bitrate / x-google-min-bitrate（kbps），
+   * 已有的同名参数先去掉；没有 fmtp 行的在 rtpmap 后面补一行。只动这两个参数，其余行原样保留（含换行符风格）。
+   */
+  function withSendBitrate(sdp, startKbps, minKbps) {
+    if (typeof sdp !== 'string' || !sdp) return sdp;
+    var extra = [];
+    if (startKbps > 0) extra.push('x-google-start-bitrate=' + Math.round(startKbps));
+    if (minKbps > 0) extra.push('x-google-min-bitrate=' + Math.round(minKbps));
+    if (!extra.length) return sdp;
+    // 按行拆开、换行符原样保留（parts 偶数位是行，奇数位是它后面的换行符）
+    var parts = sdp.split(/(\r\n|\n)/);
+    var nl = sdp.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+    // 先找出视频 m 段里要改的 payload type（值：是否已有 fmtp 行）
+    var pts = {};
+    var video = false;
+    var i;
+    for (i = 0; i < parts.length; i += 2) {
+      if (/^m=/.test(parts[i])) video = /^m=video /.test(parts[i]);
+      var m = video && /^a=rtpmap:(\d+) ([^/\s]+)\//.exec(parts[i]);
+      if (m && BWE_CODECS.test(m[2])) pts[m[1]] = false;
+    }
+    video = false;
+    for (i = 0; i < parts.length; i += 2) {
+      if (/^m=/.test(parts[i])) video = /^m=video /.test(parts[i]);
+      var f = video && /^a=fmtp:(\d+)(?: (.*))?$/.exec(parts[i]);
+      if (f && pts[f[1]] === false) {
+        pts[f[1]] = true;
+        var params = (f[2] || '').split(';').filter(function (p) { return p && !/^\s*x-google-(start|min)-bitrate=/i.test(p); });
+        parts[i] = 'a=fmtp:' + f[1] + ' ' + params.concat(extra).join(';');
+      }
+    }
+    // 没有 fmtp 的（Chromium 的 VP8 一般没有）：rtpmap 行后面补一行
+    var out = '';
+    video = false;
+    for (i = 0; i < parts.length; i += 2) {
+      var sep = i + 1 < parts.length ? parts[i + 1] : '';
+      out += parts[i] + sep;
+      if (/^m=/.test(parts[i])) video = /^m=video /.test(parts[i]);
+      var r = video && /^a=rtpmap:(\d+) /.exec(parts[i]);
+      if (r && pts[r[1]] === false) {
+        pts[r[1]] = true;
+        out += 'a=fmtp:' + r[1] + ' ' + extra.join(';') + (sep || nl);
+      }
+    }
+    return out;
+  }
+
   /** 'video/AV1' → 'AV1' */
   function codecName(mime) {
     var m = /^video\/(.+)$/i.exec(String(mime || ''));
@@ -142,11 +209,51 @@
     ROOM_BUDGET: 800,        // 「很宽裕」：按升一级后的像素数折算，每秒编码耗时不超过这么多毫秒
     HOLD: 15000,             // 降级后至少多久才试探升级（平静恢复不受它限制）
     HOLD_MAX: 120000,        // 试探升级后很快又降：hold 翻倍，最多到这里
-    REBOUND: 20000           // 升级后多久之内又降算「试探失败」
+    REBOUND: 20000,          // 升级后多久之内又降算「试探失败」
+    // 0.1.10：只在 CPU 受限时降。gwin 0.1.9 现场：经中转连上后带宽估计爬坡，VP8 编码 1–3fps、QP 到顶，
+    // 6 秒、12 秒连降两级到 960×540；30 秒后编码回到 27fps 仍停在 960×540（升级要等 hold 且要 QP 低），一直很糊。
+    // 带宽不够时降分辨率没用（编码器自己会降码率 / 帧率），所以连上后 RAMP_MS 内、或 qualityLimitationReason
+    // 为 bandwidth 且编码器不忙时，帧率再低也不降。
+    RAMP_MS: 15000,          // 连上后带宽估计爬坡期
+    STEADY_FPS: 25,          // 降过之后编码帧率稳定在它以上（档位上限更低时取上限的 0.85）……
+    STEADY_AFTER: 5,         // ……连续这么多秒，且编码器不忙，就升回一级（逐级）
+    STEADY_GAP: 5000         // 稳定升级距上次改分辨率至少多久（试探失败、hold 翻倍后改等 hold）
   };
 
   function createAutoResState() {
-    return { level: 0, low: 0, quiet: 0, room: 0, changedAt: 0, upAt: 0, probeAt: 0, hold: AUTO_RES.HOLD, handoff: false };
+    return { level: 0, low: 0, quiet: 0, room: 0, steady: 0, changedAt: 0, upAt: 0, probeAt: 0, hold: AUTO_RES.HOLD, handoff: false };
+  }
+
+  /**
+   * 这一秒的受限原因：优先用 qualityLimitationDurations 两次采样之差里占时最多的（'cpu' / 'bandwidth' / 'other'），
+   * 这一秒一直没受限给 'none'；没有时长统计时用瞬时的 qualityLimitationReason。
+   */
+  function limitReason(prev, cur) {
+    if (!cur) return '';
+    var a = prev && prev.limitDur, b = cur.limitDur;
+    if (a && b && typeof b === 'object') {
+      var best = '', bestD = 0;
+      Object.keys(b).forEach(function (k) {
+        var d = (Number(b[k]) || 0) - (Number(a[k]) || 0);
+        if (k !== 'none' && d > bestD) { best = k; bestD = d; }
+      });
+      if (best) return best;
+      return 'none';
+    }
+    return cur.limit || '';
+  }
+
+  /** CPU 受限：每秒编码耗时占满（busy），或 WebRTC 报 qualityLimitationReason = cpu */
+  function cpuLimited(sample) {
+    return !!sample && (!!sample.busy || sample.limit === 'cpu');
+  }
+
+  /** 降过之后帧率稳定：编码 ≥ STEADY_FPS（档位上限低时按上限 0.85），编码器不忙 */
+  function steadyFps(sample) {
+    if (!sample || sample.busy || !isFinite(sample.enc)) return false;
+    var need = AUTO_RES.STEADY_FPS;
+    if (sample.maxFps > 0) need = Math.min(need, sample.maxFps * 0.85);
+    return sample.enc >= need;
   }
 
   function autoResFactor(state) {
@@ -201,25 +308,30 @@
    * 纯函数：每秒一次采样，决定要不要降 / 恢复编码分辨率。
    * sample: {cap: 采集 fps, enc: 编码 fps, qp: 平均 QP, codec: 'video/AV1', busy: 每秒编码耗时 ≥ 700ms,
    *          encMs: 每帧编码耗时, kbPerFrame: 每帧 KB, pixels: 当前编码像素数, maxFps: 档位帧率上限,
-   *          bweDrop: 带宽估计几秒内暴跌（bweDropped）}
+   *          bweDrop: 带宽估计几秒内暴跌（bweDropped）, limit: 这一秒的受限原因（limitReason）,
+   *          ramp: 连上后还在带宽爬坡期（RAMP_MS 内）}
+   * 只在 CPU 受限（cpuLimited）时降；爬坡期不降。降过之后帧率稳定 ≥ STEADY_FPS 连续 STEADY_AFTER 秒逐级升回。
    * 返回 {state, changed, action: 'down'|'up'|'handoff'|'hold'}；'up' 时 state.level 可能直接回到 0（平静恢复）。
    */
   function autoResStep(state, sample, now) {
     var s = state || createAutoResState();
     var next = {
-      level: s.level || 0, low: s.low || 0, quiet: s.quiet || 0, room: s.room || 0,
+      level: s.level || 0, low: s.low || 0, quiet: s.quiet || 0, room: s.room || 0, steady: s.steady || 0,
       changedAt: s.changedAt || 0, upAt: s.upAt || 0, probeAt: s.probeAt || 0, hold: s.hold || AUTO_RES.HOLD, handoff: !!s.handoff
     };
     if (!sample || !isFinite(sample.cap) || !isFinite(sample.enc)) return { state: next, changed: false, action: 'hold' };
     if (sample.bweDrop) {
       // 带宽估计刚崩：不降也不升（都要出关键帧），等估计回升
-      next.low = 0; next.quiet = 0; next.room = 0;
+      next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
       return { state: next, changed: false, action: 'hold' };
     }
-    var starving = isStarving(sample);
+    // 掉帧但不是 CPU 不够（带宽爬坡 / 码率不够）：降分辨率没用，不计
+    var starving = isStarving(sample) && cpuLimited(sample) && !sample.ramp;
     next.low = starving ? next.low + 1 : 0;
     next.quiet = !starving && isQuiet(sample) ? next.quiet + 1 : 0;
     next.room = !starving && roomy(next.level, sample) ? next.room + 1 : 0;
+    // 平静时交给 quiet（直接回原分辨率），不按帧率稳定逐级升
+    next.steady = !starving && !next.quiet && steadyFps(sample) ? next.steady + 1 : 0;
     var maxLevel = AUTO_RES.FACTORS.length - 1;
     var sinceChange = now - next.changedAt;
     if (next.low >= AUTO_RES.DOWN_AFTER && sinceChange >= AUTO_RES.DOWN_GAP) {
@@ -230,13 +342,13 @@
         else if (next.upAt && now - next.upAt > AUTO_RES.HOLD_MAX) next.hold = AUTO_RES.HOLD;
         next.probeAt = 0;
         next.level++;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         return { state: next, changed: true, action: 'down' };
       }
       if (!next.handoff && next.low >= AUTO_RES.HANDOFF_AFTER) {
         next.handoff = true;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         return { state: next, changed: true, action: 'handoff' };
       }
@@ -245,16 +357,19 @@
       if (next.quiet >= AUTO_RES.QUIET_AFTER && sinceChange >= AUTO_RES.QUIET_HOLD) {
         next.level = 0;
         next.handoff = false;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         next.upAt = now;
         next.probeAt = 0;
         return { state: next, changed: true, action: 'up' };
       }
-      if (next.room >= AUTO_RES.UP_AFTER && sinceChange >= next.hold) {
+      // 帧率稳定：逐级升回。等 STEADY_GAP；上次试探升级很快又降过（hold 已翻倍）就等 hold，免得来回切
+      var steadyWait = next.hold > AUTO_RES.HOLD ? next.hold : AUTO_RES.STEADY_GAP;
+      var steadyUp = next.steady >= AUTO_RES.STEADY_AFTER && sinceChange >= steadyWait;
+      if (steadyUp || (next.room >= AUTO_RES.UP_AFTER && sinceChange >= next.hold)) {
         if (next.handoff) next.handoff = false;
         else next.level--;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         next.upAt = now;
         next.probeAt = now;
@@ -329,6 +444,119 @@
     var quiet = !!sample && !sample.bweDrop && isQuiet(sample) ? (s.quiet || 0) + 1 : 0;
     var next = { since: s.since, wait: s.wait, quiet: quiet };
     return { state: next, retry: now - s.since >= s.wait && quiet >= CODEC_FALLBACK.RETRY_QUIET };
+  }
+
+  // 起步先用 VP8 出首帧，再换 AV1（0.1.10 交替 A/B）：gwin 上 libaom 编 1080p 首个关键帧要约 150ms（VP8 约 40ms），
+  // 关键帧还大约 40%，出画面比 0.1.8 慢约 200ms。均衡 / 高清档连上时先用 VP8，首帧出来后画面平静 QUIET 秒
+  // （切换要出一个关键帧，平静时关键帧小、用户也不在操作）就换 AV1；一开始就在滚动（VP8 码率不够、丢帧）STARVE 秒立即换；
+  // 最多等 MAX 毫秒。
+  var CODEC_WARM = { QUIET: 2, STARVE: 2, MAX: 10000 };
+
+  function createCodecWarm(now) {
+    return { since: now, quiet: 0, starve: 0 };
+  }
+
+  /** 纯函数：起步 VP8 阶段每秒一次，决定要不要换 AV1。返回 {state, done, why: 'quiet'|'starve'|'timeout'} */
+  function codecWarmStep(state, sample, now) {
+    var s = state || createCodecWarm(now);
+    var ok = !!sample && !sample.bweDrop;
+    var next = {
+      since: s.since,
+      quiet: ok && isQuiet(sample) ? (s.quiet || 0) + 1 : 0,
+      starve: ok && isFinite(sample.cap) && isFinite(sample.enc) && isStarving(sample) ? (s.starve || 0) + 1 : 0
+    };
+    var why = next.quiet >= CODEC_WARM.QUIET ? 'quiet' : next.starve >= CODEC_WARM.STARVE ? 'starve' : now - s.since >= CODEC_WARM.MAX ? 'timeout' : '';
+    return { state: next, done: !!why, why: why };
+  }
+
+  // ---------------------------------------------------------------- 抓屏极慢（对方没有显示器 / 显示器已关闭）
+  //
+  // win188（没插显示器，只有 GameViewer 虚拟显卡）实测：Chromium 每抓一帧先初始化 DXGI 桌面复制（约 70ms），
+  // 再等 500ms 还拿不到帧（dxgi_duplicator_controller「Failed to capture 1 frames within 500 milliseconds」）才退回 GDI，
+  // 每帧约 630ms，加上抓屏 CPU 上限 50% 的节流，实际约 1fps，怎么动都一样。Chromium 这版没有能关 DXGI 或改用 WGC 抓整屏的开关
+  // （Windows 版 Electron 45 里找不到 AllowWgcScreenCapturer 一类特性，DesktopCaptureOptions allow_wgc_screen_capturer 固定 0），
+  // 只能检测出来告诉控制端。
+  // 判断：画面里带系统指针，对方在移动鼠标时画面一定在变；连续 MOVE_SECS 秒每秒都收到 ≥ MIN_MOVES 次鼠标移动，
+  // 这几秒平均采集帧率仍在 (MIN_FPS, MAX_FPS] 之间就算「抓屏极慢」。某一秒移动时采集 > RESET_FPS 说明抓屏正常，重新计；
+  // 平均 ≤ MIN_FPS（锁屏 / UAC 安全桌面抓不到）不算。
+  var SLOW_CAPTURE = { MIN_MOVES: 5, MOVE_SECS: 4, MAX_FPS: 2.5, MIN_FPS: 0.3, RESET_FPS: 5 };
+
+  function createSlowCapture() {
+    return { secs: 0, frames: 0, dt: 0 };
+  }
+
+  /**
+   * 纯函数：每秒一次。sample: {cap: 采集 fps, dt: 秒, moves: 这段时间收到的鼠标移动次数}。
+   * 返回 {state, slow: 是否判定抓屏极慢, fps: 判定时的平均采集帧率}
+   */
+  function slowCaptureStep(state, sample) {
+    var s = state || createSlowCapture();
+    var S = SLOW_CAPTURE;
+    if (!sample || !(sample.dt > 0) || sample.cap == null || !isFinite(sample.cap)) return { state: s, slow: false, fps: 0 };
+    var movesPerSec = (Number(sample.moves) || 0) / sample.dt;
+    if (movesPerSec < S.MIN_MOVES) return { state: createSlowCapture(), slow: false, fps: 0 }; // 没在动鼠标：不判断
+    if (sample.cap > S.RESET_FPS) return { state: createSlowCapture(), slow: false, fps: 0 };
+    var next = { secs: s.secs + 1, frames: s.frames + sample.cap * sample.dt, dt: s.dt + sample.dt };
+    if (next.secs < S.MOVE_SECS) return { state: next, slow: false, fps: 0 };
+    var fps = next.frames / next.dt;
+    var slow = fps > S.MIN_FPS && fps <= S.MAX_FPS;
+    // 窗口往前滑：保留最近 MOVE_SECS-1 秒的平均
+    var keep = (S.MOVE_SECS - 1) / S.MOVE_SECS;
+    return { state: { secs: S.MOVE_SECS - 1, frames: next.frames * keep, dt: next.dt * keep }, slow: slow, fps: fps };
+  }
+
+  /**
+   * 判断抓屏极慢用的「鼠标移动次数」：收到的移动和本机指针真正动了的次数（光标轮询发出的更新）取小。
+   * 只数收到的不够：对方没给辅助功能权限（mac）、前台是管理员程序（Windows UIPI）等注入失败时指针不动，
+   * 静止画面在只按变化出帧的抓屏（mac ScreenCaptureKit）下本来就只有 0–2fps，会被误判成「没有显示器」。
+   */
+  function slowCaptureMoves(received, cursorMoves) {
+    var a = Number(received) || 0;
+    var b = Number(cursorMoves) || 0;
+    return Math.max(0, Math.min(a, b));
+  }
+
+  // 画面刚停下（滚动 / 拖窗口结束）时最后几帧常是码率不够时编出来的高 QP 糊帧。Chromium 抓屏画面不变就不出新帧，
+  // 只靠约 1fps 的刷新帧，编码器要很久才把它补清楚（gwin 均衡档限 250K 实测：停下后 QP 196→40 约 16 秒，期间一直糊）。
+  // 0.1.9 没这个问题是碰巧：被控端提示条一直在跳秒和闪红点，屏幕一直在变，采集一直 30fps+；0.1.10 提示条缩成小标签后
+  // 静止时只剩 ~1fps。做法：刚动过（采集 ≥ MOVING_CAP）、停下来（采集 < STILL_CAP）后 MS 毫秒内把采集帧率下限提到 FPS
+  // （applyConstraints frameRate.min，Chromium 按它补刷新帧），同条件约 7 秒变清楚，不限码率时 1–2 秒；之后撤掉，
+  // 静止时不多耗 CPU / 流量。没有显示器、抓屏约 1fps 的机器采集到不了 MOVING_CAP，不会触发，不影响 slowCaptureStep。
+  // 不用 frameRate.min = 0（WebRTC 零赫兹屏幕共享）：它在带宽不够时按最高帧率一直重复编码，4 核机器上 CPU 吃满。
+  var REFRESH_BOOST = { FPS: 5, MOVING_CAP: 12, STILL_CAP: 3, MS: 10000 };
+
+  function createRefreshBoost() {
+    return { moving: false, until: 0 };
+  }
+
+  /**
+   * 纯函数：每秒一次。cap: 这一秒采集帧率；now: 毫秒。
+   * 返回 {state, on: 现在该不该提高采集下限, changed: on 和上次比变了没有（变了才 applyConstraints）}。
+   * 动着的时候已开着就一直续期（不来回改约束），停下后 MS 才撤。
+   */
+  function refreshBoostStep(state, cap, now) {
+    var s = state || createRefreshBoost();
+    var B = REFRESH_BOOST;
+    var wasOn = s.until > 0;
+    if (cap == null || !isFinite(cap)) return { state: s, on: wasOn, changed: false };
+    var next = { moving: s.moving, until: s.until };
+    if (cap >= B.MOVING_CAP) {
+      next.moving = true;
+      if (next.until) next.until = now + B.MS;
+    } else if (cap < B.STILL_CAP && s.moving) {
+      next.moving = false;
+      next.until = now + B.MS;
+    }
+    if (next.until && now >= next.until) next.until = 0;
+    var on = next.until > 0;
+    return { state: next, on: on, changed: on !== wasOn };
+  }
+
+  /** 控制端提示文字（被控端发来 {t:'cap-slow', fps}） */
+  function slowCaptureText(fps) {
+    var n = Math.max(1, Math.round(Number(fps) || 1));
+    return '对方电脑抓屏很慢（每秒约 ' + n + ' 帧），画面会很卡：对方可能没有接显示器，或显示器已关闭 / 休眠。' +
+      '给对方接上显示器并保持开着（或用 HDMI 显卡欺骗器、虚拟显示器）后会恢复流畅';
   }
 
   /** 源尺寸 w×h 在画质档 level、清晰度 clarity 下的 scaleResolutionDownBy（≥1） */
@@ -830,6 +1058,18 @@
   }
 
   /**
+   * 选中候选对的一端是不是「局域网内的地址」：host 候选（代理 TUN 网卡 198.18 除外），
+   * 或地址本身是私网 / 链路本地的 prflx（同一局域网里很常见：对方的连通性检查先于它的候选到达，
+   * 对方地址就记成 prflx，实际是 192.168.x 直连，不能当成绕公网）。IPv6 没有 NAT，prflx 的公网 IPv6 也是对方本机地址。
+   */
+  function lanEnd(c) {
+    if (!c || c.kind === 'proxy') return false;
+    if (c.type === 'host') return true;
+    if (c.type === 'prflx' && c.kind === 'ipv6') return true;
+    return c.kind === 'lan' || c.kind === 'ipv6-lan' || c.kind === 'linklocal';
+  }
+
+  /**
    * 从 getStats 报告里整理 ICE 状态：选中的候选对、双方候选的类型统计、候选对状态统计，
    * 以及「双方明明在同一局域网却走了中转」的判断。
    * 返回 {pair, path, selected:{local, remote, rtt, state}|null, local:[], remote:[], pairs:{state:n}, lan:{...}, lanHint}
@@ -874,9 +1114,18 @@
       };
     }
     out.lan = lanInfo(locals, remotes);
-    if (out.path && out.path.relay && (out.lan.sameSubnet || out.lan.sameNat)) {
-      out.lanHint = '局域网直连失败';
-      out.path.lanHint = out.lanHint;
+    if (out.path && (out.lan.sameSubnet || out.lan.sameNat)) {
+      if (out.path.relay) {
+        out.lanHint = '局域网直连失败';
+      } else if ((out.lan.sameSubnet || out.lan.proxy) &&
+        !(lanEnd(out.selected.local) && lanEnd(out.selected.remote))) {
+        // 双方在同一局域网，却选了 srflx / prflx（经路由器公网地址回环）或本机代理 TUN 网卡的地址：
+        // 典型是开着 Clash 等代理的 TUN 模式，局域网流量被接管，RTT 从几 ms 变成近百 ms。
+        // 只凭「公网出口相同」不提示（运营商级 NAT 下不相干的两家也可能出口相同），要么同网段、要么本机有 TUN 网卡
+        out.lanHint = '绕公网，未走局域网';
+        out.path.loop = true;
+      }
+      if (out.lanHint) out.path.lanHint = out.lanHint;
     }
     if (out.path) out.path.proxy = out.lan.proxy;
     return out;
@@ -947,6 +1196,12 @@
    */
   function lanHintDetail(path, platform) {
     if (!path || !path.lanHint) return '';
+    if (path.loop) {
+      return '双方在同一局域网，但连接绕到了公网（延迟更高、容易丢包，鼠标会发黏）。' +
+        (path.proxy ? '本机开着代理软件的 TUN/增强模式（如 Clash），局域网流量被它接管。' : '常见原因是代理软件（如 Clash 的 TUN/增强模式）接管了局域网流量。') +
+        '可以：\n1. 在代理软件里把局域网网段（如 192.168.0.0/16、10.0.0.0/8）和 PP远程 设为直连（DIRECT），或在 TUN 设置里排除局域网\n' +
+        '2. 暂时关闭 TUN/增强模式后重新连接';
+    }
     var reasons = [];
     if (platform === 'mac') reasons.push('本机的 PP远程 没有「本地网络」权限（系统设置 › 隐私与安全性 › 本地网络，打开 PP远程 后重新连接）');
     reasons.push(path.proxy ? '本机开着代理软件的 TUN/增强模式（如 Clash），局域网流量被它接管' : '代理软件（如 Clash 的 TUN/增强模式）接管了局域网流量');
@@ -1322,6 +1577,9 @@
   /** 一句话版本（弹出提示用，单行） */
   function lanHintShort(path, platform) {
     if (!path || !path.lanHint) return '';
+    if (path.loop) {
+      return '双方在同一局域网，但连接绕到了公网（延迟更高）。可能是代理软件（如 Clash）的 TUN 模式接管了局域网：在代理里把局域网设为直连，或关闭 TUN 后重新连接';
+    }
     return '双方在同一局域网，但直连失败，已改走中转（延迟更高）。' + (platform === 'mac' ?
       '请在「系统设置 › 隐私与安全性 › 本地网络」里打开 PP远程，或关闭代理软件的 TUN 模式后重新连接' :
       '可能是代理软件（TUN 模式）或防火墙拦截了局域网连接');
@@ -1354,12 +1612,26 @@
     createAutoResState: createAutoResState,
     autoResFactor: autoResFactor,
     autoResStep: autoResStep,
+    limitReason: limitReason,
+    cpuLimited: cpuLimited,
     CODEC_FALLBACK: CODEC_FALLBACK,
     codecFallbackStep: codecFallbackStep,
     codecRetryStep: codecRetryStep,
     autoResFallbackLevel: autoResFallbackLevel,
     autoResAt: autoResAt,
     codecRetryWait: codecRetryWait,
+    CODEC_WARM: CODEC_WARM,
+    SLOW_CAPTURE: SLOW_CAPTURE,
+    createSlowCapture: createSlowCapture,
+    slowCaptureStep: slowCaptureStep,
+    REFRESH_BOOST: REFRESH_BOOST,
+    createRefreshBoost: createRefreshBoost,
+    refreshBoostStep: refreshBoostStep,
+    slowCaptureText: slowCaptureText,
+    slowCaptureMoves: slowCaptureMoves,
+    lanEnd: lanEnd,
+    createCodecWarm: createCodecWarm,
+    codecWarmStep: codecWarmStep,
     isQuiet: isQuiet,
     BWE_DROP: BWE_DROP,
     bweDropped: bweDropped,
@@ -1382,6 +1654,10 @@
     sendJson: sendJson,
     parseJson: parseJson,
     toDescription: toDescription,
+    SEND_BWE: SEND_BWE,
+    FIRST_FRAME_BPS: FIRST_FRAME_BPS,
+    START_CODEC_ORDER: START_CODEC_ORDER,
+    withSendBitrate: withSendBitrate,
     sdpFingerprintList: sdpFingerprintList,
     remoteFingerprintsOk: remoteFingerprintsOk,
     remoteCertsFromStats: remoteCertsFromStats,

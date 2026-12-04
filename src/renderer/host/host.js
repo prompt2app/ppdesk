@@ -52,6 +52,15 @@
     autoResSent: 0,          // 上次告诉控制端的级别
     codecFb: null,           // AV1 编码太慢的计数（codecFallbackStep）
     codecRetry: null,        // AV1 太慢已退回 VP8：什么时候再试 AV1（codecRetryStep）；null = 没退回
+    connectedAt: 0,          // 第一次 connected 的时间（连上后 AUTO_RES.RAMP_MS 内带宽在爬坡，不因帧率低降分辨率）
+    firstCap: true,          // 首帧前压低编码器码率上限（R.FIRST_FRAME_BPS），第一次 perfTick 恢复
+    codecWarm: null,         // 起步先用 VP8 出首帧、之后换 AV1（codecWarmStep）；null = 不在起步阶段
+    moveCount: 0,            // 收到的鼠标移动次数（判断抓屏极慢用，slowCaptureStep）
+    movePrev: 0,
+    cursorPrevSlow: 0,       // 上次 perfTick 时的 cursorCount（指针真正动了的次数，见 slowCaptureMoves）
+    slowCap: null,           // 抓屏极慢的计数（对方没有显示器 / 显示器已关闭）
+    slowCapSent: false,      // 已告诉控制端（每会话一次）
+    refreshBoost: null,      // 画面刚停下时临时提高采集帧率下限，让编码器尽快把糊帧补清楚（R.refreshBoostStep）
     codecNoSwitch: false,    // 对方没协商 VP8 / AV1、切换失败：本会话不再切换编码器
     av1Since: 0,             // 本次开始用 AV1 的时间（算退回间隔）
     lastRetryWait: 0,        // 上次退回 VP8 后等了多久再试 AV1（再退回时翻倍）
@@ -262,6 +271,13 @@
     return stream;
   }
 
+  /** 采集帧率约束：上限按画质档；画面刚停下时加下限补刷新帧（R.refreshBoostStep） */
+  function captureConstraints(q) {
+    var fr = { max: q.maxFramerate };
+    if (state.refreshBoost && state.refreshBoost.until > 0) fr.min = Math.min(R.REFRESH_BOOST.FPS, q.maxFramerate);
+    return { frameRate: fr };
+  }
+
   /** 采集轨道的实际尺寸（取不到时用显示器尺寸） */
   function trackSize(track, display) {
     var s = track && track.getSettings ? track.getSettings() : {};
@@ -289,7 +305,7 @@
       // 三档都按屏幕内容编码（见 rtc-common CONTENT_HINT）：0.1.8 流畅档用 motion，WebRTC 会自己把 720p 降到 480p / 360p
       try { track.contentHint = R.CONTENT_HINT; } catch (e) { /* ignore */ }
       if (!ED.isFakeScreen && track.applyConstraints) {
-        track.applyConstraints({ frameRate: { max: q.maxFramerate } }).catch(function () { /* 部分采集源不支持 */ });
+        track.applyConstraints(captureConstraints(q)).catch(function () { /* 部分采集源不支持 */ });
       }
     }
     var sender = state.sender;
@@ -299,7 +315,8 @@
     var size = trackSize(track, state.current);
     var w = size.w;
     var enc = params.encodings[0];
-    enc.maxBitrate = state.abr.bitrate;
+    // 首帧前把编码器码率上限压到 FIRST_FRAME_BPS（关键帧小），发送仍按带宽估计起点（SEND_BWE）的速度发，首帧更快到；第一次 perfTick 时恢复
+    enc.maxBitrate = state.firstCap ? Math.min(state.abr.bitrate, R.FIRST_FRAME_BPS) : state.abr.bitrate;
     enc.maxFramerate = q.maxFramerate;
     // 编码尺寸：清晰度「自动」跟随画质档的宽度上限，选了原画 / 1080p / 720p 就按它（rtc-common encodeScale）；
     // 编码跟不上时再乘上自动降级的倍数（最后手段，见 perfTick）
@@ -411,6 +428,18 @@
   }
 
   /**
+   * 均衡 / 高清档起步先用 VP8 出首帧（libaom 1080p 关键帧编码约 150ms、VP8 约 40ms）：offer 里 VP8 排在 AV1 前面（R.START_CODEC_ORDER），
+   * 协商出的默认编码器就是 VP8；perfTick 里 codecWarmStep 决定何时用 setParameters 换 AV1。
+   * 不在连上前用 encodings[0].codec 指定 VP8：gwin 实测这样首帧反而晚 300–400ms（控制端选画质时 setParameters 带着 codec，编码器被重建）。
+   */
+  function armCodecWarm() {
+    state.codecWarm = null;
+    if (R.tierCodec(state.quality) === R.VIDEO_CODEC_FALLBACK) return;
+    if (!negotiatedCodec(R.VIDEO_CODEC_FALLBACK) || !negotiatedCodec('video/av1')) return;
+    state.codecWarm = R.createCodecWarm(Date.now());
+  }
+
+  /**
    * 不重新协商，用 setParameters 换编码器（对方必须已在 answer 里协商过它），和画质参数（含自动降分辨率级别）一次设下去，
    * 只出一个关键帧。对方没协商 / 设置失败：本会话不再切换编码器。
    */
@@ -443,9 +472,19 @@
     if (!pc || !state.sender || state.perfBusy || pc.connectionState !== 'connected') return;
     state.perfBusy = true;
     try {
+      if (state.firstCap) {
+        // 连上约 1 秒后（首帧早已编出）恢复画质档的码率上限
+        state.firstCap = false;
+        await applyQuality(state.quality, '首帧已出，恢复码率上限');
+        return;
+      }
       var cur = R.pickVideoStats(await pc.getStats(), 'outbound');
       var prev = state.perfPrev;
       state.perfPrev = cur;
+      // 收到的移动和指针真正动了的次数取小（注入失败、指针没动时画面不变，不能据此判断抓屏慢）
+      var moves = R.slowCaptureMoves(state.moveCount - state.movePrev, state.cursorCount - state.cursorPrevSlow);
+      state.movePrev = state.moveCount;
+      state.cursorPrevSlow = state.cursorCount;
       var hist = state.targetHist;
       var bweDrop = R.bweDropped(hist, cur.target);
       if (cur.target > 0) { hist.push(cur.target); if (hist.length > R.BWE_DROP.WINDOW) hist.shift(); }
@@ -460,12 +499,29 @@
       var sz = state.encSize || {};
       var q = R.QUALITY[state.quality] || {};
       var sample = { cap: r.cap, enc: r.enc, qp: r.qp, codec: r.codec, busy: busy, encMs: r.encMs, kbPerFrame: r.kbPerFrame,
-        pixels: cur.width && cur.height ? cur.width * cur.height : (sz.w || 0) * (sz.h || 0), maxFps: q.maxFramerate || 0, bweDrop: bweDrop };
+        pixels: cur.width && cur.height ? cur.width * cur.height : (sz.w || 0) * (sz.h || 0), maxFps: q.maxFramerate || 0, bweDrop: bweDrop,
+        limit: R.limitReason(prev, cur), ramp: !state.connectedAt || Date.now() - state.connectedAt < R.AUTO_RES.RAMP_MS };
+      checkSlowCapture(r, moves);
+      var rb = R.refreshBoostStep(state.refreshBoost, r.cap, Date.now());
+      state.refreshBoost = rb.state;
+      if (rb.changed && q.maxFramerate && state.track && state.track.applyConstraints && !ED.isFakeScreen) {
+        state.track.applyConstraints(captureConstraints(q)).catch(function () { /* 部分采集源不支持 */ });
+      }
       if (!state.codecNoSwitch && r.codec) {
         var av1 = 'video/av1';
         var tier = R.tierCodec(state.quality);
         var cur0 = String(r.codec).toLowerCase();
         var retried = false;
+        var warmed = '';
+        if (state.codecWarm && tier !== av1) state.codecWarm = null; // 流畅档本来就用 VP8
+        if (state.codecWarm) {
+          var wm = R.codecWarmStep(state.codecWarm, sample, Date.now());
+          state.codecWarm = wm.state;
+          if (wm.done) {
+            warmed = { quiet: '首帧已出、画面平静', starve: '一开始就在大幅变化、VP8 码率不够', timeout: '首帧已出' }[wm.why];
+            state.codecWarm = null;
+          }
+        }
         if (state.codecRetry && tier === av1) {
           var rt = R.codecRetryStep(state.codecRetry, sample, Date.now());
           state.codecRetry = rt.state;
@@ -476,9 +532,9 @@
           }
         }
         // 该用的编码器：流畅档 VP8；均衡 / 高清 AV1，AV1 太慢退回后等再试之前用 VP8
-        var want = tier === av1 && !state.codecRetry ? av1 : String(R.VIDEO_CODEC_FALLBACK).toLowerCase();
+        var want = tier === av1 && !state.codecRetry && !state.codecWarm ? av1 : String(R.VIDEO_CODEC_FALLBACK).toLowerCase();
         if (cur0 !== want) {
-          await useCodec(want, retried ? '再试 AV1' : '画质 ' + state.quality);
+          await useCodec(want, retried ? '再试 AV1' : warmed ? warmed + '，换 AV1' : '画质 ' + state.quality);
           return;
         }
         if (cur0 === av1) {
@@ -492,11 +548,11 @@
       var step = R.autoResStep(state.autoRes, sample, Date.now());
       state.autoRes = step.state;
       if (step.changed) {
-        var what = { down: '编码跟不上，降低分辨率', up: step.state.level ? '编码很宽裕，试着升一级分辨率' : '画面平静 / 编码跟得上了，恢复分辨率',
+        var what = { down: 'CPU 跟不上，降低分辨率', up: step.state.level ? '编码很宽裕，试着升一级分辨率' : '画面平静 / 编码跟得上了，恢复分辨率',
           handoff: '降到最低一级仍跟不上，交给 WebRTC 自适应' }[step.action];
         log(what, '级别 ' + step.state.level, '采集 ' + r.cap.toFixed(1) + 'fps', '编码 ' + r.enc.toFixed(1) + 'fps',
           'QP ' + (r.qp == null ? '-' : Math.round(r.qp)), '编码耗时 ' + (r.encMs == null ? '-' : r.encMs.toFixed(1) + 'ms'),
-          '每帧 ' + (r.kbPerFrame == null ? '-' : r.kbPerFrame.toFixed(1) + 'KB'), '目标 ' + R.formatBitrate(cur.target || 0), R.codecName(r.codec),
+          '每帧 ' + (r.kbPerFrame == null ? '-' : r.kbPerFrame.toFixed(1) + 'KB'), '目标 ' + R.formatBitrate(cur.target || 0), '受限 ' + (sample.limit || '-'), R.codecName(r.codec),
           step.action === 'up' || step.action === 'down' ? '下次试探升级至少隔 ' + Math.round(step.state.hold / 1000) + 's' : '');
         state.perfPrev = null; // 改尺寸后重新计
         await applyQuality(state.quality, { down: '编码跟不上，自动降分辨率', up: '自动恢复分辨率', handoff: '交给 WebRTC 自适应' }[step.action]);
@@ -509,6 +565,19 @@
     }
   }
 
+  /**
+   * 抓屏极慢（对方没有显示器 / 显示器已关闭：Chromium DXGI 每帧等 500ms 再退 GDI，约 1fps）：对方在动鼠标而采集只有 1–2fps，
+   * 告诉控制端（每会话一次；旧版控制端不认识这条消息，忽略）。见 rtc-common SLOW_CAPTURE
+   */
+  function checkSlowCapture(r, moves) {
+    var sc = R.slowCaptureStep(state.slowCap, { cap: r.cap, dt: r.dt, moves: moves });
+    state.slowCap = sc.state;
+    if (!sc.slow || state.slowCapSent) return;
+    state.slowCapSent = true;
+    log('抓屏极慢：对方移动鼠标时采集只有 ' + sc.fps.toFixed(1) + 'fps（可能没有接显示器或显示器已关闭；Chromium 每帧先等 DXGI 500ms 再退 GDI），已提示控制端');
+    R.sendJson(state.ctrl, { t: 'cap-slow', fps: Math.round(sc.fps * 10) / 10 });
+  }
+
   // ---------------------------------------------------------------- 弱网自适应码率
 
   async function setMaxBitrate(bps) {
@@ -516,7 +585,7 @@
     if (!sender) return;
     var params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    params.encodings[0].maxBitrate = bps;
+    params.encodings[0].maxBitrate = state.firstCap ? Math.min(bps, R.FIRST_FRAME_BPS) : bps;
     try {
       await sender.setParameters(params);
     } catch (e) {
@@ -781,6 +850,7 @@
           if (msg.q < state.mmSeq) return;
           state.mmSeq = msg.q;
         }
+        state.moveCount++;
         evt.x = Math.min(1, Math.max(0, Number(msg.x)));
         evt.y = Math.min(1, Math.max(0, Number(msg.y)));
         break;
@@ -1203,7 +1273,7 @@
     var s = pc.connectionState;
     log('connectionState', s);
     if (s === 'connected') {
-      if (!state.connected) log('连接建立', since());
+      if (!state.connected) { log('连接建立', since()); state.connectedAt = Date.now(); }
       state.connected = true;
       if (state.gate) state.gate.check(pc);
       clearTimeout(state.timers.connect);
@@ -1229,7 +1299,9 @@
       switch (data.kind) {
         case 'answer':
           if (!state.pc || state.pc.signalingState !== 'have-local-offer') return;
-          await state.pc.setRemoteDescription(R.toDescription('answer', data.sdp));
+          // 发送端带宽估计的起点 / 下限写进 answer 的视频 fmtp（rtc-common SEND_BWE）；只改这两个参数，指纹核对照旧用原样的 fmac 结果
+          await state.pc.setRemoteDescription(R.toDescription('answer',
+            typeof data.sdp === 'string' ? R.withSendBitrate(data.sdp, R.SEND_BWE.START_KBPS, R.SEND_BWE.MIN_KBPS) : data.sdp));
           // Chromium 实际解析出的指纹必须都在主进程按 fmac 认证过的集合里
           if (!R.remoteFingerprintsOk(state.pc, data.fps)) {
             log('answer 解析出的 DTLS 指纹未经认证，可能遭到中间人攻击');
@@ -1238,6 +1310,7 @@
           }
           await state.iceQueue.flush();
           log('已设置 answer', since());
+          armCodecWarm();
           break;
         case 'ice':
           if (state.iceQueue && data.candidate) await state.iceQueue.add(data.candidate);
@@ -1330,7 +1403,7 @@
     pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState, since()); };
 
     state.sender = pc.addTrack(state.track, stream);
-    preferCodecs(pc, state.sender, R.codecOrderFor(state.quality));
+    preferCodecs(pc, state.sender, R.START_CODEC_ORDER);
     setupGate();
     setupChannels(pc);
 
