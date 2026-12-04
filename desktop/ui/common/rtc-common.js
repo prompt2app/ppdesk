@@ -648,6 +648,22 @@
   }
 
   /**
+   * 工具栏显示的 ctrl 往返时延：取最近 3 次 ping/pong 的中位数。ctrl 通道是可靠有序的 SCTP，
+   * 随机丢包时偶尔一次 ping 要等重传（约 0.5s），只看最新一次会让数字在 50ms 和 500ms 之间乱跳；
+   * 连续两次都高（真的变慢了）中位数才会跟着涨。hist 原地更新。
+   */
+  function rttDisplay(hist, ms) {
+    if (typeof ms === 'number' && isFinite(ms)) {
+      hist.push(Math.max(0, Math.round(ms)));
+      while (hist.length > 3) hist.shift();
+    }
+    if (!hist.length) return null;
+    var s = hist.slice().sort(function (a, b) { return a - b; });
+    return s[(s.length - 1) >> 1];
+  }
+
+
+  /**
    * 纯函数：根据一次采样更新自适应码率。
    * state: {ceiling, bitrate, goodSince}；sample: {loss: 0..1|null, rtt?: ms}；now: ms
    * 规则：丢包 > 5% 立即降 30%（不低于下限）；丢包 < 1% 持续 10s 后每次采样回升档位上限的 10%，直到上限；
@@ -1014,6 +1030,7 @@
     computeLossRate: computeLossRate,
     createAbrState: createAbrState,
     abrStep: abrStep,
+    rttDisplay: rttDisplay,
     formatBitrate: formatBitrate,
     formatBytes: formatBytes,
     formatDuration: formatDuration,

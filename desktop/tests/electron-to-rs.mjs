@@ -589,7 +589,12 @@ async function main() {
   await stopRust();
   const st2 = await startRust({ PPDESK_FAKE_LOSS: '15' });
   const v2 = await connect(el, st2);
-  await waitFor(() => /自适应码率 Down 3\.5 Mbps 丢包 \d+\.\d%/.test(rustLog()), 'Rust 日志：丢包 >5% → 码率降到 3.5 Mbps（5M × 0.7）', 20000);
+  // 15% 丢包（不可重传）时控制端会频繁要关键帧：可能先按「频繁请求关键帧」降，再按丢包降（之后可能被判为随机丢包回升），只要求降过一次
+  await waitFor(
+    () => /自适应码率 Down [\d.]+ Mbps 丢包 \d+\.\d%|控制端频繁请求关键帧（\d+ 次\/\d+ms），降码率到 [\d.]+ Mbps/.test(rustLog()),
+    'Rust 日志：丢包 >5% 或频繁请求关键帧 → 自动降码率',
+    20000
+  );
   const abr = await waitFor(
     () => v2.evaluate(() => {
       const e = document.getElementById('st-abr');
