@@ -411,6 +411,7 @@ impl Session {
                     Some(Value::Object(o)) => o.get("sdp").and_then(|s| s.as_str()).unwrap_or("").to_string(),
                     _ => String::new(),
                 };
+                let fec = sdp.to_ascii_lowercase().contains("flexfec-03/");
                 let desc = match RTCSessionDescription::answer(sdp) {
                     Ok(d) => d,
                     Err(e) => {
@@ -431,7 +432,7 @@ impl Session {
                 for c in std::mem::take(&mut self.ice_queue) {
                     self.add_ice(&c).await;
                 }
-                log::info!("[host] 已设置 answer {}", self.cfg.conn_id);
+                log::info!("[host] 已设置 answer {}（FlexFEC {}）", self.cfg.conn_id, if fec { "开" } else { "关" });
             }
             "ice" => {
                 let Some(c) = data.get("candidate").filter(|c| c.is_object()).cloned() else { return };
