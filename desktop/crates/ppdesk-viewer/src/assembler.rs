@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 pub const WINDOW: u64 = 2048;
 /// 单个缺口超过这么多包就不 NACK 了（重传比关键帧还慢）
 pub const MAX_GAP: u64 = 256;
-pub const MAX_NACK_TRIES: u32 = 3;
+/// 同一个包最多 NACK 几次。随机丢包 10%+ 的线路上重传包本身也会丢，3 次不够（真机 12% 丢包每 10 秒放弃 2–4 次，
+/// 每次都是 PLI + 大关键帧 + 冻结）；参照 Chrome 的 NackRequester（最多 10 次、基本不因丢包请求关键帧）
+pub const MAX_NACK_TRIES: u32 = 10;
 /// 待解码积压上限（字节）
 pub const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const START_PLI_AFTER: Duration = Duration::from_millis(300);
@@ -188,12 +190,17 @@ impl Assembler {
         self.rtt.mul_f64(1.25) + Duration::from_millis(10)
     }
 
-    /// 放弃期限
+    /// 放弃期限。有已知缺包时耐心等 NACK 补回：`clamp(12×RTT + 100ms, 500ms, 1500ms)`（够 RTT 100ms 内重发约 10 次；
+    /// 等的这段时间后面的帧照常缓冲，补回后一起出，比放弃 → PLI → 大关键帧 → 拥塞再丢包快得多）。
+    /// 没有已知缺包（尾包丢了、之后没新包，NACK 无从发起）时仍按短期限 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`
     pub fn giveup_after(&self) -> Duration {
         if let Some(ms) = self.giveup_ms {
             return Duration::from_millis(ms);
         }
-        (self.rtt.mul_f64(2.5) + Duration::from_millis(30)).clamp(Duration::from_millis(80), Duration::from_millis(700))
+        if self.missing.is_empty() {
+            return (self.rtt.mul_f64(2.5) + Duration::from_millis(30)).clamp(Duration::from_millis(80), Duration::from_millis(700));
+        }
+        (self.rtt * 12 + Duration::from_millis(100)).clamp(Duration::from_millis(500), Duration::from_millis(1500))
     }
 
     pub fn pli_interval(&self) -> Duration {
@@ -711,21 +718,23 @@ mod tests {
         let t0 = g.t0;
         let mut a = Assembler::new(Codec::H264);
         a.set_rtt(Duration::from_millis(200));
-        assert_eq!(a.giveup_after(), Duration::from_millis(530));
+        assert_eq!(a.giveup_after(), Duration::from_millis(530), "没有已知缺包：短期限");
         feed(&mut a, &g.frame(true, 1000), at(t0, 0));
         let f1 = g.frame(false, 2500);
         let o = feed(&mut a, &[f1[0].clone(), f1[2].clone()], at(t0, 16));
         assert_eq!(o.nack.len(), 1);
+        assert_eq!(a.giveup_after(), Duration::from_millis(1500), "有缺包：12×200+100 封顶 1500ms");
         // 之后的帧照常到达，但都卡在 f1 后面
         for i in 0..10 {
             let o = feed(&mut a, &g.frame(false, 300), at(t0, 32 + i * 16));
             assert!(o.frames.is_empty());
         }
-        let o = a.poll(at(t0, 16 + 530));
-        assert!(o.pli, "卡住 530ms 放弃并 PLI");
+        assert!(!a.poll(at(t0, 16 + 1499)).pli, "期限前继续等重传");
+        let o = a.poll(at(t0, 16 + 1500));
+        assert!(o.pli, "卡住 1500ms 放弃并 PLI");
         assert!(a.waiting_keyframe());
         // 关键帧到了就恢复
-        let o = feed(&mut a, &g.frame(true, 1000), at(t0, 700));
+        let o = feed(&mut a, &g.frame(true, 1000), at(t0, 1700));
         assert_eq!(o.frames.len(), 1);
         assert!(o.frames[0].key);
         assert_eq!(a.stats.giveups, 1);
@@ -733,10 +742,10 @@ mod tests {
     }
 
     #[test]
-    fn three_nacks_then_give_up() {
+    fn nack_tries_exhausted_then_give_up() {
         let mut g = Gen::new(10);
         let t0 = g.t0;
-        // 重发间隔 1.25×5+10 = 16.25ms，放弃期限 80ms
+        // 重发间隔 1.25×5+10 = 16.25ms，有缺包时放弃期限 500ms
         let mut a2 = Assembler::new(Codec::H264);
         a2.set_rtt(Duration::from_millis(5));
         feed(&mut a2, &g.frame(true, 1000), at(t0, 0));
@@ -744,7 +753,7 @@ mod tests {
         feed(&mut a2, &[f1[0].clone(), f1[2].clone()], at(t0, 10));
         let mut nacks = 1;
         let mut pli_at = None;
-        for ms in (11..200).step_by(1) {
+        for ms in (11..600).step_by(1) {
             let o = a2.poll(at(t0, ms));
             nacks += o.nack.len();
             if o.pli {
@@ -752,8 +761,8 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(nacks, 3);
-        assert!(pli_at.unwrap() < 80, "3 次 NACK 都没补回就放弃（早于 80ms 期限）：{pli_at:?}");
+        assert_eq!(nacks, MAX_NACK_TRIES as usize);
+        assert!(pli_at.unwrap() < 500, "{MAX_NACK_TRIES} 次 NACK 都没补回就放弃（早于 500ms 期限）：{pli_at:?}");
     }
 
     #[test]
@@ -916,6 +925,21 @@ mod tests {
         let mut send_free_ms = 0f64; // 限速：10Mbps，1000 字节/包 ≈ 0.8ms
         let (mut last_out, mut freeze_ms, mut frames) = (None::<u64>, 0u64, 0u64);
         let half = rtt_ms / 2;
+        // SIM_BURST=n：突发丢包（Gilbert–Elliott，平均突发长 n 包，总丢包率不变）；SIM_PACED=1：重传包走同一发送限速队列
+        let burst = std::env::var("SIM_BURST").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
+        let paced = std::env::var("SIM_PACED").is_ok_and(|v| v == "1");
+        let mut bad = false;
+        let mut lost = move |r: u64, r2: u64| -> bool {
+            if burst <= 1 {
+                return r % 1000 < loss_pm;
+            }
+            // 坏态里每包都丢，平均停留 burst 包；进入坏态概率 p 使稳态丢包率 = loss
+            let leave = 1000 / burst;
+            let enter = (loss_pm * leave / (1000 - loss_pm).max(1)).max(1);
+            bad = if bad { r2 % 1000 >= leave } else { r2 % 1000 < enter };
+            let _ = r;
+            bad
+        };
         for t in 0..total {
             // 发送端
             if pli_arrive.is_some_and(|x| x <= t) {
@@ -934,7 +958,7 @@ mod tests {
                     let st = send_free_ms;
                     send_free_ms += 0.8;
                     sent.insert(p.seq, p.clone());
-                    if rnd() % 1000 >= loss_pm {
+                    if !lost(rnd(), rnd()) {
                         let at = st as u64 + half + rnd() % 6;
                         inbox[at as usize].push(p);
                     }
@@ -960,8 +984,16 @@ mod tests {
             }
             for s in o.nack {
                 if let Some(p) = sent.get(&s) {
-                    if rnd() % 1000 >= loss_pm {
-                        let at = t + rtt_ms + rnd() % 6;
+                    let st = if paced {
+                        send_free_ms = send_free_ms.max((t + half) as f64);
+                        let st = send_free_ms;
+                        send_free_ms += 0.8;
+                        st as u64
+                    } else {
+                        t + half
+                    };
+                    if !lost(rnd(), rnd()) {
+                        let at = st + half + rnd() % 6;
                         if (at as usize) < inbox.len() {
                             inbox[at as usize].push(p.clone());
                         }
