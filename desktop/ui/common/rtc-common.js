@@ -313,11 +313,14 @@
    * 本地不是 relay 但对端是 relay 时也是经 TURN 中转（对端那一段的协议本端看不到）。
    * 返回 {relay, label, localType, remoteType, protocol, via:'local'|'remote'|null}，无候选信息返回 null。
    */
-  function classifyPath(local, remote) {
+  function classifyPath(local, remote, relayAddrs) {
     if (!local && !remote) return null;
     var lt = (local && local.candidateType) || null;
     var rt = (remote && remote.candidateType) || null;
-    var via = lt === 'relay' ? 'local' : rt === 'relay' ? 'remote' : null;
+    // 对方的 prflx 地址正好是 TURN 服务器的地址：对方是经中转发过来的（它的 relay 候选还没到），也算中转（对方）
+    var ra = remote && (remote.address || remote.ip);
+    var remoteViaTurn = rt === 'prflx' && !!relayAddrs && !!ra && relayAddrs[String(ra).toLowerCase()] === 1;
+    var via = lt === 'relay' ? 'local' : (rt === 'relay' || remoteViaTurn) ? 'remote' : null;
     var protocol = null;
     if (via === 'local') {
       protocol = String(local.relayProtocol || local.protocol || '').toLowerCase() || null;
@@ -426,6 +429,69 @@
     return s + '(' + c.kind + (c.net && c.net !== '?' ? ' ' + c.net : '') + ')';
   }
 
+  /** 候选对两端的传输协议对得上（有一端是 relay 时不判：到 TURN 的协议和到对端的不同；不知道的不判） */
+  function pairConsistent(pair, localById, remoteById) {
+    var lc = localById[pair.localCandidateId];
+    var rc = remoteById[pair.remoteCandidateId];
+    if (!lc || !rc) return false;
+    if (lc.candidateType === 'relay' || rc.candidateType === 'relay') return true;
+    var lp = String(lc.protocol || '').toLowerCase();
+    var rp = String(rc.protocol || '').toLowerCase();
+    return !lp || !rp || lp === rp;
+  }
+
+  /** 候选对最近有没有在收发：用于在多个「已提名」的候选对里挑真正在用的那个 */
+  function pairActivity(p) {
+    var t = Math.max(Number(p.lastPacketReceivedTimestamp) || 0, Number(p.lastPacketSentTimestamp) || 0);
+    var b = (Number(p.bytesReceived) || 0) + (Number(p.bytesSent) || 0);
+    return [t, b];
+  }
+
+  /**
+   * 找当前真正在用的候选对：
+   * 1. 有 selectedCandidatePairId 的 transport（可能有多个 transport，不能只看第一个），且该候选对两端都查得到、协议对得上；
+   * 2. 否则（WebKit / 部分 Chromium 不给 selectedCandidatePairId）在 selected → 已提名且成功 → 成功 的候选对里，
+   *    挑最近收发过数据的（以前取「第一个已提名且成功的」，有多个时会挑到早已不用的中转候选对，误显示「中转（对方）」）。
+   */
+  function pickSelectedPair(pairsById, transports, localById, remoteById) {
+    for (var i = 0; i < transports.length; i++) {
+      var id = transports[i].selectedCandidatePairId;
+      var p = id ? pairsById[id] : null;
+      if (p && pairConsistent(p, localById, remoteById)) return p;
+    }
+    var all = Object.keys(pairsById).map(function (k) { return pairsById[k]; })
+      .filter(function (p) { return pairConsistent(p, localById, remoteById); });
+    var tiers = [
+      function (p) { return p.selected === true; },
+      function (p) { return p.nominated && p.state === 'succeeded'; },
+      function (p) { return p.state === 'succeeded'; }
+    ];
+    for (var t = 0; t < tiers.length; t++) {
+      var best = null;
+      var bestAct = null;
+      all.forEach(function (p) {
+        if (!tiers[t](p)) return;
+        var a = pairActivity(p);
+        if (!best || a[0] > bestAct[0] || (a[0] === bestAct[0] && a[1] > bestAct[1])) { best = p; bestAct = a; }
+      });
+      if (best) return best;
+    }
+    return null;
+  }
+
+  /** TURN 服务器的地址：任一端 relay 候选的 IP（对方经中转发来的连通性检查先到时，对方地址会记成这个 IP 的 prflx） */
+  function relayServerAddrs(localById, remoteById) {
+    var m = {};
+    [localById, remoteById].forEach(function (byId) {
+      Object.keys(byId).forEach(function (k) {
+        var c = byId[k];
+        var a = c && (c.address || c.ip);
+        if (c && c.candidateType === 'relay' && a) m[String(a).toLowerCase()] = 1;
+      });
+    });
+    return m;
+  }
+
   /**
    * 从 getStats 报告里整理 ICE 状态：选中的候选对、双方候选的类型统计、候选对状态统计，
    * 以及「双方明明在同一局域网却走了中转」的判断。
@@ -433,26 +499,18 @@
    */
   function summarizeIce(report) {
     var pairsById = {};
-    var transport = null;
-    var cands = {};
+    var transports = [];
+    var localById = {};
+    var remoteById = {};
     var locals = [];
     var remotes = [];
     report.forEach(function (s) {
       if (s.type === 'candidate-pair') pairsById[s.id] = s;
-      else if (s.type === 'transport') transport = transport || s;
-      else if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
-        cands[s.id] = s;
-        (s.type === 'local-candidate' ? locals : remotes).push(candInfo(s));
-      }
+      else if (s.type === 'transport') transports.push(s);
+      else if (s.type === 'local-candidate') { localById[s.id] = s; locals.push(candInfo(s)); }
+      else if (s.type === 'remote-candidate') { remoteById[s.id] = s; remotes.push(candInfo(s)); }
     });
-    var pair = null;
-    if (transport && transport.selectedCandidatePairId) pair = pairsById[transport.selectedCandidatePairId] || null;
-    if (!pair) {
-      Object.keys(pairsById).forEach(function (k) {
-        var p = pairsById[k];
-        if (!pair && (p.selected || (p.nominated && p.state === 'succeeded'))) pair = p;
-      });
-    }
+    var pair = pickSelectedPair(pairsById, transports, localById, remoteById);
     var pairs = {};
     Object.keys(pairsById).forEach(function (k) {
       var st = pairsById[k].state || '?';
@@ -460,9 +518,9 @@
     });
     var out = { pair: pair, path: null, selected: null, local: locals, remote: remotes, pairs: pairs, lan: null, lanHint: null };
     if (pair) {
-      var lc = cands[pair.localCandidateId];
-      var rc = cands[pair.remoteCandidateId];
-      out.path = classifyPath(lc, rc);
+      var lc = localById[pair.localCandidateId];
+      var rc = remoteById[pair.remoteCandidateId];
+      out.path = classifyPath(lc, rc, relayServerAddrs(localById, remoteById));
       out.selected = {
         local: candInfo(lc),
         remote: candInfo(rc),
@@ -655,6 +713,10 @@
         o.frames = s.framesDecoded || 0;
         o.recvFrames = s.framesReceived || 0;
         o.dropped = s.framesDropped || 0;
+        o.pli = s.pliCount || 0;
+        o.nack = s.nackCount || 0;
+        o.fir = s.firCount || 0;
+        o.keyFrames = s.keyFramesDecoded || 0;
         o.bytes = s.bytesReceived || 0;
         o.width = s.frameWidth || 0;
         o.height = s.frameHeight || 0;
@@ -664,7 +726,8 @@
         o.jitter = typeof s.jitter === 'number' ? Math.round(s.jitter * 1000) : null;
         o.impl = s.decoderImplementation || '';
       } else if (s.type === 'transport') {
-        transport = transport || s;
+        // 有多个 transport 时取有选中候选对的那个
+        if (!transport || (!transport.selectedCandidatePairId && s.selectedCandidatePairId)) transport = s;
       } else if (s.type === 'candidate-pair') {
         pairs[s.id] = s;
       }
@@ -738,6 +801,11 @@
       var lost = (cur.lost || 0) - (p.lost || 0);
       if (lost > 0) parts.push('丢包 ' + lost);
       if (cur.jitter != null) parts.push('抖动 ' + cur.jitter + 'ms');
+      // 本端解码不了时会不停向对方要关键帧（PLI/FIR），对方画面卡住时先看这里
+      var ikf = (cur.keyFrames || 0) - (p.keyFrames || 0);
+      var ipli = (cur.pli || 0) - (p.pli || 0) + (cur.fir || 0) - (p.fir || 0);
+      var inack = (cur.nack || 0) - (p.nack || 0);
+      if (ikf > 0 || ipli > 0 || inack > 0) parts.push('关键帧 +' + ikf + ' PLI +' + ipli + ' NACK +' + inack);
     }
     if (extra && typeof extra.cursor === 'number' && dt) parts.push('光标 ' + (extra.cursor / dt).toFixed(1) + '次/s');
     if (cur.impl) parts.push(cur.impl);
@@ -822,6 +890,13 @@
   }
 
   /** 当前渲染进程所在系统（被控端 host 窗口没有 platform 字段时用） */
+  /** 控制端是不是手机（手机 App 的 ED.platform 为 android / ios） */
+  function isMobilePlatform(p) {
+    return p === 'android' || p === 'ios';
+  }
+  // vdiag（控制端视频统计行，发给被控端记日志）的最大长度
+  var VDIAG_MAX = 400;
+
   function detectPlatform() {
     var s = '';
     try {
@@ -944,6 +1019,8 @@
     formatDuration: formatDuration,
     platformLabel: platformLabel,
     detectPlatform: detectPlatform,
+    isMobilePlatform: isMobilePlatform,
+    VDIAG_MAX: VDIAG_MAX,
     escapeHtml: escapeHtml,
     byteLength: byteLength
   });
