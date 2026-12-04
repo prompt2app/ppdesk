@@ -19,9 +19,7 @@ use std::time::{Duration, Instant};
 pub const WINDOW: u64 = 2048;
 /// 单个缺口超过这么多包就不 NACK 了（重传比关键帧还慢）
 pub const MAX_GAP: u64 = 256;
-/// 每个缺包最多 NACK 几次：win188↔gwin 这类链路重传包本身也丢约 12%，3 次 + 2.5×RTT 的期限下
-/// 每 10 秒有几次放弃 → PLI → 大关键帧又丢包，R→R 快滚卡顿是 Electron 的 3–6 倍；5 次 + 4×RTT 后与 Chrome 的耐心相当
-pub const MAX_NACK_TRIES: u32 = 5;
+pub const MAX_NACK_TRIES: u32 = 3;
 /// 待解码积压上限（字节）
 pub const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const START_PLI_AFTER: Duration = Duration::from_millis(300);
@@ -176,7 +174,7 @@ impl Assembler {
 
     /// 放弃期限
     pub fn giveup_after(&self) -> Duration {
-        (self.rtt * 4 + Duration::from_millis(100)).clamp(Duration::from_millis(200), Duration::from_millis(1000))
+        (self.rtt.mul_f64(2.5) + Duration::from_millis(30)).clamp(Duration::from_millis(80), Duration::from_millis(700))
     }
 
     pub fn pli_interval(&self) -> Duration {
@@ -673,7 +671,7 @@ mod tests {
         let t0 = g.t0;
         let mut a = Assembler::new(Codec::H264);
         a.set_rtt(Duration::from_millis(200));
-        assert_eq!(a.giveup_after(), Duration::from_millis(900));
+        assert_eq!(a.giveup_after(), Duration::from_millis(530));
         feed(&mut a, &g.frame(true, 1000), at(t0, 0));
         let f1 = g.frame(false, 2500);
         let o = feed(&mut a, &[f1[0].clone(), f1[2].clone()], at(t0, 16));
@@ -683,11 +681,11 @@ mod tests {
             let o = feed(&mut a, &g.frame(false, 300), at(t0, 32 + i * 16));
             assert!(o.frames.is_empty());
         }
-        let o = a.poll(at(t0, 16 + 900));
-        assert!(o.pli, "卡住 900ms 放弃并 PLI");
+        let o = a.poll(at(t0, 16 + 530));
+        assert!(o.pli, "卡住 530ms 放弃并 PLI");
         assert!(a.waiting_keyframe());
         // 关键帧到了就恢复
-        let o = feed(&mut a, &g.frame(true, 1000), at(t0, 1000));
+        let o = feed(&mut a, &g.frame(true, 1000), at(t0, 700));
         assert_eq!(o.frames.len(), 1);
         assert!(o.frames[0].key);
         assert_eq!(a.stats.giveups, 1);
@@ -695,10 +693,10 @@ mod tests {
     }
 
     #[test]
-    fn max_nacks_then_give_up() {
+    fn three_nacks_then_give_up() {
         let mut g = Gen::new(10);
         let t0 = g.t0;
-        // 重发间隔 1.25×5+10 = 16.25ms，放弃期限 200ms
+        // 重发间隔 1.25×5+10 = 16.25ms，放弃期限 80ms
         let mut a2 = Assembler::new(Codec::H264);
         a2.set_rtt(Duration::from_millis(5));
         feed(&mut a2, &g.frame(true, 1000), at(t0, 0));
@@ -714,8 +712,8 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(nacks, MAX_NACK_TRIES as usize);
-        assert!(pli_at.unwrap() < 200, "{MAX_NACK_TRIES} 次 NACK 都没补回就放弃（早于 200ms 期限）：{pli_at:?}");
+        assert_eq!(nacks, 3);
+        assert!(pli_at.unwrap() < 80, "3 次 NACK 都没补回就放弃（早于 80ms 期限）：{pli_at:?}");
     }
 
     #[test]
@@ -836,14 +834,14 @@ mod tests {
         let t0 = g.t0;
         let mut a = Assembler::new(Codec::H264);
         a.set_rtt(Duration::from_millis(20));
-        assert_eq!(a.giveup_after(), Duration::from_millis(200));
+        assert_eq!(a.giveup_after(), Duration::from_millis(80));
         feed(&mut a, &g.frame(true, 500), at(t0, 0));
         let f = g.frame(false, 2500);
         let o = feed(&mut a, &f[..2], at(t0, 10));
         assert!(o.frames.is_empty() && o.nack.is_empty());
-        assert_eq!(a.next_deadline(), Some(at(t0, 210)));
-        assert!(!a.poll(at(t0, 209)).pli);
-        assert!(a.poll(at(t0, 210)).pli);
+        assert_eq!(a.next_deadline(), Some(at(t0, 90)));
+        assert!(!a.poll(at(t0, 89)).pli);
+        assert!(a.poll(at(t0, 90)).pli);
         assert!(a.waiting_keyframe());
     }
 
