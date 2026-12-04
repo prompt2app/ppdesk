@@ -710,7 +710,11 @@ impl Session {
         let (next, changed) = self.abr.pli_down();
         self.abr = next;
         if !changed {
-            log::info!("[host] 控制端频繁请求关键帧（{n} 次/{}ms），码率已到下限 {}", abr::INTERVAL_MS, abr::format_bitrate(self.abr.bitrate));
+            log::info!(
+                "[host] 控制端频繁请求关键帧（{n} 次/{}ms），码率已到下限 {}",
+                abr::INTERVAL_MS,
+                abr::format_bitrate(self.abr.bitrate)
+            );
             return false;
         }
         self.apply_rate();

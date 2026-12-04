@@ -168,7 +168,10 @@ impl AbrState {
             next.random = false;
         }
         if let Some((from, ploss)) = next.probe.take() {
-            if rtt.is_some() && !queued && loss <= RANDOM_MAX && loss > LOSS_LOW
+            if rtt.is_some()
+                && !queued
+                && loss <= RANDOM_MAX
+                && loss > LOSS_LOW
                 && (loss >= ploss * RANDOM_KEEP || (loss > LOSS_HIGH && loss >= ploss * RANDOM_KEEP_HIGH))
             {
                 next.random = true;
@@ -360,11 +363,18 @@ mod tests {
     fn rtt_shift_moves_baseline() {
         let mut s = AbrState::new(5_000_000);
         let mut t = 0;
-        while t < 30_000 { s = s.step_rtt(Some(0.0), Some(43), t).0; t += 2000; }
+        while t < 30_000 {
+            s = s.step_rtt(Some(0.0), Some(43), t).0;
+            t += 2000;
+        }
         let (n, _, a) = s.step_rtt(Some(0.06), Some(89), t);
         assert_eq!(a, Action::Down);
-        s = n; t += 2000;
-        while t < 200_000 { s = s.step_rtt(Some(0.12), Some(89), t).0; t += 2000; }
+        s = n;
+        t += 2000;
+        while t < 200_000 {
+            s = s.step_rtt(Some(0.12), Some(89), t).0;
+            t += 2000;
+        }
         assert_eq!(s.rtt_base, Some(89));
         assert!(s.random);
         assert_eq!(s.bitrate, 5_000_000);
@@ -377,7 +387,10 @@ mod tests {
         assert_eq!(a, Action::Random);
         assert!(!ch);
         let mut t = 3000;
-        while t < 40_000 { s = s.step_rtt(Some(0.12), Some(44), t).0; t += 2000; }
+        while t < 40_000 {
+            s = s.step_rtt(Some(0.12), Some(44), t).0;
+            t += 2000;
+        }
         assert!(s.bitrate > 500_000);
         let (q, _, a) = base.step_rtt(Some(0.12), Some(130), 1000);
         assert_eq!(a, Action::Hold);
