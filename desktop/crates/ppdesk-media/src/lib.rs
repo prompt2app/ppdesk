@@ -200,11 +200,14 @@ pub fn create_encoder(cfg: EncoderConfig, sink: EncodedSink) -> Result<Box<dyn E
     }
 }
 
-/// 按长边/宽度上限等比缩放，结果取偶数（H.264 4:2:0 要求）
+/// 按长边/宽度上限等比缩放，结果取偶数（H.264 4:2:0 要求）。
+/// 缩放时高度取 16 的倍数（宽度上限本来就是 16 的倍数）：编码按 16×16 宏块，不对齐的高度要靠 SPS 裁剪，
+/// 部分安卓硬件解码器对裁剪支持不好；比例偏差 < 1%，坐标按 0..1 换算不受影响。
 pub fn scaled_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
     let (w, h) = if max_width > 0 && width > max_width {
         let s = max_width as f64 / width as f64;
-        (max_width, (height as f64 * s).round() as u32)
+        let h = ((height as f64 * s / 16.0).round() as u32 * 16).max(16);
+        (max_width, h)
     } else {
         (width, height)
     };
@@ -220,9 +223,11 @@ mod tests {
         assert_eq!(scaled_size(1280, 720, 1280), (1280, 720));
         assert_eq!(scaled_size(1280, 720, 0), (1280, 720));
         assert_eq!(scaled_size(2560, 1600, 1920), (1920, 1200));
-        assert_eq!(scaled_size(3024, 1964, 1280), (1280, 830));
+        assert_eq!(scaled_size(3024, 1964, 1280), (1280, 832));
+        assert_eq!(scaled_size(3456, 2234, 1920), (1920, 1248), "MacBook Pro 16 寸：1241 → 1248（16 的倍数）");
+        assert_eq!(scaled_size(3456, 2234, 1600), (1600, 1040));
         assert_eq!(scaled_size(1281, 721, 0), (1280, 720));
-        assert_eq!(scaled_size(5120, 2880, 1920), (1920, 1080));
+        assert_eq!(scaled_size(5120, 2880, 1920), (1920, 1088));
     }
 
     #[test]

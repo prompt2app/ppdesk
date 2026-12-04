@@ -23,6 +23,30 @@ pub fn quality(level: &str) -> Option<Quality> {
     }
 }
 
+/// 手机控制端（ctrl `{t:'client', mobile:true}`）：屏幕小、Wi-Fi 和硬件解码器都更弱，分辨率和码率封顶
+pub const MOBILE_MAX_WIDTH: u32 = 1600;
+pub const MOBILE_MAX_BITRATE: u32 = 3_000_000;
+pub const MOBILE_MAX_FPS: u32 = 30;
+
+/// 档位按控制端类型封顶（桌面控制端原样返回）
+pub fn for_client(q: Quality, mobile: bool) -> Quality {
+    if !mobile {
+        return q;
+    }
+    Quality {
+        level: q.level,
+        max_bitrate: q.max_bitrate.min(MOBILE_MAX_BITRATE),
+        max_fps: q.max_fps.min(MOBILE_MAX_FPS),
+        max_width: if q.max_width == 0 { MOBILE_MAX_WIDTH } else { q.max_width.min(MOBILE_MAX_WIDTH) },
+    }
+}
+
+/// 一个采样间隔（2s）里控制端要了这么多次关键帧（PLI/FIR）算「频繁」：说明它一直解码不了（丢包 / 帧太大 / 解码器出错），
+/// 而 RTCP 里的丢包率可能并不高（NACK 补回来了、或者是解码器问题），只看丢包率的 ABR 降不下来
+pub const PLI_STORM_PER_TICK: u32 = 3;
+/// 连续这么多个间隔都频繁才降码率（偶尔一阵不算）
+pub const PLI_STORM_TICKS: u32 = 2;
+
 /// 采样间隔（host 每 2s 一次）
 pub const INTERVAL_MS: u64 = 2000;
 pub const LOSS_HIGH: f64 = 0.05;
@@ -77,6 +101,14 @@ impl AbrState {
 
     pub fn auto(&self) -> bool {
         self.bitrate < self.ceiling
+    }
+
+    /// 控制端频繁要关键帧时降一档（与丢包率高时同样的幅度），恢复仍走 step 的规则
+    pub fn pli_down(&self) -> (AbrState, bool) {
+        let mut next = *self;
+        next.bitrate = floor_of(next.ceiling).max(js_round(next.bitrate as f64 * DOWN_FACTOR) as u32);
+        next.good_since = None;
+        (next, next.bitrate != self.bitrate)
     }
 
     /// 纯函数版 abrStep：返回 (新状态, 码率是否变化, 动作)
@@ -176,6 +208,32 @@ mod tests {
         assert!(!top.auto());
         let (t2, ch, _) = top.step(Some(0.0), 30_000);
         assert!(!ch && t2.bitrate == 5_000_000);
+    }
+
+    #[test]
+    fn mobile_client_caps() {
+        assert_eq!(for_client(BALANCED, false), BALANCED);
+        let b = for_client(BALANCED, true);
+        assert_eq!((b.level, b.max_bitrate, b.max_fps, b.max_width), ("balanced", 3_000_000, 30, 1600));
+        let h = for_client(HD, true);
+        assert_eq!((h.max_bitrate, h.max_fps, h.max_width), (3_000_000, 30, 1600), "高清不限宽也要封顶");
+        assert_eq!(for_client(SMOOTH, true), SMOOTH, "流畅本来就在上限内");
+    }
+
+    #[test]
+    fn pli_storm_steps_down_to_floor() {
+        let mut s = AbrState::new(5_000_000);
+        s.good_since = Some(1);
+        let (n, changed) = s.pli_down();
+        assert!(changed);
+        assert_eq!(n.bitrate, 3_500_000);
+        assert_eq!(n.good_since, None);
+        let mut x = n;
+        for _ in 0..30 {
+            x = x.pli_down().0;
+        }
+        assert_eq!(x.bitrate, floor_of(5_000_000));
+        assert!(!x.pli_down().1, "到底了不再变");
     }
 
     #[test]

@@ -123,7 +123,13 @@ struct Session {
     env: Arc<dyn HostEnv>,
     displays: Vec<DisplayInfo>,
     current: DisplayInfo,
+    /// 当前档位（已按控制端类型封顶，见 abr::for_client）
     quality: Quality,
+    /// 控制端是手机（ctrl `client`）
+    mobile: bool,
+    /// 本采样间隔内收到的关键帧请求数 / 连续「频繁」的间隔数（abr::PLI_STORM_*）
+    pli_count: u32,
+    pli_hot: u32,
     abr: AbrState,
     abr_prev: Option<(u64, i64)>,
     capture_params: CaptureParams,
@@ -323,6 +329,9 @@ impl Session {
             displays,
             current,
             quality,
+            mobile: false,
+            pli_count: 0,
+            pli_hot: 0,
             abr: ab,
             abr_prev: None,
             capture_params: params,
@@ -642,6 +651,9 @@ impl Session {
         if !self.connected {
             return;
         }
+        if self.pli_storm_tick().await {
+            return;
+        }
         let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
         let mut sent = None;
         let mut lost = None;
@@ -681,6 +693,30 @@ impl Session {
             );
             self.send_abr(loss, rtt).await;
         }
+    }
+
+    /// 控制端连续频繁要关键帧（解码不了）：降一档码率，返回是否降了（降了本次就不再按丢包率调整）
+    async fn pli_storm_tick(&mut self) -> bool {
+        let n = std::mem::take(&mut self.pli_count);
+        if n < abr::PLI_STORM_PER_TICK {
+            self.pli_hot = 0;
+            return false;
+        }
+        self.pli_hot += 1;
+        if self.pli_hot < abr::PLI_STORM_TICKS {
+            return false;
+        }
+        self.pli_hot = 0;
+        let (next, changed) = self.abr.pli_down();
+        self.abr = next;
+        if !changed {
+            log::info!("[host] 控制端频繁请求关键帧（{n} 次/{}ms），码率已到下限 {}", abr::INTERVAL_MS, abr::format_bitrate(self.abr.bitrate));
+            return false;
+        }
+        self.apply_rate();
+        log::info!("[host] 控制端频繁请求关键帧（{n} 次/{}ms），降码率到 {}", abr::INTERVAL_MS, abr::format_bitrate(self.abr.bitrate));
+        self.send_abr(None, None).await;
+        true
     }
 
     // ------------------------------------------------------------ 显示器
@@ -752,7 +788,10 @@ impl Session {
 
     async fn on_dc_event(&mut self, ev: DcEvent) {
         match ev {
-            DcEvent::KeyframeRequest => self.video.request_idr_throttled(),
+            DcEvent::KeyframeRequest => {
+                self.pli_count = self.pli_count.saturating_add(1);
+                self.video.request_idr_throttled();
+            }
             DcEvent::Toast(m) => self.toast(&m).await,
             DcEvent::Cursor(c) => self.send_cursor(&c).await,
             DcEvent::Input(e) => {
@@ -934,8 +973,28 @@ impl Session {
                 };
                 self.switch_display(&id).await;
             }
+            "client" => {
+                // 手机控制端（新版控制端在 quality 之前发）：分辨率 / 码率封顶
+                if msg.get("mobile").and_then(|m| m.as_bool()) == Some(true) && !self.mobile {
+                    self.mobile = true;
+                    let q = abr::for_client(self.quality, true);
+                    log::info!("[host] 控制端是手机：上限 {}px {} {}fps", q.max_width, abr::format_bitrate(q.max_bitrate), q.max_fps);
+                    if q != self.quality {
+                        self.abr = AbrState::new(q.max_bitrate);
+                        self.apply_quality(q).await;
+                    }
+                }
+            }
+            "vdiag" => {
+                // 控制端的视频统计行（手机上的日志不好取，记在被控端这边）
+                if let Some(line) = msg.get("line").and_then(|l| l.as_str()) {
+                    let line: String = line.chars().filter(|c| !c.is_control()).take(400).collect();
+                    log::info!("[host] 控制端视频 {line}");
+                }
+            }
             "quality" => {
                 let Some(q) = msg.get("level").and_then(|l| l.as_str()).and_then(abr::quality) else { return };
+                let q = abr::for_client(q, self.mobile);
                 // 用户重新选档：从新档位上限开始自适应
                 let was_auto = self.abr.auto();
                 self.abr = AbrState::new(q.max_bitrate);
