@@ -11,6 +11,8 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+# 新版本提醒的 HTTPS GET（http.rs）；已经因 tokio-tungstenite 在依赖树里，不带默认的 aws-lc
+tokio-rustls = { version = "0.26", default-features = false }
 serde_json.workspace = true
 log.workspace = true
 

@@ -76,6 +76,10 @@ pub struct Config {
     pub server_url: String,
     pub launch_at_login: bool,
     pub default_quality: String,
+    /// 自动检查新版本（启动 15 秒后、之后每 12 小时，见 update.rs）
+    pub update_auto_check: bool,
+    /// 「跳过此版本」记下的版本号：自动检查不再提示这个版本
+    pub update_skip_version: String,
     pub devices: Vec<Device>,
 }
 
@@ -158,6 +162,8 @@ impl Default for Config {
             server_url: DEFAULT_SERVER.into(),
             launch_at_login: false,
             default_quality: "balanced".into(),
+            update_auto_check: true,
+            update_skip_version: String::new(),
             devices: vec![],
         }
     }
@@ -239,6 +245,14 @@ impl Config {
         if let Some(v) = s("defaultQuality").filter(|v| QUALITIES.contains(v)) {
             d.default_quality = v.into();
         }
+        if let Some(v) = b("updateAutoCheck") {
+            d.update_auto_check = v;
+        }
+        if let Some(v) =
+            s("updateSkipVersion").filter(|v| v.len() <= 32 && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c)))
+        {
+            d.update_skip_version = v.into();
+        }
         if let Some(list) = o.get("devices").and_then(|v| v.as_array()) {
             d.devices = list.iter().filter_map(sanitize_device).take(MAX_DEVICES).collect();
         }
@@ -260,6 +274,8 @@ impl Config {
         m.insert("serverUrl".into(), json!(self.server_url));
         m.insert("launchAtLogin".into(), json!(self.launch_at_login));
         m.insert("defaultQuality".into(), json!(self.default_quality));
+        m.insert("updateAutoCheck".into(), json!(self.update_auto_check));
+        m.insert("updateSkipVersion".into(), json!(self.update_skip_version));
         m.insert("devices".into(), Value::Array(self.devices.iter().map(|d| d.to_json()).collect()));
         Value::Object(m)
     }
@@ -624,6 +640,20 @@ mod tests {
         assert!(text.contains("\"lastConnectedAt\": 1733123456789"));
         assert!(text.find("\"deviceId\"").unwrap() < text.find("\"devices\"").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_settings_roundtrip() {
+        let d = Config::default();
+        assert!(d.update_auto_check, "自动检查默认开");
+        assert_eq!(d.update_skip_version, "");
+        let c = Config::from_json(&json!({"updateAutoCheck": false, "updateSkipVersion": "0.2.3"}));
+        assert!(!c.update_auto_check);
+        assert_eq!(c.update_skip_version, "0.2.3");
+        assert_eq!(Config::from_json(&c.to_json()), c);
+        let bad = Config::from_json(&json!({"updateAutoCheck": "no", "updateSkipVersion": "<script>"}));
+        assert!(bad.update_auto_check);
+        assert_eq!(bad.update_skip_version, "");
     }
 
     #[test]

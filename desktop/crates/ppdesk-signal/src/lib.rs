@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+pub mod http;
 pub mod net;
 
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);

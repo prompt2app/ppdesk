@@ -12,6 +12,7 @@ mod overlay;
 mod overlay_logic;
 mod platform;
 mod ui;
+mod update;
 
 use ppdesk_core::{filelog, AppInfo, Core, CoreConfig};
 use std::path::PathBuf;
@@ -78,6 +79,7 @@ fn main() {
         .manage(host::HostManager::default())
         .manage(native::NativeManager::default())
         .manage(overlay::OverlayMgr::default())
+        .manage(update::UpdateMgr::default())
         .invoke_handler(commands::handler())
         .on_page_load(ui::on_page_load)
         .on_window_event(ui::on_window_event)
@@ -91,6 +93,7 @@ fn main() {
             let tauri_ui = Arc::new(ui::TauriUi::new(handle.clone()));
             handle.manage(tauri_ui.clone());
             core_setup.start(tauri_ui);
+            update::start(&handle);
             e2e::start(handle.clone());
             Ok(())
         })

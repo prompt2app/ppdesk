@@ -99,6 +99,7 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
             true,
             &[
                 &PredefinedMenuItem::about(app, Some(&format!("关于{}", crate::brand::PRODUCT_NAME)), None)?,
+                &MenuItem::with_id(app, "check-update", "检查更新…", true, None::<&str>)?,
                 &sep()?,
                 &PredefinedMenuItem::hide(app, Some(&format!("隐藏{}", crate::brand::PRODUCT_NAME)))?,
                 &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
@@ -143,6 +144,7 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
     app.on_menu_event(|app, ev| match ev.id().as_ref() {
         "quit" | "tray-quit" => crate::quit_app(app),
         "show-main" | "tray-show" => show_main(app),
+        "check-update" => crate::update::check_from_menu(app),
         "tray-overlay" => app.state::<crate::overlay::OverlayMgr>().show(app),
         // 提示条右键菜单（overlay.rs context_menu）
         id if id.starts_with(crate::overlay_logic::MENU_PREFIX) => match crate::overlay_logic::MenuAction::parse(id) {

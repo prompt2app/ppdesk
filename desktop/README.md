@@ -14,7 +14,7 @@
 | `crates/ppdesk-host` | 被控端会话：webrtc-rs 建连、H.264 视频轨（限速发送、NACK 缓冲 4096）、ctrl/file/input 通道、光标同步（cur / cur-caps）、画质档位、丢包自适应码率、剪贴板轮询、文件接收；出错只结束本会话 |
 | `crates/ppdesk-rtc` | 被控端与原生控制端共用的 webrtc-rs 配置：SCTP 消息上限、DTLS 指纹核对 |
 | `crates/ppdesk-viewer` | 原生控制端（SPEC-RS §18，mac + Windows）：webrtc-rs answerer 收流、自写组帧（H.264 FU-A/STAP-A、VP8）+ 立即 NACK / PLI、libvpx 解 VP8、统计与延迟测量钩子；mac：VideoToolbox 解 H.264、Metal 画在透明 WKWebView 下面；Windows（`src/win`）：Media Foundation 解 H.264（有硬件时 DXVA）、D3D11 着色、组合交换链经 DirectComposition 画在透明 WebView2 下面；`tests/loopback.rs` 同进程 Rust 被控端 ↔ 原生控制端（含被控端出口丢包 5% / 20%，两个平台） |
-| `src-tauri` | Tauri 应用壳：窗口、托盘、菜单、对话框、`window.ppdesk` 桥接命令 |
+| `src-tauri` | Tauri 应用壳：窗口、托盘、菜单、对话框、`window.ppdesk` 桥接命令；`update.rs` 新版本提醒（启动 15 秒后、每 12 小时读 latest.json 的 `parts.rs`，主界面提示；mac 菜单「检查更新…」；解析在 `ppdesk-core/src/update.rs`，HTTPS GET 在 `ppdesk-signal/src/http.rs`，不带任何设备信息） |
 | `ui/` | 由 `scripts/sync-ui.mjs` 从 `src/renderer` 同步的界面（生成物，勿手改）；`ui/bridge/ppdesk-bridge.js` 是唯一手写的前端文件 |
 | `tests/interop-auth.mjs` | Electron 控制端 → Rust 被控端的认证互通测试（本地信令服务器 127.0.0.1:8877） |
 | `tests/electron-to-rs.mjs` | Electron 控制端 → Rust 被控端：画面、ping、端到端延迟、键鼠、剪贴板双向、24MB 文件、显示器切换、画质、资源占用、断开、弱网降码率（16 步） |
@@ -53,7 +53,7 @@ PPDESK_REQUIRE_VPX=1 npx tauri build --bundles dmg       # 打安装包（发版
 node tests/package-check.mjs --dmg target/release/bundle/dmg/*.dmg --launch   # 检查安装包
 ```
 
-环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）、`PPDESK_VIEWER=webview`（控制端不用原生播放，回到 WebView 播放）正式包也认；
+环境变量：`PPDESK_SERVER`、`PPDESK_USER_DATA`、`PPDESK_LOG`（如 `debug,webrtc=warn`）、`PPDESK_UPDATE_URL`（新版本信息地址，默认 `https://prompt2app.dev/apps/ppdesk/latest.json`，Rust 版读其中的 `parts.rs`；本地测试可指向 `python3 -m http.server` 提供的 JSON）、`PPDESK_VIEWER=webview`（控制端不用原生播放，回到 WebView 播放）正式包也认；
 `PPDESK_AUTO_ACCEPT`、`PPDESK_FAKE_SCREEN`（`1` 一块测试画面，`2` 再加一块 1920×1080）、`PPDESK_FAKE_INPUT`、
 `PPDESK_FAKE_LOSS`（发送端随机丢视频帧的百分比，测自适应码率）、`PPDESK_FAKE_PANIC`（`capture` / `encode` / `input` / `file`：
 本进程第一个会话里在对应线程故意出错一次）、`PPDESK_FAKE_SCREEN_MODE=cursor`（测试画面里画光标，cur-caps inFrame:true）、

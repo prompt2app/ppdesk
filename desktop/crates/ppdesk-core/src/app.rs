@@ -124,6 +124,7 @@ impl AppCore {
             "requireConfirm": d.require_confirm,
             "launchAtLogin": d.launch_at_login,
             "defaultQuality": d.default_quality,
+            "updateAutoCheck": d.update_auto_check,
             "activeSessions": self.sm.get_active_sessions(),
             "hostLockedUntil": self.sm.host_locked_until(),
             "version": self.info.version,
@@ -206,6 +207,9 @@ impl AppCore {
         if let Some(v) = p.get("defaultQuality") {
             let q = v.as_str().filter(|q| QUALITIES.contains(q)).ok_or_else(bad)?;
             patch.default_quality = q.into();
+        }
+        if let Some(v) = p.get("updateAutoCheck") {
+            patch.update_auto_check = v.as_bool().ok_or_else(bad)?;
         }
         let prev_url = self.sm.store.data.server_url.clone();
         let prev_name = self.sm.store.data.device_name.clone();

@@ -464,6 +464,12 @@
       checkPermissions: function () { return call('app_check_permissions'); },
       openPermissionSettings: function (k) { return call('app_open_permission_settings', { v: k }); },
       quit: function () { return call('app_quit'); },
+      // 新版本提醒（src-tauri/src/update.rs）：结果经 app:update 事件推送
+      getUpdate: function () { return call('app_get_update'); },
+      checkUpdate: function () { return call('app_check_update'); },
+      skipUpdate: function (version) { return call('app_skip_update', { v: version }); },
+      openUpdate: function (k) { return call('app_open_update', { v: k }); },
+      onUpdate: function (cb) { return subscribe('app:update', cb); },
     };
   } else if (kind === 'viewer') {
     var nativeShim = createNativeShim();

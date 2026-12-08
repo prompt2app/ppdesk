@@ -37,6 +37,7 @@
     more: F('<circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/>'),
     search: S('<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/>'),
     close: S('<path d="M6 6l12 12M18 6L6 18"/>'),
+    download: S('<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19.5h14"/>'),
     edit: S('<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>'),
     trash: S('<path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/><path d="M10 11v5.5M14 11v5.5"/>'),
     copy: S('<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 8.5V5.5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>'),
@@ -84,12 +85,14 @@
       requireConfirm: false,
       launchAtLogin: false,
       defaultQuality: 'balanced',
+      updateAutoCheck: true,
       activeSessions: qs.get('sessions') === '1' ? [
         { connId: 'mock-1', role: 'controller', peerId: '612408337', peerName: '财务部-王会计', startedAt: now - 754e3 },
         { connId: 'mock-2', role: 'host', peerId: '508113920', peerName: 'IT 支持-小李', startedAt: now - 95e3 }
       ] : [],
-      version: '0.1.7'
+      version: qs.get('edition') === 'rs' ? '0.2.2 Rust' : '0.1.7'
     };
+    const RS = qs.get('edition') === 'rs'; // ?edition=rs：按 Rust 版预览（应用名「PP远程 Rust」）
     let devices = qs.get('empty') === '1' ? [] : [
       { id: '612408337', name: 'DESKTOP-WANG', platform: 'win', remark: '财务部-王会计', favorite: true, lastConnectedAt: now - 2 * H, online: true },
       { id: '508113920', name: '李工的 MacBook Air', platform: 'mac', remark: '', favorite: true, lastConnectedAt: now - 26 * H, online: true },
@@ -98,6 +101,17 @@
       { id: '275019843', name: 'build-server', platform: 'linux', remark: '', favorite: false, lastConnectedAt: now - 20 * 24 * H, online: false }
     ];
     const listeners = new Set();
+    // 新版本提醒预览：?update=1 有新版本（?update=nodl 没有本平台的安装包），其它情况「检查更新」报已是最新
+    // （Rust 版的 current 是 Cargo 版本号，不带界面上的「 Rust」）
+    const updateListeners = new Set();
+    let skippedVersion = '';
+    const mockUpdate = qs.get('update') ? {
+      version: RS ? '0.2.3' : '0.1.12', current: RS ? '0.2.2' : state.version, date: '2026-12-10', hasDownload: qs.get('update') !== 'nodl',
+      // 示例文字（取自 0.2.2 / 0.1.11 的更新说明）
+      notes: RS ? ['丢包时控制端不再卡（耐心补包）', 'FlexFEC 纠错，随机丢包不压画质', '连接类型显示更准、手机控制更稳']
+        : ['跨网络有丢包时不再卡（快速滚动 4→29 帧/秒）', '画面纠错，清晰度能自动回升', '连接类型显示更准']
+    } : null;
+    const emitUpdate = (m) => updateListeners.forEach((cb) => cb(m));
     const snap = () => JSON.parse(JSON.stringify(state));
     const emit = () => { const s = snap(); listeners.forEach((cb) => cb(s)); };
     const wait = (ms) => new Promise((r) => setTimeout(r, ms || 60));
@@ -106,6 +120,7 @@
 
     return {
       platform,
+      appName: RS ? 'PP远程 Rust' : undefined,
       __mock: true,
       async getState() { await wait(20); return snap(); },
       onState(cb) { listeners.add(cb); return () => listeners.delete(cb); },
@@ -122,7 +137,7 @@
       },
       async setSettings(p) {
         await wait();
-        ['deviceName', 'refreshAfterSession', 'requireConfirm', 'serverUrl', 'launchAtLogin', 'defaultQuality'].forEach((k) => { if (p && k in p) state[k] = p[k]; });
+        ['deviceName', 'refreshAfterSession', 'requireConfirm', 'serverUrl', 'launchAtLogin', 'defaultQuality', 'updateAutoCheck'].forEach((k) => { if (p && k in p) state[k] = p[k]; });
         emit();
       },
       async connect(targetId) {
@@ -151,7 +166,17 @@
         await wait();
         if (kind === 'screen') screenPerm = 'granted';
         if (kind === 'accessibility') accessPerm = true;
-      }
+      },
+      async getUpdate() { await wait(20); return mockUpdate && mockUpdate.version !== skippedVersion ? Object.assign({}, mockUpdate) : null; },
+      async checkUpdate() {
+        await wait(500);
+        const res = mockUpdate ? { status: 'available', info: Object.assign({}, mockUpdate) } : { status: 'latest', info: null };
+        emitUpdate(Object.assign({ manual: true, current: state.version }, res));
+        return Object.assign({ current: state.version }, res);
+      },
+      async skipUpdate(v) { await wait(); skippedVersion = String(v); },
+      async openUpdate(kind) { await wait(); console.log('[mock] openUpdate', kind); },
+      onUpdate(cb) { updateListeners.add(cb); return () => updateListeners.delete(cb); }
     };
   }
 
@@ -215,6 +240,7 @@
     const layer = $('#toast-layer');
     while (layer.children.length > 3) layer.removeChild(layer.firstChild);
     setTimeout(() => { t.classList.add('leave'); setTimeout(() => t.remove(), 220); }, type === 'err' ? 3200 : 2200);
+    return t;
   }
 
   /* ======================= 弹出层 ======================= */
@@ -967,10 +993,11 @@
     const menu = buildMenu([
       { icon: 'settings', text: '设置', onClick: settingsDialog },
       { icon: 'info', text: '关于PP远程', onClick: aboutDialog },
+      typeof api.checkUpdate === 'function' ? { icon: 'download', text: '检查更新', onClick: checkUpdateAction } : null,
       { icon: 'shield', text: '检查权限', onClick: permissionCheckAction },
       { sep: true },
       { icon: 'power', text: '退出', danger: true, onClick: quitApp }
-    ]);
+    ].filter(Boolean));
     menu.style.width = '200px';
     openPopover(anchor, menu, { align: 'right' });
   }
@@ -998,6 +1025,77 @@
     });
   }
 
+  /* ======================= 新版本提醒 ======================= */
+  // 主进程（Electron：src/main/update.js；Rust 版：ppdesk-core update.rs）定时读取官网 latest.json，
+  // 有新版本时推送 {status:'available', info}；手动「检查更新」的结果（已是最新 / 失败）也经 onUpdate 推送。
+  // info = {version, current, date, notes: [最多 3 条], hasDownload}；链接由主进程打开，界面不接触地址
+  const UPDATE_APP_NAME = (api && api.appName) || 'PP远程';
+  let updateInfo = null;
+  let updateDismissed = ''; // 点了 × 的版本：本次运行不再显示（手动检查会重新显示）
+  let updateChecking = false;
+
+  function renderUpdate() {
+    const box = $('#update-banner');
+    if (!box) return;
+    const show = !!(updateInfo && updateInfo.version && updateInfo.version !== updateDismissed);
+    box.classList.toggle('hidden', !show);
+    if (!show) { box.innerHTML = ''; return; }
+    const notes = (Array.isArray(updateInfo.notes) ? updateInfo.notes : []).slice(0, 3);
+    box.innerHTML =
+      '<span class="update-banner-icon">' + ic('download') + '</span>' +
+      '<div class="update-banner-body">' +
+        '<div class="update-banner-title"><strong>' + esc(UPDATE_APP_NAME) + ' v' + esc(updateInfo.version) + ' 已发布</strong>' +
+        (updateInfo.current ? '<span class="update-banner-cur">当前 v' + esc(updateInfo.current) + '</span>' : '') + '</div>' +
+        (notes.length ? '<ul class="update-banner-notes">' + notes.map((n) => '<li>' + esc(n) + '</li>').join('') + '</ul>' : '') +
+        '<div class="update-banner-actions">' +
+          '<button class="btn btn-small btn-primary" type="button" data-update="download"' + (updateInfo.hasDownload ? '' : ' title="打开下载页"') + '>下载更新</button>' +
+          '<button class="btn btn-small" type="button" data-update="page">更新内容</button>' +
+          '<button class="link-btn" type="button" data-update="skip">跳过此版本</button>' +
+        '</div>' +
+      '</div>' +
+      '<button class="icon-btn update-banner-x" type="button" data-update="close" title="暂时关闭">' + ic('close') + '</button>';
+  }
+
+  function onUpdateMsg(m) {
+    if (!m) return;
+    if (m.status === 'available' && m.info) {
+      updateInfo = m.info;
+      if (m.manual) { updateDismissed = ''; $('#content').scrollTop = 0; }
+      renderUpdate();
+    } else if (m.manual && m.status === 'latest') {
+      updateInfo = null;
+      renderUpdate();
+      toast('已是最新版本' + (m.current ? '（v' + m.current + '）' : ''));
+    } else if (m.manual && m.status === 'error') {
+      toast('检查更新失败，请检查网络后再试', 'err');
+    }
+  }
+
+  async function checkUpdateAction() {
+    if (updateChecking) return;
+    updateChecking = true;
+    const pending = toast('正在检查更新…', 'info');
+    // 结果经 onUpdate 推送（菜单栏「检查更新…」也走同一条路）
+    try { await api.checkUpdate(); } catch (e) { console.error(e); toast('检查更新失败，请检查网络后再试', 'err'); }
+    finally { updateChecking = false; pending.remove(); }
+  }
+
+  async function onUpdateAction(act) {
+    const info = updateInfo;
+    if (!info) return;
+    if (act === 'download' || act === 'page') {
+      safe(api.openUpdate(act), '无法打开浏览器，请稍后再试');
+    } else if (act === 'skip') {
+      if (await safe(api.skipUpdate(info.version)) === FAIL) return;
+      updateInfo = null;
+      renderUpdate();
+      toast('已跳过 v' + info.version + '，有更新的版本时会再提醒', 'info');
+    } else if (act === 'close') {
+      updateDismissed = info.version;
+      renderUpdate();
+    }
+  }
+
   /* ======================= 设置 / 关于 ======================= */
   function aboutHtml(center) {
     const v = (state && state.version) || '0.0.0';
@@ -1020,6 +1118,8 @@
       ['smooth', 'balanced', 'hd'].map((q) => '<button type="button" data-q="' + q + '">' + QUALITY_LABEL[q] + '</button>').join('') + '</div></div>' +
       '<div class="form-row form-inline"><div><span class="form-label">开机自动启动</span><div class="form-help" style="margin-top:0">登录系统后在后台运行，随时可被协助</div></div>' +
       '<span class="switch"><input type="checkbox" id="st-login"><span class="slider"></span></span></div>' +
+      '<div class="form-row form-inline"><div><span class="form-label">自动检查更新</span><div class="form-help" style="margin-top:0">启动后和每隔 12 小时看一下官网有没有新版本，有就在主界面提醒（只读取版本号，不上传任何信息）。菜单里的「检查更新」随时可用</div></div>' +
+      '<span class="switch"><input type="checkbox" id="st-update"><span class="slider"></span></span></div>' +
       '<div class="form-error" id="st-err"></div>' +
       '<div class="form-row"><span class="form-label">关于</span>' + aboutHtml(false) + '</div>' +
       '</div>');
@@ -1032,6 +1132,7 @@
       $('#st-server', body).nextElementSibling.textContent = '当前为 ws:// 明文连接（非本机/局域网地址），建议服务器配置 TLS 后改用 wss://';
     }
     $('#st-login', body).checked = !!s.launchAtLogin;
+    $('#st-update', body).checked = s.updateAutoCheck !== false;
     const seg = $('#st-quality', body);
     const drawSeg = () => $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.q === quality));
     drawSeg();
@@ -1044,6 +1145,7 @@
           const name = $('#st-name', body).value.trim();
           const server = $('#st-server', body).value.trim();
           const login = $('#st-login', body).checked;
+          const updateAutoCheck = $('#st-update', body).checked;
           if (!name) { err.textContent = '设备名称不能为空'; $('#st-name', body).classList.add('invalid'); return false; }
           if (!/^wss?:\/\/[^\s/]+/i.test(server)) { err.textContent = '服务器地址需以 ws:// 或 wss:// 开头'; $('#st-server', body).classList.add('invalid'); return false; }
           const partial = {};
@@ -1051,6 +1153,7 @@
           if (server !== s.serverUrl) partial.serverUrl = server;
           if (login !== !!s.launchAtLogin) partial.launchAtLogin = login;
           if (quality !== s.defaultQuality) partial.defaultQuality = quality;
+          if (updateAutoCheck !== (s.updateAutoCheck !== false)) partial.updateAutoCheck = updateAutoCheck;
           if (Object.keys(partial).length && await safe(api.setSettings(partial)) === FAIL) return false;
           toast('设置已保存');
           return true;
@@ -1100,6 +1203,10 @@
     $('#btn-notice').addEventListener('click', (e) => noticePanel(e.currentTarget));
     $('#btn-account').addEventListener('click', (e) => accountPanel(e.currentTarget));
     $('#btn-menu').addEventListener('click', (e) => mainMenu(e.currentTarget));
+    $('#update-banner').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-update]');
+      if (b) onUpdateAction(b.dataset.update);
+    });
 
     window.addEventListener('focus', () => {
       const platform = (state && state.platform) || api.platform;
@@ -1115,6 +1222,11 @@
     renderBadges();
     if (typeof api.onState === 'function') api.onState(onState);
     try { onState(await api.getState()); } catch (e) { console.error(e); toast('无法读取应用状态', 'err'); }
+    if (typeof api.onUpdate === 'function') api.onUpdate(onUpdateMsg);
+    if (typeof api.getUpdate === 'function') {
+      // 界面打开前（如开机自启隐藏启动）已经查到的新版本
+      try { const u = await api.getUpdate(); if (u && !updateInfo) { updateInfo = u; renderUpdate(); } } catch (e) { console.error(e); }
+    }
     await Promise.all([loadDevices(), checkPerms()]);
     // 定时刷新设备在线状态（主进程 getDevices 时会发 presence）和相对时间
     setInterval(() => { if (page === 'all' || page === 'fav' || page === 'assist') loadDevices(); }, 30e3);

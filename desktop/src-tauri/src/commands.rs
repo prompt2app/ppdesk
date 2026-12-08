@@ -215,6 +215,50 @@ fn app_open_permission_settings(w: WebviewWindow, v: Option<Value>) -> R<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- 新版本提醒（update.rs）
+
+#[tauri::command]
+fn app_get_update(w: WebviewWindow, mgr: State<crate::update::UpdateMgr>) -> R {
+    need(&w, Role::App)?;
+    Ok(mgr.shown_json())
+}
+
+/// 手动检查：结果同时经 app:update 推送（界面按推送显示）
+#[tauri::command]
+async fn app_check_update(w: WebviewWindow, app: AppHandle) -> R {
+    need(&w, Role::App)?;
+    Ok(crate::update::check(&app, true).await)
+}
+
+#[tauri::command]
+fn app_skip_update(w: WebviewWindow, core: State<Core>, mgr: State<crate::update::UpdateMgr>, v: Option<Value>) -> R<()> {
+    need(&w, Role::App)?;
+    let v = arg(v);
+    let ver = v.as_str().filter(|s| s.len() <= 32 && ppdesk_core::update::parse_version(s).is_some()).ok_or("版本号无效")?;
+    core.with(|a| {
+        a.sm.store.data.update_skip_version = ver.to_string();
+        a.sm.store.save();
+    });
+    mgr.skipped(ver);
+    log::info!("[update] 跳过版本 {ver}");
+    Ok(())
+}
+
+/// 打开下载 / 介绍页：地址取检查结果（已按白名单校验），不接受页面传来的链接
+#[tauri::command]
+fn app_open_update(w: WebviewWindow, mgr: State<crate::update::UpdateMgr>, v: Option<Value>) -> R<()> {
+    need(&w, Role::App)?;
+    let download = match arg(v).as_str() {
+        Some("download") => true,
+        Some("page") => false,
+        _ => return Err("参数错误".into()),
+    };
+    let url = mgr.open_url(download);
+    log::info!("[update] 打开{} {url}", if download { "下载" } else { "更新内容" });
+    platform::open_url(&url);
+    Ok(())
+}
+
 #[tauri::command]
 fn app_quit(w: WebviewWindow, app: AppHandle) -> R<()> {
     need(&w, Role::App)?;
@@ -493,6 +537,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         app_check_permissions,
         app_open_permission_settings,
         app_quit,
+        app_get_update,
+        app_check_update,
+        app_skip_update,
+        app_open_update,
         viewer_get_session,
         session_subscribe,
         session_send_signal,
