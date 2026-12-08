@@ -14,6 +14,7 @@ const {
   desktopCapturer,
   safeStorage,
   dialog,
+  net,
 } = require('electron');
 
 // ---------- userData 覆盖与单实例锁（必须在 ready 之前） ----------
@@ -72,6 +73,7 @@ const { contextMenuItems, menuGate } = require('./overlay-logic');
 const overlayMenuGate = menuGate();
 const resolution = require('./resolution');
 const { createProvider: createResolutionProvider } = require('./resolution-providers');
+const update = require('./update');
 
 const PLATFORM = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
 const IS_MAC = process.platform === 'darwin';
@@ -171,6 +173,8 @@ let tray = null;
 let quitting = false;
 let resMgr = null;          // 被控端分辨率（修改 / 会话结束恢复）
 let resQuitDone = false;    // 退出前已等分辨率恢复完
+let updater = null;         // 新版本提醒（update.js）
+let updateShown = null;     // 要在主界面提示的新版本（update.evaluate 的结果；跳过 / 已是最新时为 null）
 
 // ---------- 状态 ----------
 function effectiveServerUrl() {
@@ -219,6 +223,7 @@ function buildState() {
     launchAtLogin: store.get('launchAtLogin'),
     defaultQuality: store.get('defaultQuality'),
     overlayShow: store.get('overlayShow') !== false,
+    updateAutoCheck: store.get('updateAutoCheck') !== false,
     overlayHidden: sm ? sm.isOverlayHidden() : false,
     activeSessions: sm ? sm.getActiveSessions() : [],
     hostLockedUntil: sm && sm.getHostLock() ? sm.getHostLock().until : 0,
@@ -304,6 +309,7 @@ function setupMenu() {
       label: 'PP远程',
       submenu: [
         { role: 'about', label: '关于PP远程' },
+        { label: '检查更新…', click: () => checkUpdateFromMenu() },
         { type: 'separator' },
         { role: 'hide', label: '隐藏PP远程' },
         { role: 'hideOthers', label: '隐藏其他' },
@@ -335,6 +341,54 @@ function setupMenu() {
     },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+// ---------- 新版本提醒（update.js） ----------
+// 界面只有中文，更新要点也取中文
+const UI_LANG = 'zh';
+
+function updatePlatformKey() {
+  // mac 上用 Rosetta 跑 x64 版时也给 arm64 的安装包
+  const arch = IS_MAC && app.runningUnderARM64Translation ? 'arm64' : process.arch;
+  return update.platformKey(process.platform, arch);
+}
+
+function setupUpdater() {
+  const url = (process.env.PPDESK_UPDATE_URL || '').trim() || update.DEFAULT_URL;
+  if (url !== update.DEFAULT_URL) log('[update] 版本信息地址由环境变量 PPDESK_UPDATE_URL 指定：', url);
+  updater = update.createUpdateChecker({
+    url,
+    current: app.getVersion(),
+    edition: 'main',
+    lang: UI_LANG,
+    platformKey: updatePlatformKey(),
+    // Chromium 网络栈：和界面一样走系统代理；credentials: 'omit' 不带 Cookie
+    fetchJson: (u) => update.fetchJsonWith(net.fetch.bind(net), u),
+    getAutoCheck: () => store.get('updateAutoCheck') !== false,
+    getSkipVersion: () => store.get('updateSkipVersion') || '',
+    log: (...a) => log(...a),
+    onResult: (res) => {
+      if (res.status === 'available') updateShown = res.info;
+      else if (res.status === 'latest' || res.status === 'skipped') updateShown = null;
+      // 自动检查失败不打扰；手动检查的结果（含失败）都告诉界面
+      if (res.status !== 'available' && !res.manual) return;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('app:update', {
+          status: res.status,
+          manual: !!res.manual,
+          current: app.getVersion(),
+          info: update.forRenderer(res.info),
+        });
+      }
+    },
+  });
+  updater.start();
+}
+
+/** mac 应用菜单「检查更新…」：打开主窗口，结果在主界面显示（有新版本 → 提示卡片；已是最新 → 提示） */
+function checkUpdateFromMenu() {
+  showMain();
+  if (updater) updater.check(true);
 }
 
 // ---------- 开机启动 ----------
@@ -581,6 +635,10 @@ function registerIpc() {
       assert(QUALITIES.includes(partial.defaultQuality));
       patch.defaultQuality = partial.defaultQuality;
     }
+    if (partial.updateAutoCheck !== undefined) {
+      assert(isBool(partial.updateAutoCheck));
+      patch.updateAutoCheck = partial.updateAutoCheck;
+    }
     if (partial.overlayShow !== undefined) {
       assert(isBool(partial.overlayShow));
       patch.overlayShow = partial.overlayShow;
@@ -654,6 +712,30 @@ function registerIpc() {
     // 只放行已知站点（目前只有「关于」里的源码仓库），且不带账号密码，避免渲染进程被注入时借此打开任意链接
     assert(EXTERNAL_HOSTS.has(u.hostname) && !u.username && !u.password && !u.port, '不允许打开这个链接');
     await shell.openExternal(u.toString());
+  });
+
+  // ----- 新版本提醒 -----
+  handle('app:getUpdate', ['app'], () => update.forRenderer(updateShown));
+
+  handle('app:checkUpdate', ['app'], async () => {
+    const res = await updater.check(true);
+    return { status: res.status, current: app.getVersion(), info: update.forRenderer(res.info) };
+  });
+
+  handle('app:skipUpdate', ['app'], (r, e, version) => {
+    assert(isStr(version, 32) && update.parseVersion(version), '版本号无效');
+    store.set({ updateSkipVersion: version });
+    if (updateShown && updateShown.version === version) updateShown = null;
+    log('[update] 跳过版本', version);
+  });
+
+  // 打开下载 / 介绍页：链接取主进程保存的检查结果（已按白名单校验），不接受界面传来的地址
+  handle('app:openUpdate', ['app'], async (r, e, kind) => {
+    assert(kind === 'download' || kind === 'page');
+    const info = updater && updater.latest();
+    const url = !info ? update.DEFAULT_PAGE : kind === 'download' ? info.downloadUrl || info.pageUrl : info.pageUrl;
+    log('[update] 打开', kind === 'download' ? '下载' : '更新内容', url);
+    await shell.openExternal(url);
   });
 
   handle('app:checkPermissions', ['app'], () => checkPermissions());
@@ -949,6 +1031,7 @@ app.on('before-quit', (e) => {
 });
 
 app.on('will-quit', () => {
+  if (updater) updater.stop();
   if (sm) sm.destroy();
   if (signaling) signaling.stop();
   if (tray) tray.destroy();
@@ -1067,4 +1150,5 @@ app.whenReady().then(() => {
   }
 
   signaling.start();
+  setupUpdater();
 });

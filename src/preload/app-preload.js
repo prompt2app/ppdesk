@@ -29,4 +29,15 @@ contextBridge.exposeInMainWorld('ppdesk', {
   checkPermissions: () => ipcRenderer.invoke('app:checkPermissions'),
   openPermissionSettings: (kind) => ipcRenderer.invoke('app:openPermissionSettings', kind),
   quit: () => ipcRenderer.invoke('app:quit'),
+  // 新版本提醒（见 src/main/update.js）
+  getUpdate: () => ipcRenderer.invoke('app:getUpdate'),
+  checkUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+  skipUpdate: (version) => ipcRenderer.invoke('app:skipUpdate', version),
+  openUpdate: (kind) => ipcRenderer.invoke('app:openUpdate', kind),
+  onUpdate: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_e, msg) => cb(msg);
+    ipcRenderer.on('app:update', listener);
+    return () => ipcRenderer.removeListener('app:update', listener);
+  },
 });

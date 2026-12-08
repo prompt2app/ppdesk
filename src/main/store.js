@@ -35,6 +35,8 @@ function defaults() {
     defaultQuality: 'balanced',
     overlayShow: true, // 被远程控制时显示顶部提示条（关掉后会话开始时仍完整显示 3 秒）
     overlayPos: null, // 用户拖动后的提示条位置（overlay-logic.js toSaved），换了显示器就不用
+    updateAutoCheck: true, // 自动检查新版本（启动 15 秒后、之后每 12 小时，见 update.js）
+    updateSkipVersion: '', // 「跳过此版本」记下的版本号：自动检查不再提示这个版本
     devices: [],
   };
 }
@@ -83,6 +85,8 @@ class Store {
       if (QUALITIES.includes(raw.defaultQuality)) d.defaultQuality = raw.defaultQuality;
       if (typeof raw.overlayShow === 'boolean') d.overlayShow = raw.overlayShow;
       d.overlayPos = sanitizeOverlayPos(raw.overlayPos);
+      if (typeof raw.updateAutoCheck === 'boolean') d.updateAutoCheck = raw.updateAutoCheck;
+      if (typeof raw.updateSkipVersion === 'string' && /^[0-9A-Za-z.+-]{0,32}$/.test(raw.updateSkipVersion)) d.updateSkipVersion = raw.updateSkipVersion;
       if (Array.isArray(raw.devices)) d.devices = raw.devices.map(sanitizeDevice).filter(Boolean).slice(0, MAX_DEVICES);
     }
     this.data = d;

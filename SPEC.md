@@ -56,6 +56,7 @@ ppdesk/
 | `PPDESK_AUTO_ACCEPT=1` | 测试用：requireConfirm 时自动同意 |
 | `PPDESK_SHOW_HOST=1` | host 窗口可见（调试） |
 | `PPDESK_DOWNLOAD_DIR` | 覆盖接收文件的保存目录（默认系统「下载」目录），e2e 测试用 |
+| `PPDESK_UPDATE_URL` | 新版本信息地址，默认 `https://prompt2app.dev/apps/ppdesk/latest.json`（见第 7 节 `update.js`）；安装包里也有效 |
 
 `PPDESK_FAKE_SCREEN`、`PPDESK_FAKE_SCREEN_MODE`、`PPDESK_FAKE_RESOLUTION`、`PPDESK_FAKE_INPUT`、`PPDESK_AUTO_ACCEPT`、`PPDESK_SHOW_HOST`、`PPDESK_DOWNLOAD_DIR` 只在开发构建（`app.isPackaged === false`）生效，正式安装包里忽略。`PPDESK_SERVER` 生效时界面会标明「由环境变量锁定」。
 
@@ -198,12 +199,19 @@ window.ppdesk = {
   checkPermissions(): Promise<{screen:'granted'|'denied'|'not-determined'|'restricted'|'unknown', accessibility: boolean}>, // mac 有意义，win 返回 granted/true
   openPermissionSettings(kind: 'screen'|'accessibility'): Promise<void>,
   quit(): Promise<void>,                       // 集成阶段补充：菜单「退出」真正退出应用（关闭窗口只隐藏到托盘）
+  // 新版本提醒（update.js）。UpdateInfo = {version, current, date, notes: string[]（最多 3 条，界面语言，没有就中文）, hasDownload}
+  getUpdate(): Promise<UpdateInfo|null>,       // 已查到、未跳过的新版本
+  checkUpdate(): Promise<{status:'available'|'latest'|'skipped'|'error', current, info: UpdateInfo|null}>, // 手动检查（结果同时经 onUpdate 推送）
+  skipUpdate(version): Promise<void>,          // 「跳过此版本」：自动检查不再提示这个版本
+  openUpdate('download'|'page'): Promise<void>, // 打开本平台安装包（没有则介绍页）/ 介绍页；链接由主进程按检查结果给，界面不传地址
+  onUpdate(cb: ({status, manual, current, info}) => void): () => void, // 自动检查只推 available；手动检查（含 mac 菜单「检查更新…」）推全部结果
 }
 AppState = {
   deviceId: string|null, deviceName, platform, online: boolean, serverUrl,
   allowRemote: boolean, verifyMode, tempCode: string, hasFixedPassword: boolean,
   refreshAfterSession: boolean, requireConfirm: boolean, launchAtLogin: boolean, defaultQuality,
   overlayShow: boolean,      // 被远程控制时显示顶部提示条（设置项，默认 true）
+  updateAutoCheck: boolean,  // 自动检查新版本（设置项，默认 true；setSettings 也接受 updateAutoCheck）
   overlayHidden: boolean,    // 本次远控的提示条当前被隐藏（点了「隐藏」或设置关闭）
   activeSessions: [{connId, role:'host'|'controller', peerId, peerName, startedAt}],
   version: string,
@@ -272,6 +280,7 @@ window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(conn
 
 ## 7. 主进程职责
 - `store.js`：JSON 文件存 `<userData>/config.json`（原子写：写 tmp 再 rename）。字段：deviceId, deviceKey, deviceName(默认 os.hostname()), allowRemote(默认 false，和截图一致), verifyMode('temp'), tempCode, fixedPassword（用 `safeStorage` 加密后 base64；不可用时明文并记日志）, refreshAfterSession(true), requireConfirm(false), serverUrl, launchAtLogin(false), defaultQuality('balanced'), overlayShow(true), overlayPos(null，见第 6 节 overlay), devices[]。
+- `update.js`：新版本提醒。启动 15 秒后、之后每 12 小时（`updateAutoCheck` 关闭时跳过）用 `net.fetch` 普通 GET `latest.json`（不带 Cookie、查询参数、设备信息），按数字逐段比较版本号；Electron 版读顶层 `version` / `downloads`，Rust 版读 `parts.rs`；`downloads` 键为 `mac-arm64` / `mac-x64` / `win-x64`。下载 / 介绍页链接只放行 https 的 prompt2app.dev、github.com、gitee.com（及子域名）。失败只记日志；配置字段 `updateAutoCheck`(true)、`updateSkipVersion`('')。
 - 临时码：8 位，字符集 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`，`crypto.randomInt`。
 - `signaling.js`：自动重连（指数退避 1s→30s），25s 发一次 ping，状态变化推送 AppState。
 - `session-manager.js`：会话表、挑战 nonce、失败计数与锁定、requireConfirm 对话框、创建/销毁 viewer/host/overlay 窗口、把 signal 路由到正确窗口、会话结束刷新临时码。被控端最多同时 3 个会话。
