@@ -89,7 +89,7 @@ Windows 原生控制端的排障变量（正式包也认）：`PPDESK_WIN_SURFAC
 名字集中在 `src-tauri/src/brand.rs`，单测核对它与 `tauri.conf.json` 一致、与根目录 `package.json` 的 Electron 配置都不同。
 不注册 URL scheme、不建计划任务。mac 的屏幕录制 / 辅助功能按新 Bundle ID 单独授权；ad-hoc 签名下每次更新可能要重新勾选。
 
-- 版本号取 `tauri.conf.json` 的 `version`（与 Cargo 工作区一致），界面与信令里显示为 `0.2.2 Rust`；
+- 版本号取 `tauri.conf.json` 的 `version`（与 Cargo 工作区一致），界面与信令里显示为 `0.2.3 Rust`；
 - **tag 用 `rs-v<版本>`（例如 `rs-v0.2.1`），不能用 `v*`**（会触发 Electron 版的 `release.yml`）；
 - `.github/workflows/release-rs.yml`：rs-v* tag → 打 mac arm64 / x64 dmg、Windows x64 NSIS（内嵌 WebView2 引导器），文件名
   `PPDeskRS-<版本>-{mac-arm64,mac-x64}.dmg`、`PPDeskRS-<版本>-win-x64-setup.exe`（0.2.0 带 `-preview`），各附 `.sha256`，
