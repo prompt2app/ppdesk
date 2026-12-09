@@ -1,4 +1,9 @@
-name: 打包发布
+# 打包发布（CI 只出 Windows 包）
+#
+# Mac 包不在 CI 里构建：Developer ID 证书和公证密钥不放进 CI。Mac 包在本机用 Developer ID
+# 签名、hardened runtime、公证并装订后，用 gh release upload --clobber 上传进同一个 Release。
+# 测试改在 ubuntu-latest 上跑（macOS 打包机经常排队很久）；测试里没有 mac 专属调用。
+# 注意：Release 会在 Windows 包上传后直接发布，Mac 包要紧接着补上，否则 Release 里暂时没有 Mac 版。
 
 on:
   push:
@@ -7,7 +12,7 @@ on:
 
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,8 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            script: dist:mac
+          # Mac 包不在这里构建，见文件顶部说明
           - os: windows-latest
             script: dist:win
     runs-on: ${{ matrix.os }}
