@@ -10,9 +10,10 @@ use crate::decode::{ColorInfo, DecodedFrame, Planes};
 use crate::present::{Geometry, PresentDone, Presenter};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2::Message;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSView, NSWindowOrderingMode};
-use objc2_core_foundation::{CFRetained, CGSize};
+use objc2_app_kit::{NSView, NSWindowOrderingMode};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_video::{CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture};
 use objc2_foundation::{ns_string, NSNumber, NSObjectNSKeyValueCoding, NSString};
 use objc2_metal::*;
@@ -60,6 +61,9 @@ pub fn color_matrix(c: ColorInfo) -> [[f32; 4]; 4] {
 pub struct VideoSurface {
     layer: Retained<CAMetalLayer>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    /// 画面视图和它要对齐的 WKWebView（只在主线程访问，见 [`VideoSurface::sync_frame`]）
+    view: Retained<NSView>,
+    web: Retained<NSView>,
 }
 
 // SAFETY: CAMetalLayer 的 nextDrawable / drawableSize 可在任意线程调用（Apple 文档允许在渲染线程使用）；MTLDevice 线程安全。
@@ -94,11 +98,15 @@ impl VideoSurface {
         if std::env::var("PPDESK_VSYNC").map(|v| v == "0").unwrap_or(false) {
             layer.setDisplaySyncEnabled(false);
         }
-        let view = NSView::initWithFrame(NSView::alloc(mtm), sup.bounds());
+        // 画面视图必须与 WKWebView 的 frame 完全重合：可绘制区域按页面视口（innerWidth × innerHeight）定尺寸，
+        // 视图比 WebView 大时 CAMetalLayer 会把画面拉伸铺满。普通标题栏的窗口里 WKWebView 就是 contentView，
+        // 父视图是整个窗口框架（含标题栏），用父视图 bounds 会让画面竖向拉伸一个标题栏的高度、
+        // 与页面换算鼠标坐标用的位置对不上（0.2.3 及以前：越靠上点得越偏，拖动按不中）。
+        let view = NSView::initWithFrame(NSView::alloc(mtm), web.frame());
         // 先设 layer 再 wantsLayer：layer-hosting 视图，层由我们管理
         view.setLayer(Some(&layer));
         view.setWantsLayer(true);
-        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        view.setAutoresizingMask(web.autoresizingMask());
         if let Some(w) = web.window() {
             layer.setContentsScale(w.backingScaleFactor());
         }
@@ -107,12 +115,63 @@ impl VideoSurface {
         let no = NSNumber::new_bool(false);
         // SAFETY: drawsBackground 是 WKWebView 支持的 KVC 键
         unsafe { web.setValue_forKey(Some(&no), ns_string!("drawsBackground")) };
-        Ok(VideoSurface { layer, device })
+        Ok(VideoSurface { layer, device, view, web: web.retain() })
+    }
+
+    /// 让画面视图与页面视口重合。主线程调用；`vw` / `vh` 是页面报告的视口大小（CSS 像素 = 点）。
+    ///
+    /// 普通标题栏的窗口里 WKWebView 铺满整个窗口（含标题栏下面），页面视口只是它下面的一块：
+    /// 顶部留出标题栏高度的内边距（实测 WebView 800pt、视口 768pt）。可绘制区域按视口定尺寸，
+    /// 画面视图如果按 WebView 的 frame 摆，CAMetalLayer 会把画面竖向拉伸「WebView 高 / 视口高」倍、
+    /// 与页面换算鼠标坐标用的位置对不上（0.2.3 及以前：越靠上点得越偏、拖动按不中）。
+    pub fn sync_frame(&self, vw: f64, vh: f64) {
+        let target = viewport_frame(self.web.frame(), vw, vh, self.superview_flipped());
+        if self.view.frame() != target {
+            log::info!("[viewer] 画面视图对齐页面视口：WebView {:?} → 视口 {:?}", self.web.frame().size, target);
+            self.view.setFrame(target);
+        }
+    }
+
+    fn superview_flipped(&self) -> bool {
+        // SAFETY: 主线程读取父视图
+        unsafe { self.web.superview() }.map(|s| s.isFlipped()).unwrap_or(false)
     }
 
     /// 窗口缩放比例变化（在多个显示器之间拖动）：主线程调用
     pub fn set_scale(&self, scale: f64) {
         self.layer.setContentsScale(scale);
+    }
+}
+
+/// 页面视口在父视图坐标系里的位置：与 WebView 左边、底边对齐（视口贴着 WebView 底部，顶部是标题栏内边距），宽高为视口大小。
+/// `flipped`：父视图坐标原点在左上（否则在左下）。视口比 WebView 大（不应出现）时按 WebView 的 frame。
+pub fn viewport_frame(web: CGRect, vw: f64, vh: f64, flipped: bool) -> CGRect {
+    if !(vw.is_finite() && vh.is_finite()) || vw < 1.0 || vh < 1.0 || vw > web.size.width + 0.5 || vh > web.size.height + 0.5 {
+        return web;
+    }
+    let top_inset = web.size.height - vh;
+    let y = if flipped { web.origin.y + top_inset } else { web.origin.y };
+    CGRect { origin: CGPoint { x: web.origin.x, y }, size: CGSize { width: vw, height: vh } }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    fn r(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } }
+    }
+
+    #[test]
+    fn viewport_below_title_bar() {
+        // 实测：WebView 1280×800，视口 1280×768（标题栏 32pt）
+        assert_eq!(viewport_frame(r(0.0, 0.0, 1280.0, 800.0), 1280.0, 768.0, false), r(0.0, 0.0, 1280.0, 768.0));
+        assert_eq!(viewport_frame(r(0.0, 0.0, 1280.0, 800.0), 1280.0, 768.0, true), r(0.0, 32.0, 1280.0, 768.0));
+        // 视口与 WebView 一样大（全屏 / 无内边距）：不变
+        assert_eq!(viewport_frame(r(0.0, 0.0, 1440.0, 900.0), 1440.0, 900.0, true), r(0.0, 0.0, 1440.0, 900.0));
+        // 异常输入：按 WebView
+        assert_eq!(viewport_frame(r(0.0, 0.0, 800.0, 600.0), 0.0, 600.0, true), r(0.0, 0.0, 800.0, 600.0));
+        assert_eq!(viewport_frame(r(0.0, 0.0, 800.0, 600.0), 900.0, 600.0, true), r(0.0, 0.0, 800.0, 600.0));
     }
 }
 

@@ -3314,10 +3314,13 @@ dependencies = [
 name = "ppdesk-rtc"
 version = "0.2.3"
 dependencies = [
+ "libc",
+ "log",
  "ppdesk-auth",
  "rtc",
  "serde_json",
  "webrtc",
+ "windows 0.101.0",
 ]
 
 [[package]]

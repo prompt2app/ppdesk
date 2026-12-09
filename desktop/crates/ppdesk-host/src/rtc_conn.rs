@@ -251,6 +251,8 @@ pub async fn build(ice: &Value, net_loss: f64, events: mpsc::UnboundedSender<PcE
         .with_media_engine(me)
         .with_interceptor_registry(reg)
         .with_handler(Arc::new(Handler(events)))
+        // 套接字固定走各自的网卡，绕开代理软件的 TUN（否则 STUN 探到的是代理服务器地址、无法打洞）
+        .with_runtime(ppdesk_rtc::ifbind::runtime())
         .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
         .build()
         .await

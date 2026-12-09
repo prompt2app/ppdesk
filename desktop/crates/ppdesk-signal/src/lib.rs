@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+pub mod fakeip;
 pub mod http;
 pub mod net;
 
@@ -465,7 +466,24 @@ pub fn error_chain(e: &dyn std::error::Error) -> String {
 /// 保存服务器下发的 iceServers（最多 16 条）；带 iceTtl 时在过半时续期
 fn set_ice(shared: &Arc<Shared>, msg: &Value, ice_task: &mut Option<tokio::task::JoinHandle<()>>) {
     let Some(list) = msg["iceServers"].as_array() else { return };
-    *shared.ice_servers.lock().unwrap_or_else(|p| p.into_inner()) = Value::Array(list.iter().take(16).cloned().collect());
+    let original = Value::Array(list.iter().take(16).cloned().collect());
+    // 代理软件的假 IP（198.18.x）会让 STUN 超时、拿不到公网地址：已查过真实地址的先同步换上，其余后台查（fakeip.rs）
+    let mut list = original.clone();
+    fakeip::rewrite_cached(&mut list);
+    *shared.ice_servers.lock().unwrap_or_else(|p| p.into_inner()) = list;
+    {
+        let s = shared.clone();
+        tokio::spawn(async move {
+            let Some(fixed) = fakeip::rewrite(&original).await else { return };
+            let mut cur = s.ice_servers.lock().unwrap_or_else(|p| p.into_inner());
+            // 期间又收到新的 iceServers（续期）就不覆盖：新列表会自己再查一次
+            let mut expect = original.clone();
+            fakeip::rewrite_cached(&mut expect);
+            if *cur == original || *cur == expect {
+                *cur = fixed;
+            }
+        });
+    }
     if let Some(t) = ice_task.take() {
         t.abort();
     }

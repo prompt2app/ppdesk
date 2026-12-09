@@ -272,12 +272,16 @@ pub fn native_layout(w: WebviewWindow, mgr: State<NativeManager>, v: Value) -> R
     let s = session(&w, &mgr)?;
     let l = Layout::from_json(&v).ok_or("布局参数无效")?;
     let changed = mgr.dpr.lock().unwrap_or_else(|p| p.into_inner()).insert(w.label().to_string(), l.dpr) != Some(l.dpr);
+    // 每次布局变化都让画面视图与页面视口重新对齐（窗口缩放、全屏切换后视口和 WebView 的 frame 都会变）
     #[cfg(target_os = "macos")]
-    if changed {
-        if let Some(surface) = mgr.surfaces.lock().unwrap_or_else(|p| p.into_inner()).get(w.label()).cloned() {
-            let dpr = l.dpr as f64;
-            let _ = w.run_on_main_thread(move || surface.set_scale(dpr));
-        }
+    if let Some(surface) = mgr.surfaces.lock().unwrap_or_else(|p| p.into_inner()).get(w.label()).cloned() {
+        let (dpr, vw, vh) = (l.dpr as f64, l.view_w as f64, l.view_h as f64);
+        let _ = w.run_on_main_thread(move || {
+            surface.sync_frame(vw, vh);
+            if changed {
+                surface.set_scale(dpr);
+            }
+        });
     }
     let _ = changed;
     s.set_layout(l);

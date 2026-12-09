@@ -3,6 +3,7 @@
 //! - 对端描述（offer / answer）里 webrtc-rs 实际会用的 DTLS 指纹必须都在 fmac 覆盖的集合里（两个 SDP 解析器的差异，见 [`check_fingerprints`]）；
 //! - ICE 候选与浏览器 `RTCIceCandidate.toJSON()` 相同字段的 JSON 互转；只记 m 行的 SDP 摘要（日志用）。
 
+pub mod ifbind;
 use serde_json::{json, Value};
 use webrtc::peer_connection::{RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionIceEvent, RTCSessionDescription};
 
