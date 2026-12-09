@@ -3,7 +3,7 @@
 //! 资源释放：PeerConnection 与会话里的异步任务由 [`Teardown`] 持有，正常结束、启动中途出错、会话任务 panic
 //! 三种情况都会关闭连接、停止任务；抓屏 / 编码 / 注入 / 光标 / 写盘线程随各自的对象 drop 停止。
 
-use crate::abr::{self, AbrState, Quality};
+use crate::abr::{self, AbrState, Clarity, Quality};
 use crate::cursor::{CursorPoller, CursorSender};
 use crate::files::{FileRx, WriteResult};
 use crate::rtc_conn::{self, PcEvent};
@@ -52,6 +52,13 @@ pub(crate) enum DcEvent {
         text: String,
         baseline: bool,
     },
+    /// 读到的分辨率列表（res-list 的字段，display = 读的是哪台显示器）
+    ResList {
+        display: String,
+        v: Value,
+    },
+    /// 修改 / 恢复分辨率的结果（res-result 的字段）
+    ResResult(Value),
 }
 
 /// 剪贴板轮询间隔（与 host.js CLIP_POLL 相同）
@@ -127,6 +134,10 @@ struct Session {
     quality: Quality,
     /// 控制端是手机（ctrl `client`）
     mobile: bool,
+    /// 控制端选的传输清晰度（ctrl `clarity`）
+    clarity: Clarity,
+    /// 正在修改对方分辨率（res-set / res-reset 还没结果）
+    res_busy: bool,
     /// 本采样间隔内收到的关键帧请求数 / 连续「频繁」的间隔数（abr::PLI_STORM_*）
     pli_count: u32,
     pli_hot: u32,
@@ -214,7 +225,7 @@ impl Session {
             displays.iter().find(|d| d.primary).or(displays.first()).cloned().ok_or(("capture-failed", "没有可用的显示器".into()))?;
         let quality = abr::quality(&cfg.quality).unwrap_or(abr::BALANCED);
         let ab = AbrState::new(quality.max_bitrate);
-        let params = capture_params(&quality, &current);
+        let params = capture_params(&quality, Clarity::Auto, false, &current);
         let mut video = VideoPipeline::with_fake_panic(ab.bitrate, quality.max_fps, enc_tx, cfg.fake_panic);
         let size = video.capture(&current, params).map_err(|e| ("capture-failed", e))?;
         log::info!(
@@ -330,6 +341,8 @@ impl Session {
             current,
             quality,
             mobile: false,
+            clarity: Clarity::Auto,
+            res_busy: false,
             pli_count: 0,
             pli_hot: 0,
             abr: ab,
@@ -396,6 +409,11 @@ impl Session {
         );
         log::info!("[host] 鼠标移动：input 通道 {} 条，ctrl {} 条，迟到丢弃 {} 条", self.mm_count[0], self.mm_count[1], self.mm_count[2]);
         self.teardown.shutdown().await;
+        // 本会话改过的分辨率：没有其它会话在用就恢复（不等它，系统切换要一两秒）
+        if self.cfg.fake_screens == 0 {
+            let (dir, owner) = (self.cfg.user_data.clone(), self.cfg.conn_id.clone());
+            tokio::task::spawn_blocking(move || crate::resolution::release(&dir, &owner, "会话结束"));
+        }
     }
 
     // ------------------------------------------------------------ 信令
@@ -578,7 +596,7 @@ impl Session {
             self.abr = AbrState::new(q.max_bitrate);
         }
         self.apply_rate();
-        let params = capture_params(&q, &self.current);
+        let params = capture_params(&q, self.clarity, self.mobile, &self.current);
         if params != self.capture_params {
             let cur = self.current.clone();
             match self.video.capture(&cur, params) {
@@ -754,7 +772,7 @@ impl Session {
         }
         // 切屏前释放按下的键，避免在新屏幕上「粘键」
         self.input.release_all(&self.target());
-        let params = capture_params(&self.quality, &target);
+        let params = capture_params(&self.quality, self.clarity, self.mobile, &target);
         match self.video.capture(&target, params) {
             Ok(size) => {
                 self.current = target;
@@ -763,6 +781,7 @@ impl Session {
                     c.set_display(self.current.clone());
                 }
                 log::info!("[host] 已切换到显示器 {} {} {}x{}", self.current.id, self.current.name, size.0, size.1);
+                self.spawn_res_list();
             }
             Err(e) => {
                 log::warn!("[host] 切换显示器失败 {e}");
@@ -856,7 +875,128 @@ impl Session {
                 self.flush_file_out().await;
             }
             DcEvent::ClipRead { text, baseline } => self.on_clip_read(text, baseline).await,
+            DcEvent::ResList { display, v } => self.on_res_list(display, v).await,
+            DcEvent::ResResult(v) => self.on_res_result(v).await,
         }
+    }
+
+    // ------------------------------------------------------------ 分辨率（改对方系统分辨率，host.js sendResList / setResolution）
+
+    /// 在后台读当前显示器支持的分辨率，读完经 DcEvent::ResList 回来
+    fn spawn_res_list(&self) {
+        let display = self.current.id.clone();
+        let tx = self.dc_tx.clone();
+        if self.current.fake {
+            // 测试画面不对应真实显示器
+            let _ = tx.send(DcEvent::ResList { display, v: json!({"supported": false, "reason": "unsupported"}) });
+            return;
+        }
+        let dir = self.cfg.user_data.clone();
+        tokio::task::spawn_blocking(move || {
+            let v = crate::resolution::list(&dir, &display);
+            let _ = tx.send(DcEvent::ResList { display, v });
+        });
+    }
+
+    async fn on_res_list(&mut self, display: String, mut v: Value) {
+        if display != self.current.id {
+            return; // 期间切换了显示器，切换后会再发
+        }
+        v["t"] = json!("res-list");
+        v["displayId"] = json!(display);
+        v["busy"] = json!(self.res_busy);
+        self.send_ctrl(&v).await;
+    }
+
+    fn set_resolution(&mut self, msg: &Value, reset: bool) -> Option<Value> {
+        if self.res_busy {
+            return Some(json!({"t": "res-result", "ok": false, "reason": "busy"}));
+        }
+        let dim =
+            |k: &str| msg.get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0 && *v <= 16384.0).map(|v| v.round() as u32);
+        let (w, h) = (dim("w").unwrap_or(0), dim("h").unwrap_or(0));
+        if !reset && (w == 0 || h == 0) {
+            return None;
+        }
+        if self.current.fake {
+            return Some(json!({"t": "res-result", "ok": false, "reset": reset, "w": w, "h": h, "reason": "unsupported"}));
+        }
+        self.res_busy = true;
+        log::info!("[host] {}", if reset { "控制端要求恢复原分辨率".to_string() } else { format!("控制端要求修改分辨率为 {w}×{h}") });
+        let (dir, owner, display, tx) = (self.cfg.user_data.clone(), self.cfg.conn_id.clone(), self.current.id.clone(), self.dc_tx.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut r = if reset { crate::resolution::reset(&dir, &display) } else { crate::resolution::set(&dir, &owner, &display, w, h) };
+            r["reset"] = json!(reset);
+            if r.get("w").is_none() {
+                r["w"] = json!(w);
+                r["h"] = json!(h);
+            }
+            let _ = tx.send(DcEvent::ResResult(r));
+        });
+        None
+    }
+
+    async fn on_res_result(&mut self, mut r: Value) {
+        self.res_busy = false;
+        log::info!("[host] 分辨率{} {r}", if r["reset"] == true { "恢复" } else { "修改" });
+        // 分辨率变了：按新尺寸重开抓屏（不然画面被拉伸 / 鼠标位置对不上）
+        self.refresh_current_display().await;
+        r["t"] = json!("res-result");
+        if let Some(m) = r.get("msg").and_then(|m| m.as_str()) {
+            let m: String = m.chars().take(200).collect();
+            r["msg"] = json!(m);
+        }
+        self.send_ctrl(&r).await;
+        self.spawn_res_list();
+    }
+
+    /// 重新读显示器列表；当前显示器的尺寸 / 位置变了就按新尺寸重开抓屏
+    async fn refresh_current_display(&mut self) {
+        let fresh = list_displays(&self.cfg);
+        if fresh.is_empty() {
+            return;
+        }
+        self.displays = fresh;
+        let Some(now) = self.displays.iter().find(|d| d.id == self.current.id).cloned() else { return };
+        if now.width == self.current.width && now.height == self.current.height && now.bounds == self.current.bounds {
+            return self.send_displays().await;
+        }
+        let params = capture_params(&self.quality, self.clarity, self.mobile, &now);
+        match self.video.capture(&now, params) {
+            Ok(size) => {
+                log::info!(
+                    "[host] 显示器 {} 尺寸 {}x{} → {}x{}，重开抓屏 {}x{}",
+                    now.id,
+                    self.current.width,
+                    self.current.height,
+                    now.width,
+                    now.height,
+                    size.0,
+                    size.1
+                );
+                self.current = now;
+                self.capture_params = params;
+                if let Some(c) = &self.cursor {
+                    c.set_display(self.current.clone());
+                }
+            }
+            Err(e) => {
+                log::warn!("[host] 分辨率变化后重开抓屏失败 {e}");
+                return self.close("capture-failed");
+            }
+        }
+        self.send_displays().await;
+    }
+
+    /// 控制端选的传输清晰度：只改抓屏（编码）尺寸
+    async fn set_clarity(&mut self, c: Clarity) {
+        if c == self.clarity {
+            return;
+        }
+        self.clarity = c;
+        log::info!("[host] 控制端选择清晰度 {c:?}");
+        let q = self.quality;
+        self.apply_quality(q).await;
     }
 
     async fn on_ctrl_open(&mut self) {
@@ -866,6 +1006,9 @@ impl Session {
         let in_frame = self.current.fake && self.cfg.fake_cursor_in_frame;
         self.send_ctrl(&json!({"t": "cur-caps", "inFrame": in_frame})).await;
         self.send_displays().await;
+        // 先告诉控制端「支持分辨率功能、正在读取」（旧版被控端不发 res-list，控制端 4 秒没收到就显示「对方版本过旧」），再读列表
+        self.send_ctrl(&json!({"t": "res-list", "loading": true})).await;
+        self.spawn_res_list();
         if self.cursor.is_none() {
             let tx = self.dc_tx.clone();
             self.cursor = Some(CursorPoller::start(self.current.clone(), move |c| {
@@ -997,6 +1140,17 @@ impl Session {
                     log::info!("[host] 控制端视频 {line}");
                 }
             }
+            "res-get" => self.spawn_res_list(),
+            "res-set" | "res-reset" => {
+                if let Some(r) = self.set_resolution(&msg, t == "res-reset") {
+                    self.send_ctrl(&r).await;
+                }
+            }
+            "clarity" => {
+                if let Some(c) = msg.get("v").and_then(|v| v.as_str()).and_then(abr::clarity) {
+                    self.set_clarity(c).await;
+                }
+            }
             "quality" => {
                 let Some(q) = msg.get("level").and_then(|l| l.as_str()).and_then(abr::quality) else { return };
                 let q = abr::for_client(q, self.mobile);
@@ -1074,8 +1228,9 @@ pub fn vstat_rates(prev: (Instant, u64, u64, u64), cur: (Instant, u64, u64, u64)
 }
 
 /// 档位 → 抓屏参数；测试画面固定 30fps（与 Electron 版 captureStream(30) 相同）
-fn capture_params(q: &Quality, d: &DisplayInfo) -> CaptureParams {
-    CaptureParams { max_width: q.max_width, fps: if d.fake { 30 } else { q.max_fps } }
+fn capture_params(q: &Quality, clarity: Clarity, mobile: bool, d: &DisplayInfo) -> CaptureParams {
+    let max_width = abr::capture_max_width(q, clarity, mobile, d.width, d.height);
+    CaptureParams { max_width, fps: if d.fake { 30 } else { q.max_fps } }
 }
 
 fn list_displays(cfg: &HostConfig) -> Vec<DisplayInfo> {

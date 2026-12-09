@@ -10,6 +10,7 @@
 pub mod abr;
 pub mod cursor;
 pub mod files;
+pub mod resolution;
 pub mod rtc_conn;
 pub mod session;
 pub mod video;

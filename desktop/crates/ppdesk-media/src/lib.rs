@@ -17,6 +17,7 @@ pub mod capture_policy;
 pub mod cursor;
 pub mod fake;
 pub mod nv12;
+pub mod resolution;
 
 #[cfg(target_os = "macos")]
 pub mod mac;

@@ -41,6 +41,52 @@ pub fn for_client(q: Quality, mobile: bool) -> Quality {
     }
 }
 
+/// 传输清晰度（ctrl `{t:'clarity', v}`，rtc-common.js CLARITY）：只影响编码尺寸，不改对方系统分辨率。
+/// Auto = 跟随画质档宽度上限；Orig = 原画；Box = 缩到 w×h 框内（按长边 / 短边，竖屏也一样）。码率 / 帧率仍按画质档
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Clarity {
+    #[default]
+    Auto,
+    Orig,
+    Box(u32, u32),
+}
+
+pub fn clarity(v: &str) -> Option<Clarity> {
+    match v {
+        "auto" => Some(Clarity::Auto),
+        "orig" => Some(Clarity::Orig),
+        "1080" => Some(Clarity::Box(1920, 1080)),
+        "720" => Some(Clarity::Box(1280, 720)),
+        _ => None,
+    }
+}
+
+/// 抓屏宽度上限（0 = 不限）：源尺寸 w×h、档位 q（已按控制端封顶）、清晰度 c（rtc-common.js encodeScale）。
+/// 手机控制端选了原画 / 1080p 也不超过手机上限（解码器吃不消）
+pub fn capture_max_width(q: &Quality, c: Clarity, mobile: bool, w: u32, h: u32) -> u32 {
+    let mw = match c {
+        Clarity::Auto => return q.max_width,
+        Clarity::Orig => 0,
+        Clarity::Box(bw, bh) => {
+            if w == 0 || h == 0 {
+                0
+            } else {
+                let s = 1f64.max(w.max(h) as f64 / bw as f64).max(w.min(h) as f64 / bh as f64);
+                if s <= 1.0 {
+                    0
+                } else {
+                    (w as f64 / s).round() as u32
+                }
+            }
+        }
+    };
+    if mobile && q.max_width > 0 && (mw == 0 || mw > q.max_width) {
+        q.max_width
+    } else {
+        mw
+    }
+}
+
 /// 一个采样间隔（2s）里控制端要了这么多次关键帧（PLI/FIR）算「频繁」：说明它一直解码不了（丢包 / 帧太大 / 解码器出错），
 /// 而 RTCP 里的丢包率可能并不高（NACK 补回来了、或者是解码器问题），只看丢包率的 ABR 降不下来
 pub const PLI_STORM_PER_TICK: u32 = 3;
@@ -395,5 +441,20 @@ mod tests {
         let (q, _, a) = base.step_rtt(Some(0.12), Some(130), 1000);
         assert_eq!(a, Action::Hold);
         assert!(!q.random);
+    }
+
+    #[test]
+    fn clarity_box() {
+        assert_eq!(clarity("x"), None);
+        assert_eq!(capture_max_width(&HD, Clarity::Auto, false, 2560, 1440), 0);
+        assert_eq!(capture_max_width(&BALANCED, Clarity::Auto, false, 2560, 1440), 1920);
+        assert_eq!(capture_max_width(&BALANCED, Clarity::Orig, false, 2560, 1440), 0, "选了原画不受档位宽度限制");
+        assert_eq!(capture_max_width(&SMOOTH, clarity("1080").unwrap(), false, 2560, 1440), 1920);
+        assert_eq!(capture_max_width(&HD, clarity("720").unwrap(), false, 2560, 1440), 1280);
+        assert_eq!(capture_max_width(&HD, clarity("720").unwrap(), false, 1440, 2560), 720, "竖屏按长边");
+        assert_eq!(capture_max_width(&HD, clarity("1080").unwrap(), false, 1680, 1050), 0, "放得下就不缩");
+        assert_eq!(capture_max_width(&HD, clarity("1080").unwrap(), false, 2560, 1600), 1728, "16:10 按高度放进框");
+        let m = for_client(HD, true);
+        assert_eq!(capture_max_width(&m, Clarity::Orig, true, 2560, 1440), MOBILE_MAX_WIDTH);
     }
 }

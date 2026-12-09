@@ -952,7 +952,8 @@
   function renderPath(path, rtt) {
     var el = $('st-path');
     if (!path) { el.textContent = ''; el.className = 'path'; el.removeAttribute('title'); return; }
-    el.textContent = R.pathText(path) + (path.lanHint ? ' · ' + path.lanHint : '');
+    // 原因写在悬停提示里；工具栏只放 ⚠，免得文字太长把「收起」等按钮挤到第二行
+    el.textContent = R.pathText(path) + (path.lanHint ? ' ⚠' : '');
     el.className = 'path ' + (path.relay ? 'relay' : 'direct');
     var tip = path.relay ?
       '经 TURN 服务器中转' + (path.protocol ? '（' + path.protocol.toUpperCase() + '）' : path.via === 'remote' ? '（对方经中转）' : '') :

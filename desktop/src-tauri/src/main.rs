@@ -62,6 +62,11 @@ fn main() {
         })
     });
 
+    // 上次被控时改过分辨率、程序没来得及恢复（崩溃 / 被强制结束）：先恢复
+    {
+        let dir = user_data.clone();
+        std::thread::spawn(move || ppdesk_host::resolution::restore_all(&dir, "启动时恢复上次残留"));
+    }
     ppdesk_viewer::set_fake_fail(&devflags::fake_native_fail());
     let native_viewer = native::enabled();
     core.with(|a| a.sm.native_viewer = native_viewer);
@@ -124,6 +129,9 @@ pub fn quit_app(handle: &tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         core.shutdown();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // 被控时改过的分辨率全部恢复再退出
+        let dir = core.user_data().clone();
+        let _ = tokio::task::spawn_blocking(move || ppdesk_host::resolution::restore_all(&dir, "程序退出")).await;
         h.exit(0);
     });
 }
