@@ -151,6 +151,15 @@ function checkVpx(exe) {
   check(!!m, `可执行文件链接了 libvpx：${m ? m[0] : '没找到'}`);
 }
 
+/** 最低系统 12.3 上没有的系统框架（macOS 13+ 才有）必须弱链接，否则 12.x 一启动就被 dyld 杀掉（issue #1）。
+ *  构建机是新系统，--launch 测不出来，只能静态看加载命令 */
+const MAC13_FRAMEWORKS = ['MetalFX', 'AppIntents', 'SwiftData', 'Charts'];
+function checkMacLinks(exe) {
+  const lines = sh('otool', ['-L', exe]).stdout.split('\n');
+  const bad = lines.filter((l) => MAC13_FRAMEWORKS.some((f) => l.includes(`/${f}.framework/`)) && !/, weak\)/.test(l)).map((l) => l.trim().split(' ')[0]);
+  check(bad.length === 0, bad.length ? `这些框架 macOS 12 没有却是强链接：${bad.join(', ')}` : '没有强链接 macOS 13+ 才有的系统框架');
+}
+
 /** 启动一次（--hidden），等新配置目录里的日志出现启动行；Electron 的配置目录不变；只停自己的进程 */
 async function launchOnce(exe, configBase) {
   const dataDir = path.join(configBase, ID);
@@ -208,6 +217,7 @@ async function checkDmg(dmg) {
     const archs = sh('lipo', ['-archs', exe]).stdout.trim();
     check(archs.split(/\s+/).includes(arch === 'x64' ? 'x86_64' : 'arm64'), `可执行文件架构 ${archs}（期望 ${arch}）`);
     checkVpx(exe);
+    checkMacLinks(exe);
     const cs = sh('codesign', ['-dv', app]).stderr;
     check(/Signature=adhoc/.test(cs) || /Authority=/.test(cs), `签名：${(cs.match(/Signature=\S+|Authority=[^\n]+/) || ['?'])[0]}`);
     check(sh('codesign', ['--verify', '--deep', '--strict', app]).status === 0, 'codesign --verify --deep --strict 通过');

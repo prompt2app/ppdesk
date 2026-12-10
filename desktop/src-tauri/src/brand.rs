@@ -13,7 +13,7 @@
 //! 用户数据目录**都不变**（已授权的屏幕录制 / 辅助功能、设备 ID、配置照旧）；Windows 安装时由 `windows/hooks.nsh`
 //! 静默卸载旧名字的安装（不删数据），mac 上旧的「PP远程 Rust预览版.app」请用户自己删掉。
 //!
-//! 不注册 URL scheme、不建计划任务；开机自启尚未实现（`launchAtLogin` 只记设置，见 commands.rs），默认关。
+//! 不注册 URL scheme、不建计划任务；开机自启默认关，打开后写 HKCU Run 值「PP远程 Rust」/ mac LaunchAgent `<identifier>.plist`（见 autostart.rs）。
 //! 这里的常量必须与 tauri.conf.json 一致（单测核对）。
 use std::path::{Path, PathBuf};
 

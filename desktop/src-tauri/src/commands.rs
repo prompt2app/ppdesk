@@ -135,7 +135,7 @@ fn app_set_settings(w: WebviewWindow, core: State<Core>, v: Option<Value>) -> R<
         core.signal().restart();
     }
     if let Some(on) = out.launch_at_login {
-        log::info!("[main] 开机启动设置为 {on}：{}", not_implemented("开机启动"));
+        crate::autostart::on_setting(on);
     }
     core.push_state();
     Ok(())

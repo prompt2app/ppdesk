@@ -27,7 +27,7 @@ arboard = { version = "=3.7.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # 测试钩子 screenPixels（读屏幕上画面层的像素，验证原生画面确实透过 WebView2 显示）
-windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Registry"] }
 
 [features]
 # tauri build 时由 CLI 打开：从内嵌资源加载页面

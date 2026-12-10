@@ -2,6 +2,7 @@
 //! 核心逻辑在 ppdesk-core；这里只负责窗口、托盘、菜单、对话框、剪贴板等原生能力和 window.ppdesk 桥接命令。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod brand;
 mod commands;
 mod devflags;
@@ -67,6 +68,7 @@ fn main() {
         let dir = user_data.clone();
         std::thread::spawn(move || ppdesk_host::resolution::restore_all(&dir, "启动时恢复上次残留"));
     }
+    autostart::sync_at_startup(core.with(|a| a.sm.store.data.launch_at_login), overridden);
     ppdesk_viewer::set_fake_fail(&devflags::fake_native_fail());
     let native_viewer = native::enabled();
     core.with(|a| a.sm.native_viewer = native_viewer);
