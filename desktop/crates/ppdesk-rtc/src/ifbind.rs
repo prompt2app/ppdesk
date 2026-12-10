@@ -9,6 +9,11 @@
 //! 包装前按套接字绑定的地址找到所属网卡，设 `IP_BOUND_IF`（macOS）/ `IP_UNICAST_IF`（Windows）：
 //! 之后从这个套接字发出的包一律走这块网卡，不再经系统路由表选到 TUN。代理软件自己也用同样的办法避免流量绕回自己。
 //! 绑在通配地址、回环地址，或找不到所属网卡的套接字不动。
+//!
+//! Windows 上还要关掉 UDP 套接字的「连接重置」报告（[`sys::ignore_udp_resets`]）：UDP 发往不可达的地址
+//! （对方 WSL / Hyper-V / Radmin 等虚拟网卡的地址、关掉的端口）时，系统收到 ICMP 后让这个套接字下一次收包报错
+//! 10054 / 10052。webrtc-rs 把 10052（WSAENETRESET）当成致命错误直接关掉套接字，之后打洞、STUN、TURN
+//! 全部「None tcp/udp socket, drop the packet」，同一局域网也连不上（2026-12-10 issue #2 客户日志）。
 
 use std::fmt;
 use std::future::Future;
@@ -67,6 +72,10 @@ impl Runtime for IfBoundRuntime {
     }
 
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        #[cfg(windows)]
+        if let Err(e) = sys::ignore_udp_resets(&socket) {
+            log::warn!("[rtc] UDP {:?} 关闭连接重置报告失败：{e}", socket.local_addr().ok());
+        }
         pin_to_interface(&socket);
         self.inner.wrap_udp_socket(socket)
     }
@@ -194,9 +203,28 @@ mod sys {
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::Networking::WinSock::{
-        setsockopt, WSAGetLastError, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKADDR_IN,
+        setsockopt, WSAGetLastError, WSAIoctl, SIO_UDP_CONNRESET, SIO_UDP_NETRESET, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKADDR_IN,
         SOCKADDR_IN6, SOCKET,
     };
+
+    /// 关掉 UDP 套接字的 ICMP 不可达 / TTL 超时报告（SIO_UDP_CONNRESET / SIO_UDP_NETRESET 设为 FALSE），
+    /// 否则下一次收包会报 10054 / 10052，webrtc-rs 会把套接字关掉（见文件头）
+    pub fn ignore_udp_resets(sock: &std::net::UdpSocket) -> io::Result<()> {
+        let s = SOCKET(sock.as_raw_socket() as usize);
+        for code in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
+            let off: i32 = 0;
+            let mut ret = 0u32;
+            // SAFETY: 输入缓冲是 4 字节 BOOL，没有输出缓冲，同步调用
+            let r = unsafe {
+                WSAIoctl(s, code, Some(&off as *const i32 as *const _), 4, None, 0, &mut ret, None, None)
+            };
+            if r != 0 {
+                // SAFETY: 读本线程最后的 WinSock 错误
+                return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0));
+            }
+        }
+        Ok(())
+    }
 
     /// GetAdaptersAddresses 找到持有这个单播地址的网卡（IPv4 用 IfIndex，IPv6 用 Ipv6IfIndex）
     pub fn interface_index(ip: IpAddr) -> Option<u32> {
@@ -314,5 +342,39 @@ mod tests {
         if let Some(idx) = sys::interface_index(local.ip()) {
             sys::bind_to_index(&sock, local.ip(), idx).unwrap();
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    /// 往本机没人监听的端口发 UDP：系统收到 ICMP 端口不可达后，下一次收包默认报 10054；关掉后只是超时
+    fn recv_after_unreachable(ignore: bool) -> std::io::Result<usize> {
+        let closed = UdpSocket::bind("127.0.0.1:0")?;
+        let dst = closed.local_addr()?;
+        drop(closed);
+        let s = UdpSocket::bind("127.0.0.1:0")?;
+        if ignore {
+            super::sys::ignore_udp_resets(&s)?;
+        }
+        s.set_read_timeout(Some(Duration::from_millis(300)))?;
+        s.send_to(b"x", dst)?;
+        std::thread::sleep(Duration::from_millis(100));
+        let mut b = [0u8; 16];
+        s.recv_from(&mut b).map(|r| r.0)
+    }
+
+    #[test]
+    fn unreachable_reports_reset_by_default() {
+        let e = recv_after_unreachable(false).expect_err("应报错");
+        assert_eq!(e.raw_os_error(), Some(10054), "{e}");
+    }
+
+    #[test]
+    fn ignore_udp_resets_turns_it_into_timeout() {
+        let e = recv_after_unreachable(true).expect_err("没有数据，应超时");
+        assert!(matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "{e}");
     }
 }
