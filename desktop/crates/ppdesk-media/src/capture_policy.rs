@@ -21,6 +21,9 @@ pub const FALLBACK_RETRY: Duration = Duration::from_secs(30);
 pub const GDI_CHANGES_TO_GIVE_UP: u32 = 3;
 /// DXGI 建好后至少等这么久才可能判定不可用
 pub const PENDING_MIN: Duration = Duration::from_secs(2);
+/// DXGI 至少给出这么多次画面更新才只用它。没接显示器时 DXGI 偶尔也会吐一两帧（启动 WGC 时 DWM 刷新一下），
+/// 0.2.3 测试包「给过一帧就只用 DXGI」→ 之后 0 帧，画面整场冻住（2026-12-10 win188：456 秒只抓到 2 帧）
+pub const DXGI_FRAMES_TO_TRUST: u32 = 5;
 
 /// 当前抓屏路径
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +69,8 @@ pub struct CapturePolicy {
     /// Pending：DXGI 建好的时刻；Gdi / GdiFallback：上次尝试建 DXGI 的时刻
     since: Option<Instant>,
     gdi_changes: u32,
+    /// 本次 DXGI 建好后给出的画面更新次数
+    dxgi_frames: u32,
 }
 
 impl Default for CapturePolicy {
@@ -76,7 +81,7 @@ impl Default for CapturePolicy {
 
 impl CapturePolicy {
     pub fn new() -> CapturePolicy {
-        CapturePolicy { path: Path::Gdi, since: None, gdi_changes: 0 }
+        CapturePolicy { path: Path::Gdi, since: None, gdi_changes: 0, dxgi_frames: 0 }
     }
 
     pub fn path(&self) -> Path {
@@ -98,6 +103,7 @@ impl CapturePolicy {
         self.path = Path::DxgiPending;
         self.since = Some(now);
         self.gdi_changes = 0;
+        self.dxgi_frames = 0;
     }
 
     /// DXGI 建不起来
@@ -114,10 +120,13 @@ impl CapturePolicy {
         self.since = None;
     }
 
-    /// DXGI 给出了一次画面更新
+    /// DXGI 给出了一次画面更新：攒够 [`DXGI_FRAMES_TO_TRUST`] 次才只用 DXGI
     pub fn dxgi_frame(&mut self) {
-        self.path = Path::Dxgi;
-        self.gdi_changes = 0;
+        self.dxgi_frames = self.dxgi_frames.saturating_add(1);
+        if self.path == Path::DxgiPending && self.dxgi_frames >= DXGI_FRAMES_TO_TRUST {
+            self.path = Path::Dxgi;
+            self.gdi_changes = 0;
+        }
     }
 
     /// GDI 抓了一帧；`changed` = 与上一帧 GDI 画面不同（第一帧传 false）
@@ -145,6 +154,28 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    fn trust(p: &mut CapturePolicy) {
+        for _ in 0..DXGI_FRAMES_TO_TRUST {
+            p.dxgi_frame();
+        }
+    }
+
+    #[test]
+    fn few_dxgi_frames_do_not_win() {
+        // win188：WGC 启动时 DXGI 吐了 2 帧，之后再也不给；画面在变 → 仍判定 DXGI 不可用，不能冻住
+        let t0 = Instant::now();
+        let mut p = CapturePolicy::new();
+        p.dxgi_created(t0);
+        p.dxgi_frame();
+        p.dxgi_frame();
+        assert_eq!(p.path(), Path::DxgiPending);
+        assert!(p.path().uses_gdi());
+        for i in 0..GDI_CHANGES_TO_GIVE_UP as u64 {
+            p.gdi_frame(true, t0 + PENDING_MIN + ms(i));
+        }
+        assert_eq!(p.path(), Path::GdiFallback);
+    }
+
     #[test]
     fn static_screen_never_gives_up_dxgi() {
         // 正常机器、画面静止：DXGI 一直超时，GDI 比对也一直相同 → 永远不判定 DXGI 不可用
@@ -158,8 +189,8 @@ mod tests {
             assert_eq!(p.gdi_frame(false, t0 + ms(33 * i)), Action::None);
         }
         assert_eq!(p.path(), Path::DxgiPending);
-        // 用户一动，DXGI 给出画面 → 只用 DXGI
-        p.dxgi_frame();
+        // 用户一动，DXGI 连续给出画面 → 只用 DXGI
+        trust(&mut p);
         assert_eq!(p.path(), Path::Dxgi);
         assert!(!p.path().uses_gdi());
         assert_eq!(p.path().label(), "DXGI");
@@ -173,7 +204,7 @@ mod tests {
         p.dxgi_created(t0);
         assert_eq!(p.gdi_frame(true, t0 + ms(100)), Action::None);
         assert_eq!(p.gdi_frame(true, t0 + ms(200)), Action::None);
-        p.dxgi_frame();
+        trust(&mut p);
         assert_eq!(p.path(), Path::Dxgi);
         // 之后 GDI 不再被调用；即使误调用也不会降级
         assert_eq!(p.gdi_frame(true, t0 + ms(5000)), Action::None);
@@ -228,7 +259,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = CapturePolicy::new();
         p.dxgi_created(t0);
-        p.dxgi_frame();
+        trust(&mut p);
         p.dxgi_lost();
         assert_eq!(p.path(), Path::Gdi);
         assert!(p.should_try_dxgi(t0));
