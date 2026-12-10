@@ -9,9 +9,12 @@
 //!   只有 GDI 看到画面在变而 DXGI 仍一帧不给（win188：GTX 1050 Ti 没接显示器 + 虚拟显卡）才改用 GDI，每 30 秒重试 DXGI。
 //! - ACCESS_LOST（UAC 安全桌面、锁屏、分辨率变化）时立刻重建；建不起来先用 GDI 顶上，每 2 秒再试 DXGI。
 //! - 远程桌面会话里 DuplicateOutput 通常失败（E_ACCESSDENIED / UNSUPPORTED），走 GDI。
-//! - 上面所有「用 GDI」的地方，先用 Windows Graphics Capture（[`super::wgc`]）：没接显示器时 DXGI 不出帧，
+//! - 判定 DXGI 不可用 / 建不起来之后（[`Path::Gdi`]、[`Path::GdiFallback`]）改用 Windows Graphics Capture（[`super::wgc`]）：
 //!   GDI 在 2560×1440 只有约 12fps，WGC 有 40fps 以上（2026-12-10 win188 实测）。WGC 建不起来 / 出错才真正用 GDI，
-//!   每 [`WGC_RETRY`] 再试。只用 DXGI 时关掉 WGC。
+//!   每 [`WGC_RETRY`] 再试。
+//! - **等 DXGI 首帧期间（[`Path::DxgiPending`]）不开 WGC，WGC 在用时也不重试 DXGI**：没接显示器时 WGC 开着 DXGI 也会出帧
+//!   （WGC 让 DWM 一直合成），一关 WGC 就又 0 帧。0.2.3 测试包两边同时开着比较，结果判定 DXGI 可用、关掉 WGC，
+//!   画面整场冻住（2026-12-10 win188 两次复现）。所以「有没有显示器」只用 DXGI 和 GDI 比，判定没有就一直用 WGC。
 //! - 路径变化写日志（「抓屏路径 A → B」），当前路径经 [`CaptureStream::path`] 给会话统计用。
 //! - 抓屏线程用 [`crate::catch_panic`] 包住，出错时经 [`CaptureStream::failed`] 报告，只结束本会话。
 
@@ -140,7 +143,9 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
     let mut wgc_buf: Vec<u8> = vec![];
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
-        if dxgi.is_none() && policy.should_try_dxgi(now) {
+        // WGC 正在顶替不出帧的 DXGI 时不再试 DXGI（WGC 开着会让 DXGI 假装有帧，见文件头）
+        let wgc_replaces_dxgi = policy.path() == Path::GdiFallback && wgc.is_some();
+        if dxgi.is_none() && !wgc_replaces_dxgi && policy.should_try_dxgi(now) {
             match Dxgi::new(&d) {
                 Ok(x) => {
                     dxgi = Some(x);
@@ -156,8 +161,8 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
                 }
             }
         }
-        if !policy.path().uses_gdi() {
-            wgc = None; // DXGI 正常出画面：不用 WGC
+        if !policy.path().uses_wgc() {
+            wgc = None; // 只用 DXGI / 等 DXGI 首帧（用 GDI 比对）：不开 WGC
         } else if wgc.is_none() && wgc_next_try.is_none_or(|t| now >= t) {
             match super::wgc::Wgc::new(d.bounds.x as i32, d.bounds.y as i32) {
                 Ok(w) => {
@@ -209,7 +214,7 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
         } else {
             std::thread::sleep(gdi_wait);
         }
-        if let (true, Some(cap)) = (policy.path().uses_gdi(), wgc.as_mut()) {
+        if let (true, Some(cap)) = (policy.path().uses_wgc(), wgc.as_mut()) {
             last_gdi = Some(Instant::now());
             match cap.poll(&mut wgc_buf) {
                 Ok(got) => {
@@ -220,15 +225,6 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
                         }
                         dirty = true;
                         desk_from_gdi = false;
-                    }
-                    // WGC 有新画面 = 画面在变：DXGI 还一帧不给就判定 DXGI 不可用（与 GDI 看到变化同样处理）
-                    if policy.gdi_frame(got.is_some(), Instant::now()) == policy::Action::DropDxgi {
-                        log::warn!(
-                            "[capture] 画面在变化但 DXGI 一直不给帧（未接显示器？），用 WGC 抓屏 {}，{}s 后再试 DXGI",
-                            d.id,
-                            policy::FALLBACK_RETRY.as_secs()
-                        );
-                        dxgi = None;
                     }
                 }
                 Err(e) => {
@@ -246,9 +242,8 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
                     let changed = !first && desk.as_ref().is_some_and(|k| k.px != g.px);
                     if policy.gdi_frame(changed, Instant::now()) == policy::Action::DropDxgi {
                         log::warn!(
-                            "[capture] 画面在变化但 DXGI 一直不给帧（未接显示器 / 虚拟显卡？），改用 GDI 抓屏 {}，{}s 后再试 DXGI",
+                            "[capture] 画面在变化但 DXGI 一直不给帧（未接显示器 / 虚拟显卡？），改用 WGC / GDI 抓屏 {}",
                             d.id,
-                            policy::FALLBACK_RETRY.as_secs()
                         );
                         dxgi = None;
                     }

@@ -53,6 +53,12 @@ impl Path {
     pub fn uses_gdi(self) -> bool {
         self != Path::Dxgi
     }
+
+    /// 这一轮能不能用 WGC 代替 GDI：只在已判定 DXGI 不可用 / 建不起来时。
+    /// 等 DXGI 首帧期间不能开：没接显示器时 WGC 开着 DXGI 也会出帧，关掉又 0 帧，会被误判成 DXGI 可用（见 win/dxgi.rs 文件头）
+    pub fn uses_wgc(self) -> bool {
+        matches!(self, Path::Gdi | Path::GdiFallback)
+    }
 }
 
 /// 状态机要求调用方做的事
@@ -291,5 +297,23 @@ mod tests {
         assert!(p.should_try_dxgi(t0));
         p.dxgi_created(t0);
         assert_eq!(p.path(), Path::DxgiPending, "重建后同样要先比较，期间 GDI / WGC 顶上");
+    }
+
+    #[test]
+    fn wgc_only_after_dxgi_given_up() {
+        // 等 DXGI 首帧时只能用 GDI 比对（WGC 开着会让 DXGI 假装有帧）；判定不可用 / 建不起来后才用 WGC
+        let t0 = Instant::now();
+        let mut p = CapturePolicy::new();
+        assert!(p.path().uses_wgc(), "DXGI 还没建：可以用 WGC");
+        p.dxgi_created(t0);
+        assert!(!p.path().uses_wgc());
+        for i in 0..GDI_CHANGES_TO_GIVE_UP as u64 {
+            p.gdi_frame(true, t0 + PENDING_MIN + ms(33 * i));
+        }
+        assert_eq!(p.path(), Path::GdiFallback);
+        assert!(p.path().uses_wgc());
+        p.dxgi_created(t0 + ms(60_000));
+        p.dxgi_frame(t0 + ms(60_000) + PENDING_MIN);
+        assert!(!p.path().uses_wgc());
     }
 }
