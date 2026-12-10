@@ -96,7 +96,7 @@ Windows 原生控制端的排障变量（正式包也认）：`PPDESK_WIN_SURFAC
   `package-check.mjs` 检查后建 GitHub Release：**`--prerelease --latest=false`**，发布后核对 latest 没变（Electron 版的 latest 链接不受影响）；
 - 在分支上 `gh workflow run release-rs.yml --ref feat/rust` = 试运行，只产出 artifacts；推 tag 后 2 分钟没看到运行就 `gh workflow run release-rs.yml --ref rs-v0.2.1` 补跑；
 - CI 里 mac 包是 ad-hoc 签名（签名私钥不进 CI），Windows 不签名。
-- **mac 包发布前在本机换成公司 Developer ID 签名 + 苹果公证**（CI 跑完后重签、覆盖 Release），步骤见 `~/Code/gitcode-prompt2app/docs/Mac安装包打包签名发布.md`。`src-tauri/Entitlements.plist` 声明 AppleScript 权限，不能删。
+- `src-tauri/Entitlements.plist` 声明 AppleScript 权限，不能删。
 - 签名身份变了，老用户第一次升级到公司签名版要重新勾选「屏幕录制」「辅助功能」；之后升级不用。
 
 ## 许可与自查
