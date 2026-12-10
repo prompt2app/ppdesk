@@ -89,13 +89,15 @@ Windows 原生控制端的排障变量（正式包也认）：`PPDESK_WIN_SURFAC
 名字集中在 `src-tauri/src/brand.rs`，单测核对它与 `tauri.conf.json` 一致、与根目录 `package.json` 的 Electron 配置都不同。
 不注册 URL scheme、不建计划任务。mac 的屏幕录制 / 辅助功能按新 Bundle ID 单独授权；ad-hoc 签名下每次更新可能要重新勾选。
 
-- 版本号取 `tauri.conf.json` 的 `version`（与 Cargo 工作区一致），界面与信令里显示为 `0.2.3 Rust`；
+- 版本号取 `tauri.conf.json` 的 `version`（与 Cargo 工作区一致），界面与信令里显示为 `0.2.4 Rust`；
 - **tag 用 `rs-v<版本>`（例如 `rs-v0.2.1`），不能用 `v*`**（会触发 Electron 版的 `release.yml`）；
 - `.github/workflows/release-rs.yml`：rs-v* tag → 打 mac arm64 / x64 dmg、Windows x64 NSIS（内嵌 WebView2 引导器），文件名
   `PPDeskRS-<版本>-{mac-arm64,mac-x64}.dmg`、`PPDeskRS-<版本>-win-x64-setup.exe`（0.2.0 带 `-preview`），各附 `.sha256`，
   `package-check.mjs` 检查后建 GitHub Release：**`--prerelease --latest=false`**，发布后核对 latest 没变（Electron 版的 latest 链接不受影响）；
 - 在分支上 `gh workflow run release-rs.yml --ref feat/rust` = 试运行，只产出 artifacts；推 tag 后 2 分钟没看到运行就 `gh workflow run release-rs.yml --ref rs-v0.2.1` 补跑；
-- 签名与 Electron 版一致：mac ad-hoc、Windows 不签名；首次打开方法写在 `RELEASE-NOTES-RS.md`。
+- CI 里 mac 包是 ad-hoc 签名（签名私钥不进 CI），Windows 不签名。
+- **mac 包发布前在本机换成公司 Developer ID 签名 + 苹果公证**（CI 跑完后重签、覆盖 Release），步骤见 `~/Code/gitcode-prompt2app/docs/Mac安装包打包签名发布.md`。`src-tauri/Entitlements.plist` 声明 AppleScript 权限，不能删。
+- 签名身份变了，老用户第一次升级到公司签名版要重新勾选「屏幕录制」「辅助功能」；之后升级不用。
 
 ## 许可与自查
 
