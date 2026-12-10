@@ -35,4 +35,13 @@ windows = { version = "=0.101.0", features = [
   "Win32_System_RemoteDesktop",
   "Win32_UI_HiDpi",
   "Win32_UI_WindowsAndMessaging",
+  # Windows Graphics Capture（没接显示器时 DXGI 不出帧，用它取 DWM 合成画面）
+  "Foundation",
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
 ] }

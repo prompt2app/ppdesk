@@ -6,6 +6,7 @@
 pub mod display;
 pub mod dxgi;
 pub mod mf;
+pub mod wgc;
 
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 

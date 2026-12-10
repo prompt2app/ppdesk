@@ -9,6 +9,9 @@
 //!   只有 GDI 看到画面在变而 DXGI 仍一帧不给（win188：GTX 1050 Ti 没接显示器 + 虚拟显卡）才改用 GDI，每 30 秒重试 DXGI。
 //! - ACCESS_LOST（UAC 安全桌面、锁屏、分辨率变化）时立刻重建；建不起来先用 GDI 顶上，每 2 秒再试 DXGI。
 //! - 远程桌面会话里 DuplicateOutput 通常失败（E_ACCESSDENIED / UNSUPPORTED），走 GDI。
+//! - 上面所有「用 GDI」的地方，先用 Windows Graphics Capture（[`super::wgc`]）：没接显示器时 DXGI 不出帧，
+//!   GDI 在 2560×1440 只有约 12fps，WGC 有 40fps 以上（2026-12-10 win188 实测）。WGC 建不起来 / 出错才真正用 GDI，
+//!   每 [`WGC_RETRY`] 再试。只用 DXGI 时关掉 WGC。
 //! - 路径变化写日志（「抓屏路径 A → B」），当前路径经 [`CaptureStream::path`] 给会话统计用。
 //! - 抓屏线程用 [`crate::catch_panic`] 包住，出错时经 [`CaptureStream::failed`] 报告，只结束本会话。
 
@@ -92,6 +95,19 @@ pub fn start(display: &DisplayInfo, params: CaptureParams, sink: FrameSink) -> R
     Ok(Box::new(WinCapture { stop, thread: Some(thread), size, failed, path }))
 }
 
+/// WGC 建不起来 / 出错后多久再试
+const WGC_RETRY: Duration = Duration::from_secs(10);
+
+/// 路径名：要用 GDI 的地方实际用的是 WGC 时换个说法（日志、控制端统计里看得出来）
+fn path_label(p: Path, wgc: bool) -> &'static str {
+    match (p, wgc) {
+        (Path::DxgiPending, true) => "WGC(等DXGI)",
+        (Path::Gdi, true) => "WGC",
+        (Path::GdiFallback, true) => "WGC(DXGI无帧)",
+        (p, _) => p.label(),
+    }
+}
+
 /// 只用 DXGI、没有待出的帧时，一次最多等多久（来了新帧会立刻返回）
 const DXGI_IDLE_WAIT: Duration = Duration::from_millis(100);
 
@@ -116,8 +132,12 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
     let mut dirty = false;
     let mut scaled = vec![];
     let mut nv12 = vec![];
-    let mut logged_path: Option<Path> = None;
+    let mut logged_path: Option<&'static str> = None;
     let mut create_err_logged = false;
+    let mut wgc: Option<super::wgc::Wgc> = None;
+    let mut wgc_next_try: Option<Instant> = None;
+    let mut wgc_err_logged = false;
+    let mut wgc_buf: Vec<u8> = vec![];
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         if dxgi.is_none() && policy.should_try_dxgi(now) {
@@ -136,18 +156,28 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
                 }
             }
         }
-        if logged_path != Some(policy.path()) {
-            let p = policy.path();
-            log::info!(
-                "[capture] 抓屏路径 {} → {} {} {}x{}",
-                logged_path.map(|x| x.label()).unwrap_or("（开始）"),
-                p.label(),
-                d.id,
-                d.width,
-                d.height
-            );
-            *path_out.lock().unwrap_or_else(|p| p.into_inner()) = p.label();
-            logged_path = Some(p);
+        if !policy.path().uses_gdi() {
+            wgc = None; // DXGI 正常出画面：不用 WGC
+        } else if wgc.is_none() && wgc_next_try.is_none_or(|t| now >= t) {
+            match super::wgc::Wgc::new(d.bounds.x as i32, d.bounds.y as i32) {
+                Ok(w) => {
+                    wgc = Some(w);
+                    wgc_err_logged = false;
+                }
+                Err(e) => {
+                    if !wgc_err_logged {
+                        log::warn!("[capture] WGC 不可用（{e}），使用 GDI，每 {}s 重试", WGC_RETRY.as_secs());
+                        wgc_err_logged = true;
+                    }
+                    wgc_next_try = Some(now + WGC_RETRY);
+                }
+            }
+        }
+        let label = path_label(policy.path(), wgc.is_some());
+        if logged_path != Some(label) {
+            log::info!("[capture] 抓屏路径 {} → {label} {} {}x{}", logged_path.unwrap_or("（开始）"), d.id, d.width, d.height);
+            *path_out.lock().unwrap_or_else(|p| p.into_inner()) = label;
+            logged_path = Some(label);
         }
         let emit_wait = last_emit.map(|t| interval.saturating_sub(t.elapsed())).unwrap_or_default();
         let gdi_wait = last_gdi.map(|t| interval.saturating_sub(t.elapsed())).unwrap_or_default();
@@ -177,7 +207,36 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
         } else {
             std::thread::sleep(gdi_wait);
         }
-        if policy.path().uses_gdi() {
+        if let (true, Some(cap)) = (policy.path().uses_gdi(), wgc.as_mut()) {
+            last_gdi = Some(Instant::now());
+            match cap.poll(&mut wgc_buf) {
+                Ok(got) => {
+                    if let Some((w, h)) = got {
+                        // 新画面换进 desk，旧的缓冲留给下一次用
+                        if let Some(old) = desk.replace(Desk { w, h, px: std::mem::take(&mut wgc_buf) }) {
+                            wgc_buf = old.px;
+                        }
+                        dirty = true;
+                        desk_from_gdi = false;
+                    }
+                    // WGC 有新画面 = 画面在变：DXGI 还一帧不给就判定 DXGI 不可用（与 GDI 看到变化同样处理）
+                    if policy.gdi_frame(got.is_some(), Instant::now()) == policy::Action::DropDxgi {
+                        log::warn!(
+                            "[capture] 画面在变化但 DXGI 一直不给帧（未接显示器？），用 WGC 抓屏 {}，{}s 后再试 DXGI",
+                            d.id,
+                            policy::FALLBACK_RETRY.as_secs()
+                        );
+                        dxgi = None;
+                    }
+                }
+                Err(e) => {
+                    log::warn!("[capture] WGC 抓屏出错（{e}），改用 GDI，{}s 后再试", WGC_RETRY.as_secs());
+                    wgc = None;
+                    wgc_next_try = Some(Instant::now() + WGC_RETRY);
+                    continue;
+                }
+            }
+        } else if policy.path().uses_gdi() {
             last_gdi = Some(Instant::now());
             match Gdi::grab(&d) {
                 Ok(g) => {

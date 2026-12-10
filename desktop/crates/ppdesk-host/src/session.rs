@@ -924,8 +924,14 @@ impl Session {
         self.res_busy = true;
         log::info!("[host] {}", if reset { "控制端要求恢复原分辨率".to_string() } else { format!("控制端要求修改分辨率为 {w}×{h}") });
         let (dir, owner, display, tx) = (self.cfg.user_data.clone(), self.cfg.conn_id.clone(), self.current.id.clone(), self.dc_tx.clone());
+        let old = (self.current.width, self.current.height);
         tokio::task::spawn_blocking(move || {
             let mut r = if reset { crate::resolution::reset(&dir, &display) } else { crate::resolution::set(&dir, &owner, &display, w, h) };
+            // 系统切换分辨率后，显示器列表要过一会儿才报新尺寸（2026-12-10 win188：改完立刻读还是旧的，没重开抓屏、鼠标映射也没更新）。
+            // 等到尺寸变了（最多 3 秒）再交给会话处理
+            if r["ok"] == true && r.get("same").is_none() {
+                wait_display_changed(&display, old, Duration::from_secs(3));
+            }
             r["reset"] = json!(reset);
             if r.get("w").is_none() {
                 r["w"] = json!(w);
@@ -1216,6 +1222,23 @@ fn accept_move_seq(seq: &mut f64, msg: &Value) -> bool {
 
 /// 被控端视频统计的间隔（与控制端 [视频] 日志一致）
 pub const VSTAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 等显示器 id 的像素尺寸不再是 old（分辨率切换生效），超时就算了（阻塞调用）
+fn wait_display_changed(id: &str, old: (u32, u32), timeout: Duration) {
+    let t0 = Instant::now();
+    loop {
+        let now = ppdesk_media::list_displays(false).into_iter().find(|d| d.id == id).map(|d| (d.width, d.height));
+        if now.is_some_and(|n| n != old) {
+            log::info!("[host] 显示器 {id} 尺寸已更新 {old:?} → {now:?}（{} ms）", t0.elapsed().as_millis());
+            return;
+        }
+        if t0.elapsed() >= timeout {
+            log::warn!("[host] 显示器 {id} 改分辨率后 {} ms 仍报旧尺寸 {old:?}", t0.elapsed().as_millis());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// 两次采样 (时刻, 抓屏帧数, 编码帧数, 发送帧数) → (抓屏, 编码, 发送) 帧率
 pub fn vstat_rates(prev: (Instant, u64, u64, u64), cur: (Instant, u64, u64, u64)) -> (f64, f64, f64) {
