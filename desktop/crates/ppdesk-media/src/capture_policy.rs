@@ -120,26 +120,45 @@ impl CapturePolicy {
         self.since = None;
     }
 
-    /// DXGI 给出了一次画面更新：攒够 [`DXGI_FRAMES_TO_TRUST`] 次才只用 DXGI
-    pub fn dxgi_frame(&mut self) {
-        self.dxgi_frames = self.dxgi_frames.saturating_add(1);
-        if self.path == Path::DxgiPending && self.dxgi_frames >= DXGI_FRAMES_TO_TRUST {
-            self.path = Path::Dxgi;
-            self.gdi_changes = 0;
+    /// DXGI 给出了一次画面更新
+    pub fn dxgi_frame(&mut self, now: Instant) -> Action {
+        if self.path == Path::DxgiPending && self.counting(now) {
+            self.dxgi_frames = self.dxgi_frames.saturating_add(1);
         }
+        self.decide(now)
     }
 
-    /// GDI 抓了一帧；`changed` = 与上一帧 GDI 画面不同（第一帧传 false）
+    /// GDI / WGC 抓了一帧；`changed` = 画面有变化（GDI：与上一帧不同；WGC：有新帧。第一帧传 false）
     pub fn gdi_frame(&mut self, changed: bool, now: Instant) -> Action {
-        if self.path != Path::DxgiPending || !changed {
+        if self.path == Path::DxgiPending && changed && self.counting(now) {
+            self.gdi_changes = self.gdi_changes.saturating_add(1);
+        }
+        self.decide(now)
+    }
+
+    /// DXGI 建好 [`PENDING_MIN`] 之后才开始比（启动时 DXGI / WGC 都会吐几帧，不算数）
+    fn counting(&self, now: Instant) -> bool {
+        self.since.is_some_and(|t| now.saturating_duration_since(t) >= PENDING_MIN)
+    }
+
+    /// 比较 DXGI 与 GDI / WGC 看到的画面变化：
+    /// - DXGI 给了至少 [`DXGI_FRAMES_TO_TRUST`] 次、且不少于另一边的一半 → 只用 DXGI；
+    /// - 另一边看到至少 [`GDI_CHANGES_TO_GIVE_UP`] 次变化、DXGI 不到一半 → DXGI 不可用，[`FALLBACK_RETRY`] 后再试。
+    ///   画面静止（两边都没有变化）时一直等，期间 GDI / WGC 出画面。
+    fn decide(&mut self, now: Instant) -> Action {
+        if self.path != Path::DxgiPending {
             return Action::None;
         }
-        self.gdi_changes += 1;
-        let waited = self.since.is_some_and(|t| now.saturating_duration_since(t) >= PENDING_MIN);
-        if self.gdi_changes >= GDI_CHANGES_TO_GIVE_UP && waited {
+        let (d, c) = (self.dxgi_frames, self.gdi_changes);
+        if d >= DXGI_FRAMES_TO_TRUST && d.saturating_mul(2) >= c {
+            self.path = Path::Dxgi;
+            return Action::None;
+        }
+        if c >= GDI_CHANGES_TO_GIVE_UP && d.saturating_mul(2) < c {
             self.path = Path::GdiFallback;
             self.since = Some(now);
             self.gdi_changes = 0;
+            self.dxgi_frames = 0;
             return Action::DropDxgi;
         }
         Action::None
@@ -154,28 +173,6 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    fn trust(p: &mut CapturePolicy) {
-        for _ in 0..DXGI_FRAMES_TO_TRUST {
-            p.dxgi_frame();
-        }
-    }
-
-    #[test]
-    fn few_dxgi_frames_do_not_win() {
-        // win188：WGC 启动时 DXGI 吐了 2 帧，之后再也不给；画面在变 → 仍判定 DXGI 不可用，不能冻住
-        let t0 = Instant::now();
-        let mut p = CapturePolicy::new();
-        p.dxgi_created(t0);
-        p.dxgi_frame();
-        p.dxgi_frame();
-        assert_eq!(p.path(), Path::DxgiPending);
-        assert!(p.path().uses_gdi());
-        for i in 0..GDI_CHANGES_TO_GIVE_UP as u64 {
-            p.gdi_frame(true, t0 + PENDING_MIN + ms(i));
-        }
-        assert_eq!(p.path(), Path::GdiFallback);
-    }
-
     #[test]
     fn static_screen_never_gives_up_dxgi() {
         // 正常机器、画面静止：DXGI 一直超时，GDI 比对也一直相同 → 永远不判定 DXGI 不可用
@@ -184,31 +181,57 @@ mod tests {
         assert!(p.should_try_dxgi(t0));
         p.dxgi_created(t0);
         assert_eq!(p.path(), Path::DxgiPending);
-        assert!(p.path().uses_gdi(), "等首帧期间用 GDI 出画面，控制端不黑屏");
+        assert!(p.path().uses_gdi(), "等首帧期间用 GDI / WGC 出画面，控制端不黑屏");
         for i in 0..600 {
             assert_eq!(p.gdi_frame(false, t0 + ms(33 * i)), Action::None);
         }
         assert_eq!(p.path(), Path::DxgiPending);
-        // 用户一动，DXGI 连续给出画面 → 只用 DXGI
-        trust(&mut p);
+        // 用户一动，两边都看到变化、DXGI 跟得上 → 只用 DXGI
+        let t1 = t0 + ms(20_000);
+        for i in 0..DXGI_FRAMES_TO_TRUST as u64 {
+            p.gdi_frame(true, t1 + ms(33 * i));
+            p.dxgi_frame(t1 + ms(33 * i + 1));
+        }
         assert_eq!(p.path(), Path::Dxgi);
         assert!(!p.path().uses_gdi());
         assert_eq!(p.path().label(), "DXGI");
+        // 之后即使误调用也不会降级
+        assert_eq!(p.gdi_frame(true, t1 + ms(5000)), Action::None);
+        assert_eq!(p.path(), Path::Dxgi);
     }
 
     #[test]
-    fn dxgi_frame_soon_after_changes_wins() {
-        // 画面开始变化，DXGI 在判定前给出画面
+    fn startup_burst_does_not_count() {
+        // 2026-12-10 win188（没接显示器）：WGC 启动后 1 秒内 DXGI 吐了 5 帧，之后 0 帧 → 不能因此只用 DXGI（画面会冻住）
         let t0 = Instant::now();
         let mut p = CapturePolicy::new();
         p.dxgi_created(t0);
-        assert_eq!(p.gdi_frame(true, t0 + ms(100)), Action::None);
-        assert_eq!(p.gdi_frame(true, t0 + ms(200)), Action::None);
-        trust(&mut p);
-        assert_eq!(p.path(), Path::Dxgi);
-        // 之后 GDI 不再被调用；即使误调用也不会降级
-        assert_eq!(p.gdi_frame(true, t0 + ms(5000)), Action::None);
-        assert_eq!(p.path(), Path::Dxgi);
+        for i in 0..6 {
+            p.dxgi_frame(t0 + ms(150 * i));
+            p.gdi_frame(true, t0 + ms(150 * i + 1));
+        }
+        assert_eq!(p.path(), Path::DxgiPending);
+        // 之后只有 WGC 有新帧
+        let mut act = Action::None;
+        for i in 0..GDI_CHANGES_TO_GIVE_UP as u64 {
+            act = p.gdi_frame(true, t0 + PENDING_MIN + ms(40 * i));
+        }
+        assert_eq!(act, Action::DropDxgi);
+        assert_eq!(p.path(), Path::GdiFallback);
+    }
+
+    #[test]
+    fn sparse_dxgi_frames_lose() {
+        // DXGI 偶尔给一帧、WGC 一直有新帧：DXGI 不到一半 → 不可用
+        let t0 = Instant::now();
+        let mut p = CapturePolicy::new();
+        p.dxgi_created(t0);
+        let t1 = t0 + PENDING_MIN;
+        p.dxgi_frame(t1);
+        p.gdi_frame(true, t1 + ms(10));
+        p.gdi_frame(true, t1 + ms(20));
+        assert_eq!(p.path(), Path::DxgiPending, "1 帧对 2 次变化：还在一半以内，继续看");
+        assert_eq!(p.gdi_frame(true, t1 + ms(30)), Action::DropDxgi);
     }
 
     #[test]
@@ -217,18 +240,22 @@ mod tests {
         let t0 = Instant::now();
         let mut p = CapturePolicy::new();
         p.dxgi_created(t0);
-        // 变化够多但还没等够 PENDING_MIN：不降级
+        // 没等够 PENDING_MIN 的变化不算
         for i in 1..=5 {
             assert_eq!(p.gdi_frame(true, t0 + ms(100 * i)), Action::None);
         }
-        assert_eq!(p.gdi_frame(true, t0 + PENDING_MIN), Action::DropDxgi);
+        let mut act = Action::None;
+        for i in 0..GDI_CHANGES_TO_GIVE_UP as u64 {
+            act = p.gdi_frame(true, t0 + PENDING_MIN + ms(i));
+        }
+        assert_eq!(act, Action::DropDxgi);
         assert_eq!(p.path(), Path::GdiFallback);
         assert!(p.path().uses_gdi());
-        let t1 = t0 + PENDING_MIN;
+        let t1 = t0 + PENDING_MIN + ms(2);
         assert!(!p.should_try_dxgi(t1 + CREATE_RETRY));
         assert!(!p.should_try_dxgi(t1 + FALLBACK_RETRY - ms(1)));
         assert!(p.should_try_dxgi(t1 + FALLBACK_RETRY));
-        // 重试：建好后重新进入等待首帧
+        // 重试：建好后重新比较
         p.dxgi_created(t1 + FALLBACK_RETRY);
         assert_eq!(p.path(), Path::DxgiPending);
     }
@@ -259,11 +286,10 @@ mod tests {
         let t0 = Instant::now();
         let mut p = CapturePolicy::new();
         p.dxgi_created(t0);
-        trust(&mut p);
         p.dxgi_lost();
         assert_eq!(p.path(), Path::Gdi);
         assert!(p.should_try_dxgi(t0));
         p.dxgi_created(t0);
-        assert_eq!(p.path(), Path::DxgiPending, "重建后同样要等首帧，期间 GDI 顶上");
+        assert_eq!(p.path(), Path::DxgiPending, "重建后同样要先比较，期间 GDI / WGC 顶上");
     }
 }

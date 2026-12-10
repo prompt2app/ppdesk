@@ -194,7 +194,9 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
                 Ok(true) => {
                     dirty = true;
                     desk_from_gdi = false;
-                    policy.dxgi_frame();
+                    if policy.dxgi_frame(Instant::now()) == policy::Action::DropDxgi {
+                        dxgi = None;
+                    }
                 }
                 Ok(false) => {}
                 Err(e) => {
