@@ -275,6 +275,14 @@ impl ppdesk_core::Ui for TauriUi {
                     let _ = w.set_focus();
                 }
             }
+            Effect::ReloadViewer { label } => {
+                if let Some(w) = self.app.get_webview_window(&label) {
+                    // 与页面里「重新连接」按钮相同：location.reload()
+                    if let Err(e) = w.eval("window.location.reload()") {
+                        log::warn!("[session] 重新加载控制端窗口失败 {e}");
+                    }
+                }
+            }
             Effect::CloseViewerWindow { label } => {
                 if let Some(w) = self.app.get_webview_window(&label) {
                     let _ = w.close();

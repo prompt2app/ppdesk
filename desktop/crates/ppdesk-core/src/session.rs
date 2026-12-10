@@ -87,6 +87,10 @@ pub enum Effect {
     FocusViewer {
         label: String,
     },
+    /// 重新加载 viewer 窗口（等同窗口里点「重新连接」：页面再次加载后 viewer_page_loaded 用新 connId 重新发起）
+    ReloadViewer {
+        label: String,
+    },
     CloseViewerWindow {
         label: String,
     },
@@ -495,6 +499,19 @@ impl SessionManager {
         }
         if let Some(c) = self.controllers.iter().find(|c| c.peer_id == id && c.state != CState::Ended) {
             let label = c.label.clone();
+            self.fx(Effect::FocusViewer { label });
+            return json!({"ok": true});
+        }
+        // 同一设备的会话已断开、窗口还开着（停在「已断开」页）：复用这个窗口重新连接，不再多开一个（TB-3522）
+        if let Some(i) = self.controllers.iter().rposition(|c| c.peer_id == id && c.state == CState::Ended && !c.allow_close) {
+            let label = self.controllers[i].label.clone();
+            if self.controllers[i].loads > 0 {
+                // 和「重新连接」一样重载页面，页面加载完由 viewer_page_loaded 换新 connId 发起连接
+                self.fx(Effect::ReloadViewer { label: label.clone() });
+            } else {
+                // 页面还没加载完：直接用新 connId 重新发起，页面加载后照常订阅
+                self.restart_controller(i);
+            }
             self.fx(Effect::FocusViewer { label });
             return json!({"ok": true});
         }

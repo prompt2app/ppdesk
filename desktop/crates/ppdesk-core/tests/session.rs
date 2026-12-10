@@ -826,3 +826,50 @@ fn old_host_without_matched_still_saves_fixed() {
         assert_eq!(b.sm.store.has_device_password("111111111"), want, "matched = {matched:?}");
     }
 }
+
+/// TB-3522：同一设备断开后（窗口停在「已断开」页）再从主界面连接，复用原窗口，不再多开一个
+#[test]
+fn connect_again_after_ended_reuses_window() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "A", &clock);
+    let mut b = node("222222222", "B", &clock);
+    let mut srv = Server::default();
+    let label = open(&mut srv, &mut a, &mut b);
+    let old = b.sm.controller_by_label(&label).unwrap().conn_id.clone();
+    // 网络中断等：viewer 判定会话结束，窗口保留
+    b.sm.viewer_ended(&label, "ice-failed");
+    srv.pump(&mut [&mut a, &mut b]);
+    assert_eq!(b.sm.controller_by_label(&label).unwrap().state, CState::Ended);
+    b.sm.take_effects();
+    b.fx.clear();
+    // 主界面再点连接同一设备
+    assert_eq!(b.sm.connect("111111111")["ok"], true);
+    let fx = b.sm.take_effects();
+    assert!(!fx.iter().any(|e| matches!(e, Effect::OpenViewer { .. })), "不应再开新窗口: {fx:?}");
+    assert!(fx.iter().any(|e| matches!(e, Effect::ReloadViewer { label: l } if *l == label)));
+    assert!(fx.iter().any(|e| matches!(e, Effect::FocusViewer { label: l } if *l == label)));
+    // 窗口重载完成 → 用新 connId 重新发起
+    b.sm.viewer_page_load_started(&label);
+    b.sm.viewer_page_loaded(&label);
+    srv.pump(&mut [&mut a, &mut b]);
+    let new = b.sm.controller_by_label(&label).unwrap().conn_id.clone();
+    assert_ne!(old, new);
+    assert!(srv.sent_by("222222222", |m| m["type"] == "connect" && m["connId"] == new.as_str()).len() == 1);
+}
+
+/// 已在关闭中的断开窗口不复用，照常开新窗口
+#[test]
+fn connect_after_closing_window_opens_new() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "A", &clock);
+    let mut b = node("222222222", "B", &clock);
+    let mut srv = Server::default();
+    let label = open(&mut srv, &mut a, &mut b);
+    b.sm.viewer_close(&label, "user");
+    srv.pump(&mut [&mut a, &mut b]);
+    b.sm.take_effects();
+    assert_eq!(b.sm.connect("111111111")["ok"], true);
+    let fx = b.sm.take_effects();
+    assert!(fx.iter().any(|e| matches!(e, Effect::OpenViewer { label: l, .. } if *l != label)));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::ReloadViewer { .. })));
+}
