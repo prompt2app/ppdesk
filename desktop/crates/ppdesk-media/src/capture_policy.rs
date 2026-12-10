@@ -24,6 +24,10 @@ pub const PENDING_MIN: Duration = Duration::from_secs(2);
 /// DXGI 至少给出这么多次画面更新才只用它。没接显示器时 DXGI 偶尔也会吐一两帧（启动 WGC 时 DWM 刷新一下），
 /// 0.2.3 测试包「给过一帧就只用 DXGI」→ 之后 0 帧，画面整场冻住（2026-12-10 win188：456 秒只抓到 2 帧）
 pub const DXGI_FRAMES_TO_TRUST: u32 = 5;
+/// 只用 DXGI 时多久没出帧就用 GDI 抽查一次画面（两次抽查之间画面变了、DXGI 却一帧没给 → DXGI 已经不出帧）。
+/// 为什么需要：别的程序（另一个会话、OBS 等）开着 WGC 时，没接显示器的机器上 DXGI 也会出帧，
+/// 开头比较时被判定可用，那个 WGC 一关 DXGI 就 0 帧、画面整场冻住（2026-12-10 win188：上一个会话还没清理完时连进来）
+pub const PROBE_EVERY: Duration = Duration::from_millis(1500);
 
 /// 当前抓屏路径
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +81,11 @@ pub struct CapturePolicy {
     gdi_changes: u32,
     /// 本次 DXGI 建好后给出的画面更新次数
     dxgi_frames: u32,
+    /// Dxgi：上次 DXGI 出帧 / 上次 GDI 抽查的时刻
+    last_dxgi_frame: Option<Instant>,
+    last_probe: Option<Instant>,
+    /// Dxgi：上次抽查之后 DXGI 一帧都没给过（这次抽查与上次比较才有意义）
+    probe_armed: bool,
 }
 
 impl Default for CapturePolicy {
@@ -87,7 +96,15 @@ impl Default for CapturePolicy {
 
 impl CapturePolicy {
     pub fn new() -> CapturePolicy {
-        CapturePolicy { path: Path::Gdi, since: None, gdi_changes: 0, dxgi_frames: 0 }
+        CapturePolicy {
+            path: Path::Gdi,
+            since: None,
+            gdi_changes: 0,
+            dxgi_frames: 0,
+            last_dxgi_frame: None,
+            last_probe: None,
+            probe_armed: false,
+        }
     }
 
     pub fn path(&self) -> Path {
@@ -128,6 +145,8 @@ impl CapturePolicy {
 
     /// DXGI 给出了一次画面更新
     pub fn dxgi_frame(&mut self, now: Instant) -> Action {
+        self.last_dxgi_frame = Some(now);
+        self.probe_armed = false;
         if self.path == Path::DxgiPending && self.counting(now) {
             self.dxgi_frames = self.dxgi_frames.saturating_add(1);
         }
@@ -140,6 +159,30 @@ impl CapturePolicy {
             self.gdi_changes = self.gdi_changes.saturating_add(1);
         }
         self.decide(now)
+    }
+
+    /// 只用 DXGI 时，现在要不要用 GDI 抽查一次画面（DXGI [`PROBE_EVERY`] 没出帧、距上次抽查也过了这么久）
+    pub fn probe_due(&self, now: Instant) -> bool {
+        let old = |t: Option<Instant>| t.is_none_or(|t| now.saturating_duration_since(t) >= PROBE_EVERY);
+        self.path == Path::Dxgi && old(self.last_dxgi_frame) && old(self.last_probe)
+    }
+
+    /// GDI 抽查结果：`changed` = 与上次抽查的画面不同。两次抽查之间 DXGI 一帧没给、画面却变了 → DXGI 不出帧了
+    pub fn probe_result(&mut self, changed: bool, now: Instant) -> Action {
+        self.last_probe = Some(now);
+        if self.path != Path::Dxgi {
+            return Action::None;
+        }
+        if changed && self.probe_armed {
+            self.path = Path::GdiFallback;
+            self.since = Some(now);
+            self.gdi_changes = 0;
+            self.dxgi_frames = 0;
+            self.probe_armed = false;
+            return Action::DropDxgi;
+        }
+        self.probe_armed = true;
+        Action::None
     }
 
     /// DXGI 建好 [`PENDING_MIN`] 之后才开始比（启动时 DXGI / WGC 都会吐几帧，不算数）
@@ -158,6 +201,9 @@ impl CapturePolicy {
         let (d, c) = (self.dxgi_frames, self.gdi_changes);
         if d >= DXGI_FRAMES_TO_TRUST && d.saturating_mul(2) >= c {
             self.path = Path::Dxgi;
+            self.last_dxgi_frame = Some(now);
+            self.last_probe = None;
+            self.probe_armed = false;
             return Action::None;
         }
         if c >= GDI_CHANGES_TO_GIVE_UP && d.saturating_mul(2) < c {
@@ -315,5 +361,50 @@ mod tests {
         p.dxgi_created(t0 + ms(60_000));
         p.dxgi_frame(t0 + ms(60_000) + PENDING_MIN);
         assert!(!p.path().uses_wgc());
+    }
+
+    #[test]
+    fn dxgi_stalls_later_are_caught_by_gdi_probe() {
+        // 开头 DXGI 跟得上（别的程序开着 WGC），之后 DXGI 不出帧而画面在变 → 抽查两次发现，改用 WGC / GDI
+        let t0 = Instant::now();
+        let mut p = CapturePolicy::new();
+        p.dxgi_created(t0);
+        for i in 0..DXGI_FRAMES_TO_TRUST as u64 {
+            p.dxgi_frame(t0 + PENDING_MIN + ms(10 * i));
+        }
+        assert_eq!(p.path(), Path::Dxgi);
+        let t1 = t0 + PENDING_MIN + ms(100);
+        assert!(!p.probe_due(t1), "刚出过帧不抽查");
+        let t2 = t1 + PROBE_EVERY;
+        assert!(p.probe_due(t2));
+        assert_eq!(p.probe_result(true, t2), Action::None, "第一次抽查只做基准");
+        assert!(!p.probe_due(t2 + ms(100)));
+        let t3 = t2 + PROBE_EVERY;
+        assert!(p.probe_due(t3));
+        assert_eq!(p.probe_result(true, t3), Action::DropDxgi);
+        assert_eq!(p.path(), Path::GdiFallback);
+        assert!(p.path().uses_wgc());
+    }
+
+    #[test]
+    fn static_screen_probe_keeps_dxgi() {
+        // 正常机器画面静止：抽查画面不变 → 一直用 DXGI；中间 DXGI 出过帧则重新做基准
+        let t0 = Instant::now();
+        let mut p = CapturePolicy::new();
+        p.dxgi_created(t0);
+        for i in 0..DXGI_FRAMES_TO_TRUST as u64 {
+            p.dxgi_frame(t0 + PENDING_MIN + ms(10 * i));
+        }
+        let mut t = t0 + ms(10_000);
+        for _ in 0..20 {
+            assert!(p.probe_due(t));
+            assert_eq!(p.probe_result(false, t), Action::None);
+            t += PROBE_EVERY;
+        }
+        // DXGI 出了一帧（画面在变且 DXGI 跟上了），下一次抽查画面不同也只做基准
+        p.dxgi_frame(t);
+        t += PROBE_EVERY;
+        assert_eq!(p.probe_result(true, t), Action::None);
+        assert_eq!(p.path(), Path::Dxgi);
     }
 }

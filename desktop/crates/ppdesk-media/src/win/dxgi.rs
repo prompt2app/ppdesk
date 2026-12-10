@@ -15,6 +15,8 @@
 //! - **等 DXGI 首帧期间（[`Path::DxgiPending`]）不开 WGC，WGC 在用时也不重试 DXGI**：没接显示器时 WGC 开着 DXGI 也会出帧
 //!   （WGC 让 DWM 一直合成），一关 WGC 就又 0 帧。0.2.3 测试包两边同时开着比较，结果判定 DXGI 可用、关掉 WGC，
 //!   画面整场冻住（2026-12-10 win188 两次复现）。所以「有没有显示器」只用 DXGI 和 GDI 比，判定没有就一直用 WGC。
+//! - 只用 DXGI 后，DXGI 每 1.5 秒没出帧就用 GDI 抽查一次画面，两次抽查之间画面变了而 DXGI 没给帧 → 改用 WGC
+//!   （别的程序开着 WGC 时开头的比较会被骗过，见 capture_policy::PROBE_EVERY）。
 //! - 路径变化写日志（「抓屏路径 A → B」），当前路径经 [`CaptureStream::path`] 给会话统计用。
 //! - 抓屏线程用 [`crate::catch_panic`] 包住，出错时经 [`CaptureStream::failed`] 报告，只结束本会话。
 
@@ -141,6 +143,8 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
     let mut wgc_next_try: Option<Instant> = None;
     let mut wgc_err_logged = false;
     let mut wgc_buf: Vec<u8> = vec![];
+    // 只用 DXGI 时上一次 GDI 抽查的画面
+    let mut probe_px: Option<Vec<u8>> = None;
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         // WGC 正在顶替不出帧的 DXGI 时不再试 DXGI（WGC 开着会让 DXGI 假装有帧，见文件头）
@@ -209,6 +213,18 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
                     dxgi = None;
                     policy.dxgi_lost();
                     continue;
+                }
+            }
+            // 只用 DXGI 却一阵子没出帧：用 GDI 抽查画面变没变（DXGI 中途不出帧时画面会整场冻住，见 capture_policy::PROBE_EVERY）
+            if policy.probe_due(Instant::now()) {
+                if let Ok(g) = Gdi::grab(&d) {
+                    let changed = probe_px.as_ref().is_some_and(|p| *p != g.px);
+                    probe_px = Some(g.px);
+                    if policy.probe_result(changed, Instant::now()) == policy::Action::DropDxgi {
+                        log::warn!("[capture] 画面在变化但 DXGI 不再出帧（未接显示器？），改用 WGC / GDI 抓屏 {}", d.id);
+                        dxgi = None;
+                        probe_px = None;
+                    }
                 }
             }
         } else {

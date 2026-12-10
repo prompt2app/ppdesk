@@ -122,6 +122,8 @@ async function main() {
   const [cx, cy] = w0.caption;
   const f0 = await ev('viewer', 'return window.__st.decoded();');
   const t0 = Date.now();
+  // 控制端窗口失焦会松开所有按键（正常行为），拖动前重新聚焦，避免本机别的窗口抢焦点打断拖动
+  await ev('viewer', 'return 1;', 5000, true);
   await ev('viewer', `await window.__st.drag(${cx}, ${cy}, ${cx + 400}, ${cy + 250}, 30, 1500); return 1;`, 20000);
   const f1 = await ev('viewer', 'return window.__st.decoded();');
   const fps = f0 >= 0 ? ((f1 - f0) / ((Date.now() - t0) / 1000)).toFixed(1) : '?';
@@ -137,6 +139,7 @@ async function main() {
   if (!w1.min) {
     check('找到最小化按钮', false, JSON.stringify(w1));
   } else {
+    await ev('viewer', 'return 1;', 5000, true);
     await ev('viewer', `await window.__st.click(${w1.min[0]}, ${w1.min[1]}); return 1;`, 10000);
     await sleep(3000);
     const w2 = hostWin('info');
