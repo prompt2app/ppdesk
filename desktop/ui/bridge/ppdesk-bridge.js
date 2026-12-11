@@ -80,6 +80,25 @@
   // 提示条：Windows 的 WebView2 会把 overlay.css 里的 -webkit-app-region: drag 当成标题栏，
   // 在上面右键弹出系统窗口菜单（还原 / 移动 / 大小 / 关闭 Alt+F4），收不到页面的 contextmenu（我们的「隐藏 / 断开」菜单）。
   // 拖动已由上面的 startDragging 实现，这里把提示条的 app-region 关掉（overlay.css 是从 Electron 同步的生成物，不能手改）
+  // 小标签：按住移动超过 4px 就拖动窗口，没移动松开就是「点一下」→ 展开成完整条
+  if (kind === 'overlay') {
+    var miniDown = null;
+    document.addEventListener('mousedown', function (e) {
+      miniDown = e.button === 0 && e.target && e.target.closest && e.target.closest('#mini') ? { x: e.screenX, y: e.screenY } : null;
+    });
+    document.addEventListener('mousemove', function (e) {
+      if (!miniDown || !(e.buttons & 1)) return;
+      if (Math.abs(e.screenX - miniDown.x) + Math.abs(e.screenY - miniDown.y) < 4) return;
+      miniDown = null;
+      var w = currentWin();
+      if (w && w.startDragging) w.startDragging().catch(function () {});
+    });
+    document.addEventListener('mouseup', function (e) {
+      var d = miniDown;
+      miniDown = null;
+      if (d && e.button === 0) T.core.invoke('overlay_expand').catch(function () {});
+    });
+  }
   if (kind === 'overlay') {
     var noDrag = document.createElement('style');
     noDrag.textContent = '.bar, .mini, .bar * { -webkit-app-region: no-drag !important; }';

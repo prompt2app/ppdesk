@@ -68,13 +68,14 @@
   <!-- 顶部悬浮工具栏 -->
   <div id="toolbar-wrap">
     <div id="toolbar" role="toolbar" aria-label="远程控制工具栏">
-      <div class="tb-peer" title="对方设备">
+      <div class="tb-peer" id="tb-peer" title="对方设备">
         <span class="dot"></span><span id="tb-peer-name"></span>
       </div>
       <span class="tb-sep"></span>
 
-      <div class="tb-item has-menu" id="menu-display">
-        <button class="tb-btn" data-menu="display" title="显示器">
+      <!-- 只有对方有多个显示器时才显示 -->
+      <div class="tb-item has-menu" id="menu-display" hidden>
+        <button class="tb-btn" data-menu="display" title="切换显示器">
           <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
           <span id="tb-display-label">显示器</span>
           <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
@@ -82,64 +83,9 @@
         <div class="menu" id="display-list"></div>
       </div>
 
-      <div class="tb-item has-menu" id="menu-quality">
-        <button class="tb-btn" data-menu="quality" title="画质">
-          <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
-          <span id="tb-quality-label">均衡</span>
-          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
-        </button>
-        <div class="menu" id="quality-list">
-          <button class="menu-item" data-quality="smooth"><span class="check"></span>流畅<small>2 Mbps · 30 帧</small></button>
-          <button class="menu-item" data-quality="balanced"><span class="check"></span>均衡<small>5 Mbps · 60 帧</small></button>
-          <button class="menu-item" data-quality="hd"><span class="check"></span>高清<small>12 Mbps · 60 帧</small></button>
-        </div>
-      </div>
-
-      <div class="tb-item has-menu" id="menu-res">
-        <button class="tb-btn" data-menu="res" title="分辨率：修改对方屏幕分辨率 / 传输清晰度">
-          <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M7 21h10"/><path d="M8.5 11h7M8.5 11l2-2M8.5 11l2 2M15.5 11l-2-2M15.5 11l-2 2"/></svg>
-          <span id="tb-res-label">分辨率</span>
-          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
-        </button>
-        <div class="menu res-menu" id="res-list"></div>
-      </div>
-
-      <button class="tb-btn" id="btn-scale" data-action="scale" title="切换 适应窗口 / 原始大小">
-        <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
-        <span id="tb-scale-label">适应窗口</span>
-      </button>
-
       <button class="tb-btn icon-only" id="btn-fullscreen" data-action="fullscreen" title="全屏">
         <svg class="ic-enter" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
         <svg class="ic-exit" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
-      </button>
-
-      <div class="tb-item has-menu" id="menu-keys">
-        <button class="tb-btn" data-menu="keys" title="快捷键">
-          <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
-          <span>快捷键</span>
-          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
-        </button>
-        <div class="menu" id="keys-list"></div>
-      </div>
-
-      <div class="tb-item has-menu" id="menu-cursor">
-        <button class="tb-btn" data-menu="cursor" title="鼠标指针：只看对方画面里的指针 / 显示本机指针">
-          <svg viewBox="0 0 24 24"><path d="M6 3l12 10.5-5.5.8 3.2 6.4-2.6 1.3-3.2-6.4L6 19.5z"/></svg>
-          <span>指针</span>
-          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
-        </button>
-        <div class="menu cursor-menu" id="cursor-list">
-          <button class="menu-item" data-cursor-mode="remote"><span class="check"></span>只显示对方的指针<small>推荐</small></button>
-          <button class="menu-item" data-cursor-mode="local"><span class="check"></span>显示本机指针</button>
-          <div class="menu-note" id="cursor-note"></div>
-        </div>
-      </div>
-
-      <button class="tb-btn" id="btn-clip" data-action="clip" title="剪贴板同步">
-        <svg viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 11h6M9 15h4"/></svg>
-        <span>剪贴板</span>
-        <span class="switch" aria-hidden="true"><span></span></span>
       </button>
 
       <button class="tb-btn" id="btn-file" data-action="file" title="发送文件到对方电脑（也可直接拖入窗口）">
@@ -148,23 +94,60 @@
       </button>
       <input type="file" id="file-input" multiple hidden>
 
+      <!-- 更多：不常用的设置都收在这里，子菜单鼠标移上去展开 -->
+      <div class="tb-item has-menu" id="menu-more">
+        <button class="tb-btn" data-menu="more" title="更多设置">
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>
+          <span>更多</span>
+          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+        </button>
+        <div class="menu more-menu" id="more-list">
+          <div class="sub" id="menu-quality">
+            <button class="menu-item sub-head" data-sub>画质<small id="tb-quality-label">均衡</small><span class="arrow">›</span></button>
+            <div class="menu" id="quality-list">
+              <button class="menu-item" data-quality="smooth"><span class="check"></span>流畅<small>2 Mbps · 30 帧</small></button>
+              <button class="menu-item" data-quality="balanced"><span class="check"></span>均衡<small>5 Mbps · 60 帧</small></button>
+              <button class="menu-item" data-quality="hd"><span class="check"></span>高清<small>12 Mbps · 60 帧</small></button>
+            </div>
+          </div>
+          <div class="sub" id="menu-res">
+            <button class="menu-item sub-head" data-sub title="修改对方屏幕分辨率 / 传输清晰度">分辨率<span class="arrow">›</span></button>
+            <div class="menu res-menu" id="res-list"></div>
+          </div>
+          <div class="sub" id="menu-keys">
+            <button class="menu-item sub-head" data-sub>快捷键<small>Ctrl+Alt+Del 等</small><span class="arrow">›</span></button>
+            <div class="menu" id="keys-list"></div>
+          </div>
+          <div class="sub" id="menu-cursor">
+            <button class="menu-item sub-head" data-sub>鼠标指针<span class="arrow">›</span></button>
+            <div class="menu cursor-menu" id="cursor-list">
+              <button class="menu-item" data-cursor-mode="remote"><span class="check"></span>只显示对方的指针<small>推荐</small></button>
+              <button class="menu-item" data-cursor-mode="local"><span class="check"></span>显示本机指针</button>
+              <div class="menu-note" id="cursor-note"></div>
+            </div>
+          </div>
+          <div class="menu-sep"></div>
+          <button class="menu-item" id="btn-scale" data-action="scale" title="切换 适应窗口 / 原始大小">画面大小<small id="tb-scale-label">适应窗口</small></button>
+          <button class="menu-item" id="btn-clip" data-action="clip" title="剪贴板同步">剪贴板同步<span class="switch" aria-hidden="true"><span></span></span></button>
+          <button class="menu-item" id="btn-pin" data-action="pin" title="固定工具栏（不自动收起）" aria-pressed="false">固定工具栏<span class="switch" aria-hidden="true"><span></span></span></button>
+        </div>
+      </div>
+
       <span class="tb-sep"></span>
-      <div class="tb-stats" id="tb-stats" title="延迟 · 码率 · 分辨率 · 帧率 · 连接类型">
-        <span id="st-rtt">-- ms</span>
-        <span id="st-bitrate">--</span>
-        <span id="st-res">--</span>
-        <span id="st-fps">-- fps</span>
+      <!-- 只显示 连接方式 + 延迟；码率、分辨率、帧率在悬停提示里 -->
+      <div class="tb-stats" id="tb-stats" title="延迟 · 连接方式">
         <span id="st-path" class="path"></span>
-        <span id="st-abr" class="abr" hidden>自动降码率</span>
+        <span id="st-rtt">-- ms</span>
+        <span id="st-abr" class="abr" hidden>降码率</span>
+        <span id="st-bitrate" hidden>--</span>
+        <span id="st-res" hidden>--</span>
+        <span id="st-fps" hidden>-- fps</span>
       </div>
       <span class="tb-sep"></span>
 
       <button class="tb-btn danger" id="btn-disconnect" data-action="disconnect" title="断开连接">
         <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.3 7.5a8 8 0 1011.4 0"/></svg>
         <span>断开</span>
-      </button>
-      <button class="tb-btn icon-only" id="btn-pin" data-action="pin" title="固定工具栏（不自动收起）" aria-pressed="false">
-        <svg viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/></svg>
       </button>
       <button class="tb-btn" id="btn-collapse" data-action="collapse" title="收起工具栏（鼠标移到顶部可再展开）">
         <svg viewBox="0 0 24 24"><path d="M7 14l5-5 5 5"/></svg>

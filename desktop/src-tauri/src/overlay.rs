@@ -295,7 +295,7 @@ impl OverlayMgr {
         });
     }
 
-    /// 右键提示条（完整条；小标签点击穿透收不到右键）：弹「隐藏提示条 / 断开此远程控制 / 全部断开」菜单，
+    /// 右键提示条（完整条或小标签）：弹「隐藏提示条 / 断开此远程控制 / 全部断开」菜单，
     /// 与 Electron 版 3577447 / 6c525c7 相同。菜单点击在 [`crate::ui::setup_menu`] 的 on_menu_event 里按 `ovm:` 前缀分派
     pub fn context_menu(&self, app: &AppHandle, conn_id: Option<&str>) {
         let (can_hide, ids) = {
@@ -325,6 +325,18 @@ impl OverlayMgr {
             }
             Err(e) => log::warn!("[overlay] 建右键菜单失败 {e}"),
         }
+    }
+
+    /// 点小标签：展开成完整条
+    pub fn expand(&self, app: &AppHandle) {
+        self.with(app, |inner| {
+            let next = lg::expand(inner.st);
+            if next == inner.st {
+                return None;
+            }
+            inner.st = next;
+            apply(app, inner, false)
+        });
     }
 
     /// 托盘「显示提示条」

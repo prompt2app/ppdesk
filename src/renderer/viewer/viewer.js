@@ -130,6 +130,12 @@
     if (phase !== 'streaming') { closeMenus(); document.body.classList.remove('dragging'); }
   }
 
+  /** 工具栏只放设备名（没有名字时放 ID），完整的名字和 ID 在悬停提示里 */
+  function renderPeerName() {
+    $('tb-peer-name').textContent = st.hostName || R.formatId(st.peerId);
+    $('tb-peer').title = '对方设备：' + peerLabel();
+  }
+
   function peerLabel() {
     var id = R.formatId(st.peerId);
     return st.hostName ? st.hostName + '（' + id + '）' : id;
@@ -347,7 +353,7 @@
     st.hasChallenge = true;
     if (typeof data.hostName === 'string' && data.hostName) st.hostName = data.hostName;
     if (typeof data.hostPlatform === 'string') st.hostPlatform = data.hostPlatform;
-    $('tb-peer-name').textContent = peerLabel();
+    renderPeerName();
     renderKeysMenu();
     if (data.autoAuth) {
       // 正在用保存的密码自动认证：不弹输入框，显示等待；失败时会收到 auth-result（savedInvalid）和新的 challenge
@@ -886,6 +892,8 @@
       list.appendChild(b);
     });
     $('tb-display-label').textContent = st.displays.length > 1 ? displayName(st.currentDisplay) : '显示器';
+    // 只有一个显示器时不占工具栏位置
+    $('menu-display').hidden = st.displays.length < 2;
   }
 
   // ================================================================ 剪贴板
@@ -960,6 +968,9 @@
     $('st-res').textContent = s.width && s.height ? s.width + '×' + s.height : '--';
     $('st-fps').textContent = (s.fps || 0) + ' fps';
     renderPath(s.path, s.rtt);
+    // 工具栏只显示 连接方式 + 延迟，其余放悬停提示
+    $('tb-stats').title = '延迟：' + $('st-rtt').textContent + '\n码率：' + $('st-bitrate').textContent +
+      '\n分辨率：' + $('st-res').textContent + '\n帧率：' + $('st-fps').textContent;
     logIceStats(s);
   }
 
@@ -1359,7 +1370,7 @@
 
   function closeMenus() {
     var had = false;
-    Array.prototype.forEach.call(document.querySelectorAll('.tb-item.open'), function (el) { el.classList.remove('open'); had = true; });
+    Array.prototype.forEach.call(document.querySelectorAll('.tb-item.open, .sub.open'), function (el) { el.classList.remove('open'); had = true; });
     if (had && typeof tbScheduleHide === 'function') tbScheduleHide();
   }
 
@@ -1553,6 +1564,15 @@
 
 
   toolbar.addEventListener('click', function (e) {
+    // 「更多」里的子菜单标题：点一下展开 / 收起（鼠标移上去也会展开），菜单本身不关
+    var subHead = e.target.closest('[data-sub]');
+    if (subHead) {
+      var sub = subHead.parentElement;
+      var subOpen = sub.classList.contains('open');
+      Array.prototype.forEach.call(document.querySelectorAll('.sub.open'), function (el) { el.classList.remove('open'); });
+      if (!subOpen) sub.classList.add('open');
+      return;
+    }
     var menuBtn = e.target.closest('[data-menu]');
     if (menuBtn) {
       var item = menuBtn.parentElement;
@@ -2023,7 +2043,7 @@
     Array.prototype.forEach.call(document.querySelectorAll('.peer-id-text'), function (el) {
       el.textContent = R.formatId(st.peerId);
     });
-    $('tb-peer-name').textContent = R.formatId(st.peerId);
+    renderPeerName();
     setPhase('connecting');
     setClipSync(true);
     setQuality('balanced');
@@ -2051,7 +2071,7 @@
       Array.prototype.forEach.call(document.querySelectorAll('.peer-id-text'), function (el) {
         el.textContent = R.formatId(st.peerId);
       });
-      $('tb-peer-name').textContent = peerLabel();
+      renderPeerName();
       updateTitle(st.phase === 'connecting' ? '正在连接' : '');
       return s;
     }).catch(function (e) {

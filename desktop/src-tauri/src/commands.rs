@@ -595,6 +595,14 @@ fn overlay_hide(w: WebviewWindow, app: AppHandle) -> R<()> {
     Ok(())
 }
 
+/// 点小标签：展开成完整条
+#[tauri::command]
+fn overlay_expand(w: WebviewWindow, app: AppHandle) -> R<()> {
+    need(&w, Role::Overlay)?;
+    app.state::<crate::overlay::OverlayMgr>().expand(&app);
+    Ok(())
+}
+
 /// 右键提示条：弹「隐藏 / 断开」菜单（v = 当前展开的会话 connId，可为空）
 #[tauri::command]
 fn overlay_context_menu(w: WebviewWindow, app: AppHandle, v: Option<Value>) -> R<()> {
@@ -692,6 +700,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         overlay_disconnect,
         overlay_hide,
         overlay_context_menu,
+        overlay_expand,
         overlay_width,
         log_page,
         crate::e2e::e2e_result,

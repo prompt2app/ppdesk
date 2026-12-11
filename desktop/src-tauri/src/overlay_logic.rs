@@ -3,8 +3,8 @@
 //!
 //! 形态：
 //! - Intro  刚开始被控 / 新会话接入 / 托盘点「显示提示条」：完整条显示 [`INTRO_MS`]，让本机用户看清是谁在控制
-//! - Full   鼠标停在小标签上 [`HOVER_MS`] 后展开的完整条（可拖动、断开、隐藏），离开 [`LEAVE_MS`] 缩回
-//! - Mini   平时的小标签「● 00:12:34」：半透明、鼠标点击穿透（不挡本机操作）
+//! - Full   点一下小标签展开的完整条（可拖动、断开、隐藏），鼠标离开 [`LEAVE_MS`] 缩回
+//! - Mini   平时的小标签「● 00:12:34」：默认在屏幕底部正中，半透明；鼠标经过不展开（不挡本机操作），点一下才展开，按住可拖动
 //! - Hidden 用户点了「隐藏」：不显示，只靠托盘 / 菜单栏提示「远控中」
 //!
 //! 坐标单位：调用方传入的物理像素；尺寸常量是逻辑像素，按显示器缩放 `s` 换算。
@@ -22,12 +22,12 @@ pub const FULL_MAX_W: f64 = 760.0;
 pub const FULL_H: f64 = 42.0;
 pub const TOP_GAP: f64 = 4.0;
 pub const INTRO_MS: u64 = 3000;
-pub const HOVER_MS: u64 = 600;
-pub const LEAVE_MS: u64 = 1000;
+pub const LEAVE_MS: u64 = 1500;
 /// 拖到离屏幕左/右边缘这么近就贴边
 pub const SNAP_PX: f64 = 40.0;
-/// 默认位置：屏幕顶部偏右，小标签右边离工作区右边缘这么远（避开 Windows 窗口右上角三个按钮）
-pub const RIGHT_MARGIN: f64 = 160.0;
+/// 默认位置：屏幕底部正中（任务栏 / Dock 上方），小标签下边离工作区下边缘这么远。
+/// 以前放顶部偏右，总挡住浏览器的标签页和地址栏
+pub const BOTTOM_GAP: f64 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -61,6 +61,14 @@ pub fn hide(st: State) -> State {
     State { mode: Mode::Hidden, hover_since: 0, leave_since: 0, stay_hidden: true, ..st }
 }
 
+/// 点小标签：展开成完整条（隐藏状态下不处理）
+pub fn expand(st: State) -> State {
+    match st.mode {
+        Mode::Mini => State { mode: Mode::Full, hover_since: 0, leave_since: 0, ..st },
+        _ => st,
+    }
+}
+
 /// 托盘 / 菜单栏点「显示提示条」：完整显示 3 秒方便找到，之后缩成小标签
 pub fn show(now: u64) -> State {
     initial_state(now)
@@ -79,13 +87,12 @@ pub fn tick(st: State, now: u64, inside: bool) -> State {
                 State { mode: back, hover_since: 0, leave_since: 0, ..st }
             }
         }
+        // 鼠标经过只是变不透明（hover_since 记下），不展开；展开靠点击（[`expand`]）
         Mode::Mini => {
             if !inside {
                 State { hover_since: 0, ..st }
             } else if st.hover_since == 0 {
                 State { hover_since: now.max(1), ..st }
-            } else if now.saturating_sub(st.hover_since) >= HOVER_MS {
-                State { mode: Mode::Full, hover_since: 0, leave_since: 0, ..st }
             } else {
                 st
             }
@@ -111,13 +118,14 @@ pub struct View {
     pub expanded: bool,
     /// 小标签未悬停时半透明
     pub dim: bool,
+    /// 隐藏时为 true；小标签要能点击展开、按住拖动，不再点击穿透（只占 96×22）
     pub click_through: bool,
 }
 
 pub fn view(st: &State) -> View {
     match st.mode {
         Mode::Hidden => View { visible: false, expanded: false, dim: false, click_through: true },
-        Mode::Mini => View { visible: true, expanded: false, dim: st.hover_since == 0, click_through: true },
+        Mode::Mini => View { visible: true, expanded: false, dim: st.hover_since == 0, click_through: false },
         _ => View { visible: true, expanded: true, dim: false, click_through: false },
     }
 }
@@ -159,8 +167,8 @@ fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
 }
 
 pub fn default_anchor(wa: Rect, s: f64) -> Anchor {
-    let right = wa.x + wa.w - (RIGHT_MARGIN * s).min(((wa.w - MINI_W * s) / 2.0).max(0.0));
-    Anchor { cx: right - MINI_W * s / 2.0, y: wa.y + TOP_GAP * s, side: Side::Center }
+    let y = (wa.y + wa.h - (MINI_H + BOTTOM_GAP) * s).max(wa.y);
+    Anchor { cx: (wa.x + wa.w / 2.0).round(), y: y.round(), side: Side::Center }
 }
 
 pub fn mini_width(count: usize) -> f64 {
@@ -207,7 +215,9 @@ pub fn bounds_for(a: &Anchor, wa: Rect, width: f64, height: f64, s: f64) -> Rect
         _ => a.cx - width / 2.0,
     };
     let x = clamp(x.round(), wa.x, wa.x + wa.w - width);
-    let y = clamp(a.y.round(), wa.y, wa.y + wa.h - height);
+    // 小标签在屏幕下半部分时，完整条和小标签下边对齐往上展开（不压到任务栏 / Dock 上）
+    let y = if a.y - wa.y > wa.h / 2.0 { a.y + MINI_H * s - height } else { a.y };
+    let y = clamp(y.round(), wa.y, wa.y + wa.h - height);
     Rect { x, y, w: width, h: height }
 }
 
@@ -235,28 +245,35 @@ pub fn anchor_from_bounds(b: Rect, wa: Rect, expanded: bool, s: f64) -> Anchor {
     };
     let lim = half.min(wa.w / 2.0);
     let cx = clamp(cx, wa.x + lim, wa.x + wa.w - lim);
-    let y = clamp(b.y, wa.y, wa.y.max(wa.y + wa.h - MINI_H * s));
+    // 完整条在屏幕下半部分拖动：小标签和它下边对齐（与 bounds_for 相反）
+    let y = if expanded && b.y - wa.y > wa.h / 2.0 { b.y + b.h - MINI_H * s } else { b.y };
+    let y = clamp(y, wa.y, wa.y.max(wa.y + wa.h - MINI_H * s));
     Anchor { cx: cx.round(), y: y.round(), side }
 }
 
-/// 存到 `<userData>/overlay-pos.json` 的位置：锚点 + 当时所在显示器的范围（换了显示器 / 分辨率就作废）
+/// 存到 `<userData>/overlay-pos.json` 的位置：锚点 + 当时所在显示器的范围（换了显示器 / 分辨率就作废）。
+/// `v` 是位置版本：默认位置从顶部改到底部后 +1，老版本的存档（含旧默认位置）作废、回到新默认位置
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Saved {
+    pub v: u32,
     pub cx: f64,
     pub y: f64,
     pub side: Side,
     pub display: [f64; 4],
 }
 
+/// 位置版本：改默认位置 / 锚点算法时 +1
+pub const SAVED_V: u32 = 2;
+
 pub fn to_saved(a: &Anchor, display: Rect) -> Saved {
-    Saved { cx: a.cx.round(), y: a.y.round(), side: a.side, display: [display.x, display.y, display.w, display.h] }
+    Saved { v: SAVED_V, cx: a.cx.round(), y: a.y.round(), side: a.side, display: [display.x, display.y, display.w, display.h] }
 }
 
 /// 下次会话恢复位置：找范围完全相同的显示器，且位置仍在它里面才沿用；否则用主显示器的默认位置。
 /// `displays` 为 (显示器范围, 工作区, 缩放)，第一个是主显示器。返回 (锚点, 是否沿用, 显示器下标)
 pub fn restore_anchor(saved: Option<&Saved>, displays: &[(Rect, Rect, f64)]) -> Option<(Anchor, bool, usize)> {
     if let Some(s) = saved.filter(|s| s.cx.is_finite() && s.y.is_finite() && s.display.iter().all(|v| v.is_finite())) {
-        let hit = displays.iter().position(|(b, _, _)| [b.x, b.y, b.w, b.h] == s.display && b.contains(s.cx, s.y));
+        let hit = displays.iter().position(|(b, _, _)| s.v == SAVED_V && [b.x, b.y, b.w, b.h] == s.display && b.contains(s.cx, s.y));
         if let Some(i) = hit {
             return Some((Anchor { cx: s.cx, y: s.y, side: s.side }, true, i));
         }
@@ -320,7 +337,7 @@ mod tests {
     const WA: Rect = Rect { x: 0.0, y: 25.0, w: 1920.0, h: 1055.0 };
 
     #[test]
-    fn intro_then_mini_then_hover_expands() {
+    fn intro_then_mini_then_click_expands() {
         let st = initial_state(1000);
         assert_eq!(view(&st), View { visible: true, expanded: true, dim: false, click_through: false });
         let st = tick(st, 3999, false);
@@ -328,23 +345,25 @@ mod tests {
         let st = tick(st, 4000, false);
         assert_eq!(st.mode, Mode::Mini);
         let v = view(&st);
-        assert!(v.visible && !v.expanded && v.dim && v.click_through, "小标签半透明、点击穿透");
-        // 掠过不展开
+        assert!(v.visible && !v.expanded && v.dim && !v.click_through, "小标签半透明、可点击");
+        // 鼠标停多久都不展开，只是不透明
         let st = tick(st, 4100, true);
-        let st = tick(st, 4200, false);
-        let st = tick(st, 4900, true);
+        let st = tick(st, 60_000, true);
         assert_eq!(st.mode, Mode::Mini);
         assert!(!view(&st).dim, "鼠标在上面时不透明");
-        let st = tick(st, 5400, true);
-        assert_eq!(st.mode, Mode::Mini);
-        let st = tick(st, 5500, true);
-        assert_eq!(st.mode, Mode::Full, "停留 600ms 展开");
-        // 离开 1 秒缩回
-        let st = tick(st, 6000, false);
-        let st = tick(st, 6999, false);
+        // 点一下展开
+        let st = expand(st);
         assert_eq!(st.mode, Mode::Full);
-        let st = tick(st, 7000, false);
+        let st = tick(st, 60_100, true);
+        assert_eq!(st.mode, Mode::Full);
+        // 离开 1.5 秒缩回
+        let st = tick(st, 61_000, false);
+        let st = tick(st, 62_499, false);
+        assert_eq!(st.mode, Mode::Full);
+        let st = tick(st, 62_500, false);
         assert_eq!(st.mode, Mode::Mini);
+        // 隐藏时点击无效
+        assert_eq!(expand(hide(st)).mode, Mode::Hidden);
     }
 
     #[test]
@@ -371,24 +390,26 @@ mod tests {
     }
 
     #[test]
-    fn default_position_is_top_right_not_center() {
+    fn default_position_is_bottom_center() {
+        // WA：y 25..1080（顶部菜单栏 25），底部无任务栏
         let a = default_anchor(WA, 1.0);
-        assert_eq!(a.y, 29.0);
-        assert_eq!(a.cx, 1920.0 - 160.0 - 48.0);
+        assert_eq!(a.cx, 960.0);
+        assert_eq!(a.y, 1080.0 - 22.0 - 6.0);
         let b = bounds_for(&a, WA, MINI_W, MINI_H, 1.0);
-        assert_eq!(b, Rect { x: 1920.0 - 160.0 - 96.0, y: 29.0, w: 96.0, h: 22.0 });
-        // 完整条从小标签右边缘往左展开，不越出屏幕
-        assert_eq!(expand_align(&a, WA), Side::Right);
+        assert_eq!(b, Rect { x: 912.0, y: 1052.0, w: 96.0, h: 22.0 });
+        // 完整条居中、和小标签下边对齐往上展开
+        assert_eq!(expand_align(&a, WA), Side::Center);
         let f = bounds_for(&a, WA, 520.0, FULL_H, 1.0);
-        assert_eq!(f.x + f.w, b.x + b.w);
+        assert_eq!(f, Rect { x: 700.0, y: 1074.0 - 42.0, w: 520.0, h: 42.0 });
+        // 拖动完整条后换算回来的锚点不变
+        assert_eq!(anchor_from_bounds(f, WA, true, 1.0), a);
         // 2 倍缩放
         let wa2 = Rect { x: 0.0, y: 50.0, w: 3840.0, h: 2110.0 };
         let a2 = default_anchor(wa2, 2.0);
-        assert_eq!(bounds_for(&a2, wa2, MINI_W * 2.0, MINI_H * 2.0, 2.0).x, 3840.0 - 320.0 - 192.0);
-        // 很窄的屏幕：居中
-        let narrow = Rect { x: 0.0, y: 0.0, w: 200.0, h: 600.0 };
-        let a3 = default_anchor(narrow, 1.0);
-        assert_eq!(a3.cx, 100.0);
+        assert_eq!(bounds_for(&a2, wa2, MINI_W * 2.0, MINI_H * 2.0, 2.0), Rect { x: 1824.0, y: 2160.0 - 56.0, w: 192.0, h: 44.0 });
+        // 屏幕上半部分：完整条从小标签上边往下展开（与以前一样）
+        let top = Anchor { cx: 960.0, y: 29.0, side: Side::Center };
+        assert_eq!(bounds_for(&top, WA, 520.0, FULL_H, 1.0).y, 29.0);
     }
 
     #[test]
@@ -443,6 +464,13 @@ mod tests {
         // 序列化格式
         let j = serde_json::to_string(&saved).unwrap();
         assert!(j.contains("\"side\":\"center\""), "{j}");
+        assert!(j.contains("\"v\":2"), "{j}");
         assert_eq!(serde_json::from_str::<Saved>(&j).unwrap(), saved);
+        // 旧版本存档（v1，顶部默认位置）：作废，回到新默认位置
+        let old = serde_json::json!({"v":1,"cx":960.0,"y":29.0,"side":"center","display":[0.0,0.0,1920.0,1080.0]});
+        let old: Saved = serde_json::from_value(old).unwrap();
+        let (a, restored, _) = restore_anchor(Some(&old), &ds).unwrap();
+        assert!(!restored, "旧存档应作废");
+        assert_eq!(a, default_anchor(ds[0].1, 1.0));
     }
 }
