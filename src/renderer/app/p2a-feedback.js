@@ -1,4 +1,4 @@
-// 来自 prompt2app/feedback-sdk，请勿直接修改，版本号 0.1.0
+// 来自 prompt2app/feedback-sdk，请勿直接修改，版本号 0.1.1
 // 同步脚本：scripts/sync.sh。改动请到 feedback-sdk 仓库做，再重新同步。
 /*!
  * p2a-feedback.js：Prompt2App「反馈问题」SDK（JS 版）
@@ -8,7 +8,7 @@
  * 用户填写的内容直接发到 Prompt2App 后台，不上报其他任何数据。
  */
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 
 /** 按顺序尝试，前一个失败（网络错误 / 超时 / 5xx / 413）再换下一个 */
 export const ENDPOINTS = Object.freeze([
@@ -185,7 +185,8 @@ function osDescriptionFromUA() {
     const w = ua.match(/Windows NT ([\d.]+)/);
     return { name: 'Windows', version: w ? ({ '10.0': '10/11', '6.3': '8.1', '6.1': '7' }[w[1]] || w[1]) : '' };
   }
-  if (m) return { name: 'macOS', version: m[1].replace(/_/g, '.') };
+  // Safari/WKWebView（Tauri）和 Chromium 的 UA 都把 macOS 版本号冻结成 10.15.7，不是真实版本，不显示
+  if (m) { const v = m[1].replace(/_/g, '.'); return { name: 'macOS', version: v === '10.15.7' ? '' : v }; }
   if (/Android/.test(ua)) {
     const a = ua.match(/Android ([\d.]+)/);
     return { name: 'Android', version: a ? a[1] : '' };
@@ -411,7 +412,7 @@ const STYLE_TEXT = `
 .count{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
 .count.over{color:var(--err)}
 .input{width:100%;font:inherit;color:var(--fg);background:var(--input);border:1px solid var(--line);border-radius:8px;padding:8px 10px;outline:none;display:block}
-textarea.input{min-height:120px;resize:vertical}
+textarea.input{min-height:120px;resize:vertical;overflow-x:hidden;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
 .input::placeholder{color:var(--muted);opacity:.9}
 .input:focus{border-color:var(--focus);box-shadow:0 0 0 3px rgba(79,124,214,.25)}
 .shot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px dashed var(--line);border-radius:8px;padding:8px 10px}
