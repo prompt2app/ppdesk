@@ -12,6 +12,9 @@
   // DataChannel 单条消息上限是 SCTP maxMessageSize（Chromium 为 256KB），
   // 剪贴板按 JSON 序列化后的 UTF-8 字节限制在 200KB，超出不同步并提示
   var CLIP_MAX = 200 * 1024;
+  // 剪贴板图片（PNG）与文件（不含文件夹）的上限，与被控端 Rust 版 ppdesk-host clip.rs 一致
+  var CLIP_IMG_MAX = 10 * 1024 * 1024;
+  var CLIP_FILES_MAX = 100 * 1024 * 1024;
   var FILE_PAUSE_KEY = '__edFilePaused';
 
   // 画质预设：smooth=2Mbps/30fps/≤1280 宽，balanced=5Mbps/60fps/≤1920 宽，hd=12Mbps/60fps/原始
@@ -198,7 +201,7 @@
 
   /**
    * 通过 file 通道发送一个文件：{t:'file-start'} → ArrayBuffer 分片(16KB) → {t:'file-end'}
-   * opts: { id, onProgress(sent, size), isCancelled() }
+   * opts: { id, extra（并入 file-start，如剪贴板同步的 clip 字段）, onProgress(sent, size), isCancelled() }
    */
   async function sendFile(dc, file, opts) {
     opts = opts || {};
@@ -206,7 +209,9 @@
     if (!dc || dc.readyState !== 'open') throw new Error('文件通道未就绪');
     dc.bufferedAmountLowThreshold = LOW_WATER;
     var size = file.size;
-    if (!sendJson(dc, { t: 'file-start', id: id, name: file.name, size: size })) {
+    var start = { t: 'file-start', id: id, name: file.name, size: size };
+    if (opts.extra) Object.keys(opts.extra).forEach(function (k) { start[k] = opts.extra[k]; });
+    if (!sendJson(dc, start)) {
       throw new Error('文件通道未就绪');
     }
     var sent = 0;
@@ -999,6 +1004,8 @@
     HIGH_WATER: HIGH_WATER,
     LOW_WATER: LOW_WATER,
     CLIP_MAX: CLIP_MAX,
+    CLIP_IMG_MAX: CLIP_IMG_MAX,
+    CLIP_FILES_MAX: CLIP_FILES_MAX,
     clipFits: clipFits,
     setFilePaused: setFilePaused,
     QUALITY: QUALITY,
