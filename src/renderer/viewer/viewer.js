@@ -772,6 +772,13 @@
     return null;
   }
 
+  /** 工具栏分辨率按钮只显示短写法（1080p / 1440p…），完整值在悬停提示里 */
+  function shortRes(w, h) {
+    if (!w || !h) return '分辨率';
+    var map = { 720: '720p', 1080: '1080p', 1440: '1440p', 2160: '2160p' };
+    return Object.prototype.hasOwnProperty.call(map, h) ? map[h] : w + '×' + h;
+  }
+
   function renderResMenu() {
     var list = $('res-list');
     if (!list) return;
@@ -799,6 +806,10 @@
         list.appendChild(menuItem({ res: 'reset' }, '恢复原分辨率', sizeText(d.original), { disabled: r.busy }));
       }
       list.appendChild(menuEl('div', 'menu-sep'));
+      var cur = d.modes.find(function (m) { return m.cur; }) || null;
+      var resBtn = $('menu-res').querySelector('.tb-btn');
+      $('tb-res-label').textContent = shortRes(cur ? cur.w : (st.res && st.res.current ? st.res.current.w : 0), cur ? cur.h : (st.res && st.res.current ? st.res.current.h : 0));
+      resBtn.title = cur ? '分辨率：当前 ' + cur.w + ' × ' + cur.h + '（点击修改对方屏幕分辨率 / 传输清晰度）' : '分辨率：修改对方屏幕分辨率 / 传输清晰度';
       d.modes.forEach(function (m) {
         var tags = [];
         if (m.cur) tags.push('当前');
