@@ -12,13 +12,21 @@ const OUT = path.join(DESKTOP, 'ui');
 const DIRS = ['app', 'viewer', 'overlay', 'common', 'assets'];
 const BRIDGE_TAG = '<script src="/bridge/ppdesk-bridge.js"></script>';
 // Tauri IPC 走自定义协议（mac/Linux 为 ipc://localhost，Windows 为 http://ipc.localhost），页面 CSP 需要放行
-const CSP_EXTRA = " connect-src 'self' ipc: http://ipc.localhost";
+// Tauri IPC 走自定义协议（mac/Linux 为 ipc://localhost，Windows 为 http://ipc.localhost），页面 CSP 的 connect-src 必须放行。
+// 源页面可能已有自己的 connect-src（如「反馈问题」SDK 要连 prompt2app.cn）：有就把 IPC 加进去，没有才补整条。
+const CSP_IPC = "ipc: http://ipc.localhost";
+
+function withIpc(cspContent) {
+  if (/ipc:/.test(cspContent)) return cspContent;
+  if (/connect-src/.test(cspContent)) return cspContent.replace(/connect-src([^;]*)/, (_m, list) => `connect-src${list} ${CSP_IPC}`);
+  return cspContent + "; connect-src 'self' " + CSP_IPC;
+}
 
 function transformHtml(text, file) {
   let out = text;
   const csp = /(<meta http-equiv="Content-Security-Policy" content=")([^"]*)(")/;
   if (!csp.test(out)) throw new Error(`${file}：找不到 CSP meta`);
-  out = out.replace(csp, (_m, a, c, b) => a + (c.includes('connect-src') ? c : c + ';' + CSP_EXTRA) + b);
+  out = out.replace(csp, (_m, a, c, b) => a + withIpc(c) + b);
   const idx = out.indexOf('<script');
   if (idx === -1) throw new Error(`${file}：找不到 <script>`);
   out = out.slice(0, idx) + BRIDGE_TAG + '\n  ' + out.slice(idx);

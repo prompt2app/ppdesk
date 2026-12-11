@@ -43,6 +43,7 @@
     copy: S('<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 8.5V5.5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>'),
     link: S('<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1.2 1.2"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2"/>'),
     power: S('<path d="M12 3.5v8"/><path d="M6.6 6.8a7.5 7.5 0 1 0 10.8 0"/>'),
+    chat: S('<path d="M4.5 5h15a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H12l-4.5 3.5V17H4.5A1.5 1.5 0 0 1 3 15.5v-9A1.5 1.5 0 0 1 4.5 5z"/><path d="M8 10h8M8 13h5"/>'),
     settings: S('<path d="M4 6.5h9M17 6.5h3M4 12h3M11 12h9M4 17.5h11M19 17.5h1"/><circle cx="15" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17.5" r="2"/>'),
     arrowIn: S('<path d="M14 4h4.5a1.5 1.5 0 0 1 1.5 1.5v13a1.5 1.5 0 0 1-1.5 1.5H14"/><path d="M4 12h11M11 8l4 4-4 4"/>'),
     arrowOut: S('<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M10 12.5l4-4M10.5 8.5H14V12"/>'),
@@ -993,6 +994,7 @@
     const menu = buildMenu([
       { icon: 'settings', text: '设置', onClick: settingsDialog },
       { icon: 'info', text: '关于PP远程', onClick: aboutDialog },
+      { icon: 'chat', text: '反馈问题', onClick: feedbackAction },
       typeof api.checkUpdate === 'function' ? { icon: 'download', text: '检查更新', onClick: checkUpdateAction } : null,
       { icon: 'shield', text: '检查权限', onClick: permissionCheckAction },
       { sep: true },
@@ -1104,8 +1106,28 @@
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 
+  // 地址写死在这里，不从状态或网络读取；主进程 app_open_external 只放行 https 链接（软件里不放 GitHub 链接）
+  const P2A_URL = 'https://prompt2app.dev/?ref=ppdesk';
   function aboutDialog() {
-    openModal({ title: '关于', body: aboutHtml(true) + '<p class="modal-text" style="text-align:center;color:#86868b;font-size:12px;margin-top:12px">开源协议 AGPL-3.0</p>', actions: [{ text: '好的', kind: 'primary' }] });
+    const m = openModal({
+      title: '关于',
+      body: aboutHtml(true) +
+        '<p class="modal-text about-license">开源协议 AGPL-3.0 · 可自由获取、修改和分发源代码</p>' +
+        '<p class="modal-text about-license">PPDesk（PP远程）由 Prompt2App 生成，你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>',
+      actions: [
+        { text: '反馈问题…', onClick: () => { feedbackAction(); } },
+        { text: '好的', kind: 'primary' }
+      ]
+    });
+    $('#about-p2a', m.body).addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
+  }
+
+  /* ======================= 反馈问题（feedback-sdk） ======================= */
+  // 弹窗由 p2a-feedback.js 提供（index.html 里 type=module 引入，挂在 window.P2AFeedback）
+  function feedbackAction() {
+    const P = window.P2AFeedback;
+    if (!P) { toast('反馈模块还没加载，请稍后再试', 'err'); return; }
+    P.open({ app: 'ppdesk', version: (state && state.version) || 'unknown', lang: 'zh', theme: 'auto' });
   }
 
   function settingsDialog() {
