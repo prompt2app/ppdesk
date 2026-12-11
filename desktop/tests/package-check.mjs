@@ -211,7 +211,8 @@ async function checkDmg(dmg) {
     check(fs.existsSync(icns) && sha(icns) === sha(path.join(DESKTOP, 'src-tauri', 'icons', 'icon.icns')), `App 图标是带橙色「RS」角标的 Rust 版图标（${path.basename(icns)}）`);
     check(pl('CFBundleExecutable') === BIN, `CFBundleExecutable = ${pl('CFBundleExecutable')}`);
     check(pl('CFBundleShortVersionString') === VERSION, `版本 ${pl('CFBundleShortVersionString')}`);
-    check(pl('NSScreenCaptureUsageDescription').startsWith(PRODUCT), `屏幕录制用途说明：${pl('NSScreenCaptureUsageDescription')}`);
+    // 用途说明用界面显示名（用户定：中文「PP远程」为主）
+    check(pl('NSScreenCaptureUsageDescription').startsWith('PP远程'), `屏幕录制用途说明：${pl('NSScreenCaptureUsageDescription')}`);
     check(pl('LSMinimumSystemVersion') === '12.3', `最低系统 ${pl('LSMinimumSystemVersion')}`);
     const exe = path.join(app, 'Contents', 'MacOS', BIN);
     const archs = sh('lipo', ['-archs', exe]).stdout.trim();
