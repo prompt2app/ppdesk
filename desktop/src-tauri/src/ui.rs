@@ -100,6 +100,7 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
             &[
                 &PredefinedMenuItem::about(app, Some(&format!("关于{}", crate::brand::PRODUCT_NAME)), None)?,
                 &MenuItem::with_id(app, "check-update", "检查更新…", true, None::<&str>)?,
+                &MenuItem::with_id(app, "feedback", "反馈问题…", true, None::<&str>)?,
                 &sep()?,
                 &PredefinedMenuItem::hide(app, Some(&format!("隐藏{}", crate::brand::PRODUCT_NAME)))?,
                 &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
@@ -145,6 +146,11 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
         "quit" | "tray-quit" => crate::quit_app(app),
         "show-main" | "tray-show" => show_main(app),
         "check-update" => crate::update::check_from_menu(app),
+        // 菜单栏「反馈问题…」：打开主窗口并让页面弹出反馈弹窗（页面常驻，关闭只是隐藏）
+        "feedback" => {
+            show_main(app);
+            let _ = app.emit_to(MAIN, "app:feedback", json!({}));
+        }
         "tray-overlay" => app.state::<crate::overlay::OverlayMgr>().show(app),
         // 提示条右键菜单（overlay.rs context_menu）
         id if id.starts_with(crate::overlay_logic::MENU_PREFIX) => match crate::overlay_logic::MenuAction::parse(id) {

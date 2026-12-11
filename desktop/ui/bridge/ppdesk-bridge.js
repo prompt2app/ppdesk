@@ -470,6 +470,8 @@
       skipUpdate: function (version) { return call('app_skip_update', { v: version }); },
       openUpdate: function (k) { return call('app_open_update', { v: k }); },
       onUpdate: function (cb) { return subscribe('app:update', cb); },
+      // 菜单栏「反馈问题…」：主进程发 app:feedback，页面弹出反馈弹窗
+      onFeedback: function (cb) { return subscribe('app:feedback', cb); },
     };
   } else if (kind === 'viewer') {
     var nativeShim = createNativeShim();

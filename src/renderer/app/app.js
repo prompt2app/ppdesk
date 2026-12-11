@@ -435,6 +435,8 @@
   // 壳发来的提示（Rust 版：查看窗口断开后回到主界面时「已断开与设备 … 的远程控制」）
   if (api && typeof api.onToast === 'function') {
     api.onToast((m) => { if (m && m.text) toast(String(m.text).slice(0, 200), m.type === 'error' ? 'err' : 'info'); });
+  // 菜单栏「反馈问题…」
+  if (typeof api.onFeedback === 'function') api.onFeedback(() => feedbackAction());
   }
 
   function trackSessions(prev, s) {
@@ -1107,14 +1109,14 @@
   }
 
   // 地址写死在这里，不从状态或网络读取；主进程 app_open_external 只放行 https 链接（软件里不放 GitHub 链接）
-  const P2A_URL = 'https://prompt2app.dev/?ref=ppdesk';
+  const P2A_URL = 'https://prompt2app.cn/?ref=ppdesk';
   function aboutDialog() {
     const m = openModal({
       title: '关于',
       body: aboutHtml(true) +
         '<p class="modal-text about-license">开源协议 AGPL-3.0 · 可自由获取、修改和分发源代码</p>' +
         '<p class="modal-text about-license">PPDesk（PP远程）由 Prompt2App 生成，你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>' +
-        '<p class="modal-text about-license">官网：<button type="button" class="link-btn" id="about-site" title="' + esc(P2A_URL) + '">prompt2app.dev</button></p>',
+        '<p class="modal-text about-license">官网：<button type="button" class="link-btn" id="about-site" title="' + esc(P2A_URL) + '">prompt2app.cn</button></p>',
       actions: [
         { text: '反馈问题…', onClick: () => { feedbackAction(); } },
         { text: '好的', kind: 'primary' }
