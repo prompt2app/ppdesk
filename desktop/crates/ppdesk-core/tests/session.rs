@@ -30,7 +30,7 @@ impl Transport for FakeTransport {
         self.online.load(Ordering::SeqCst)
     }
     fn ice_servers(&self) -> Value {
-        json!([])
+        json!([{"urls": "stun:s.example:3478"}, {"urls": ["turn:s.example:3478?transport=udp", "turns:s.example:5349"], "username": "u", "credential": "p"}])
     }
 }
 
@@ -70,6 +70,8 @@ fn uuid_like() -> u64 {
 struct Server {
     pairs: Vec<(String, String, String)>,
     log: Vec<(String, Value)>,
+    /// 模拟服务器中转已满：新连接给控制端发 relay-full、incoming 带 relayFull
+    relay_full: bool,
 }
 
 impl Server {
@@ -111,11 +113,12 @@ impl Server {
                 }
                 self.pairs.push((conn.clone(), from.into(), target.clone()));
                 let fname = nodes.iter().find(|n| n.id == from).unwrap().sm.store.data.device_name.clone();
-                self.deliver(
-                    nodes,
-                    &target,
-                    json!({"type": "incoming", "connId": conn, "from": from, "fromName": fname, "fromPlatform": "mac"}),
-                );
+                let mut inc = json!({"type": "incoming", "connId": conn, "from": from, "fromName": fname, "fromPlatform": "mac"});
+                if self.relay_full {
+                    self.deliver(nodes, from, json!({"type": "relay-full", "connId": conn}));
+                    inc["relayFull"] = json!(true);
+                }
+                self.deliver(nodes, &target, inc);
             }
             "signal" => {
                 if let Some(other) = self.other(&conn, from) {
@@ -872,4 +875,48 @@ fn connect_after_closing_window_opens_new() {
     let fx = b.sm.take_effects();
     assert!(fx.iter().any(|e| matches!(e, Effect::OpenViewer { label: l, .. } if *l != label)));
     assert!(!fx.iter().any(|e| matches!(e, Effect::ReloadViewer { .. })));
+}
+
+/// 服务器中转已满：两端这次都只用 STUN；连上后两端报告是否走中转（转告服务器，不发给对方）
+#[test]
+fn relay_full_strips_turn_and_reports_relay() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server { relay_full: true, ..Default::default() };
+    let label = open(&mut srv, &mut a, &mut b);
+    assert!(viewer_msgs(&b, &label).iter().any(|m| m["kind"] == "relay-full"), "页面收到 relay-full");
+    let vs = b.sm.viewer_get_session(&label).unwrap();
+    assert_eq!(vs["relayFull"], true);
+    assert_eq!(vs["iceServers"], json!([{"urls": "stun:s.example:3478"}]), "控制端去掉 TURN");
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", false);
+    srv.pump(&mut [&mut a, &mut b]);
+    let ice = a.fx.iter().find_map(|e| match e {
+        Effect::HostStart { ice_servers, .. } => Some(ice_servers.clone()),
+        _ => None,
+    });
+    assert_eq!(ice, Some(json!([{"urls": "stun:s.example:3478"}])), "被控端也去掉 TURN");
+    let conn = host_started(&a)[0].clone();
+
+    // 报告是否走中转：发给服务器 session-relay，不转给对方
+    b.sm.viewer_send_signal(&label, &json!({"kind": "relay", "on": true}));
+    a.sm.host_send_signal(&conn, &json!({"kind": "relay", "on": false}));
+    srv.pump(&mut [&mut a, &mut b]);
+    assert_eq!(srv.sent_by("222222222", |m| m["type"] == "session-relay"), vec![json!({"type": "session-relay", "connId": conn, "on": true})]);
+    assert_eq!(srv.sent_by("111111111", |m| m["type"] == "session-relay"), vec![json!({"type": "session-relay", "connId": conn, "on": false})]);
+    assert!(srv.sent_by("222222222", |m| m["data"]["kind"] == "relay").is_empty(), "不发给对方");
+    assert!(srv.sent_by("111111111", |m| m["data"]["kind"] == "relay").is_empty(), "不发给对方");
+}
+
+/// 中转没满：照常带 TURN
+#[test]
+fn relay_not_full_keeps_turn() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let label = open(&mut srv, &mut a, &mut b);
+    let vs = b.sm.viewer_get_session(&label).unwrap();
+    assert_eq!(vs["relayFull"], false);
+    assert_eq!(vs["iceServers"].as_array().unwrap().len(), 2);
 }

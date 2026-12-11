@@ -205,6 +205,8 @@ pub struct Controller {
     pub native: NativeState,
     /// 本窗口的原生控制端出过错：之后（含「重新连接」）一律用 WebView 播放
     pub no_native: bool,
+    /// 服务器告知中转会话已满（relay-full）：这次只试直连（去掉 TURN），直连失败时页面提示人数已满
+    pub relay_full: bool,
 }
 
 pub struct Host {
@@ -221,6 +223,8 @@ pub struct Host {
     pub ready: bool,
     confirm_seq: u64,
     pending: Option<auth::HostVerified>,
+    /// incoming 带 relayFull：服务器中转会话已满，这次只试直连
+    relay_full: bool,
 }
 
 pub struct Options {
@@ -414,12 +418,35 @@ impl SessionManager {
         match msg.get("type").and_then(|t| t.as_str()).unwrap_or("") {
             "incoming" => self.on_incoming(msg),
             "connect-error" => self.on_connect_error(msg),
+            "relay-full" => self.on_relay_full(msg),
             "signal" => self.on_signal(msg),
             "bye" => self.on_bye(msg),
             "presence" => self.on_presence(msg),
             "kicked" => self.end_all("kicked", false),
             "error" => log::warn!("[session] 服务器错误：{}", msg.get("message").map(|m| m.to_string()).unwrap_or_default()),
             _ => {}
+        }
+    }
+
+    /// 服务器中转会话已满：这个连接只试直连（建 PeerConnection 前生效）；告诉页面，直连失败时提示人数已满
+    fn on_relay_full(&mut self, msg: &Value) {
+        let Some(conn_id) = msg.get("connId").and_then(|v| v.as_str()) else { return };
+        let Some(i) = self.ctl_idx(conn_id) else { return };
+        if self.controllers[i].relay_full {
+            return;
+        }
+        self.controllers[i].relay_full = true;
+        log::info!("[session] 服务器中转名额已满，本次只试直连 {conn_id}");
+        self.deliver_viewer(conn_id, json!({"kind": "relay-full"}));
+    }
+
+    /// 这个会话用的 ICE 服务器：中转已满时去掉 TURN 只留 STUN
+    fn ice_for(&self, relay_full: bool) -> Value {
+        let list = self.transport.ice_servers();
+        if relay_full {
+            without_turn(&list)
+        } else {
+            list
         }
     }
 
@@ -545,6 +572,7 @@ impl SessionManager {
             close_prompt: false,
             native: NativeState::Off,
             no_native: false,
+            relay_full: false,
         });
         self.fx(Effect::OpenViewer {
             label, conn_id: conn_id.clone(), peer_id: id.clone(), title: format!("远程控制 {}", fmt_id(&id))
@@ -585,6 +613,7 @@ impl SessionManager {
             self.fx(Effect::NativeStop { label: c.label.clone(), conn_id: old.clone() });
         }
         c.conn_id = new_uuid();
+        c.relay_full = false;
         let conn_id = c.conn_id.clone();
         self.controllers.push(c);
         if !self.transport.online() {
@@ -754,7 +783,8 @@ impl SessionManager {
                 if self.native_viewer && !c.no_native && c.native == NativeState::Off {
                     c.native = NativeState::Pending { offer: sdp.clone(), ice: vec![] };
                     let label = c.label.clone();
-                    let ice_servers = self.transport.ice_servers();
+                    let relay_full = c.relay_full;
+                    let ice_servers = self.ice_for(relay_full);
                     self.fx(Effect::NativeOffer { label, conn_id, sdp: sdp_text(Some(&sdp)).to_string(), ice_servers });
                     return;
                 }
@@ -796,7 +826,8 @@ impl SessionManager {
             "peerId": c.peer_id,
             "peerName": c.peer_name,
             "peerPlatform": c.peer_platform,
-            "iceServers": self.transport.ice_servers(),
+            "iceServers": self.ice_for(c.relay_full),
+            "relayFull": c.relay_full,
             "defaultQuality": self.store.data.default_quality,
         }))
     }
@@ -888,6 +919,14 @@ impl SessionManager {
     pub fn viewer_send_signal(&mut self, label: &str, data: &Value) {
         let Some(i) = self.ctl_idx_label(label) else { return };
         let kind = data.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        // 连上后报告是否走中转：不发给对方，转告服务器（服务器只统计走中转的会话，满了以后新连接只试直连）
+        if kind == "relay" {
+            if self.controllers[i].state == CState::Active {
+                let on = data.get("on") == Some(&Value::Bool(true));
+                self.transport.send(&json!({"type": "session-relay", "connId": self.controllers[i].conn_id, "on": on}));
+            }
+            return;
+        }
         // 原生控制端时 answer / ice 只能由 Rust 发（页面里的 NativePeer 垫片不产生真实 SDP）
         if self.controllers[i].native != NativeState::Off && (kind == "answer" || kind == "ice") {
             return;
@@ -1159,6 +1198,7 @@ impl SessionManager {
             ready: false,
             confirm_seq: 0,
             pending: None,
+            relay_full: msg.get("relayFull") == Some(&Value::Bool(true)),
         });
         log::info!("[session] 收到连接请求 {conn_id} 来自 {}", fmt_id(from));
         self.fx(Effect::Schedule(AUTH_TIMEOUT_MS, Timer::HostAuth(conn_id.into())));
@@ -1386,7 +1426,7 @@ impl SessionManager {
         h.state = HState::Active;
         h.key = Some(result.key);
         h.started_at = now;
-        let (peer_id, peer_platform) = (h.peer_id.clone(), h.peer_platform.clone());
+        let (peer_id, peer_platform, relay_full) = (h.peer_id.clone(), h.peer_platform.clone(), h.relay_full);
         self.send_signal(
             conn_id,
             // matched：这次匹配的是固定密码还是临时验证码（控制端只记住固定密码，见 docs/protocol.md）；与 via 相同
@@ -1399,7 +1439,7 @@ impl SessionManager {
             conn_id: conn_id.into(),
             peer_id,
             peer_platform,
-            ice_servers: self.transport.ice_servers(),
+            ice_servers: self.ice_for(relay_full),
             quality: self.store.data.default_quality.clone(),
         });
         self.changed();
@@ -1482,7 +1522,7 @@ impl SessionManager {
             "peerId": h.peer_id,
             "peerName": h.peer_name,
             "peerPlatform": h.peer_platform,
-            "iceServers": self.transport.ice_servers(),
+            "iceServers": self.ice_for(h.relay_full),
             "quality": self.store.data.default_quality,
         }))
     }
@@ -1490,6 +1530,14 @@ impl SessionManager {
     /// 管线发出的 signal（offer 由这里附 fmac）
     pub fn host_send_signal(&mut self, conn_id: &str, data: &Value) {
         let Some(i) = self.host_idx(conn_id) else { return };
+        // 被控端也报告是否走中转（对方是旧版控制端时服务器也能统计到）
+        if data.get("kind").and_then(|k| k.as_str()) == Some("relay") {
+            if self.hosts[i].state == HState::Active {
+                let on = data.get("on") == Some(&Value::Bool(true));
+                self.transport.send(&json!({"type": "session-relay", "connId": conn_id, "on": on}));
+            }
+            return;
+        }
         if self.hosts[i].state != HState::Active || !valid_outgoing(data, &HOST_KINDS) {
             return;
         }
@@ -1641,4 +1689,29 @@ impl SessionManager {
             })
             .collect()
     }
+}
+
+/// 去掉 TURN（中转）服务器只留 STUN（与 rtc-common.js withoutTurn 相同）：服务器中转会话已满时这次连接只试直连
+pub fn without_turn(list: &Value) -> Value {
+    let Some(arr) = list.as_array() else { return list.clone() };
+    let is_turn = |u: &Value| u.as_str().is_some_and(|u| {
+        let l = u.to_ascii_lowercase();
+        l.starts_with("turn:") || l.starts_with("turns:")
+    });
+    let mut out = vec![];
+    for s in arr {
+        let urls = match s.get("urls") {
+            Some(Value::Array(a)) => {
+                let a: Vec<Value> = a.iter().filter(|u| !is_turn(u)).cloned().collect();
+                if a.is_empty() {
+                    continue;
+                }
+                Value::Array(a)
+            }
+            Some(u @ Value::String(_)) if !is_turn(u) => u.clone(),
+            _ => continue,
+        };
+        out.push(json!({"urls": urls}));
+    }
+    Value::Array(out)
 }

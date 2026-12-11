@@ -271,7 +271,12 @@ fn app_quit(w: WebviewWindow, app: AppHandle) -> R<()> {
 #[tauri::command]
 fn viewer_get_session(w: WebviewWindow, core: State<Core>) -> R {
     need(&w, Role::Viewer)?;
-    core.with(|a| a.sm.viewer_get_session(w.label())).ok_or_else(|| "会话不存在".into())
+    let mut v = core.with(|a| a.sm.viewer_get_session(w.label())).ok_or_else(|| "会话不存在".to_string())?;
+    // 测试开关 PPDESK_RELAY_ONLY：WebView 播放时也只用中转候选（正式包恒为 false）
+    if crate::devflags::relay_only() {
+        v["iceTransportPolicy"] = serde_json::json!("relay");
+    }
+    Ok(v)
 }
 
 #[tauri::command]
