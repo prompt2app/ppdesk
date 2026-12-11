@@ -1,0 +1,44 @@
+param([string]$Action = 'info')
+# win188 自测用：在桌面会话里找 PP远程 Rust 主窗口，info / restore（移到 300,300），输出 JSON 到 Downloads\wininfo.json
+Add-Type @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class W {
+ [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }
+ public delegate bool EnumProc(IntPtr h, IntPtr l);
+ [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+ [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
+ [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+}
+'@
+[W]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
+$pids = @((Get-Process PPDeskRS -EA SilentlyContinue).Id)
+$best = [IntPtr]::Zero
+$cb = [W+EnumProc]{ param($h, $l)
+  $p = 0; [W]::GetWindowThreadProcessId($h, [ref]$p) | Out-Null
+  if ($pids -contains $p) { $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
+    $c = New-Object Text.StringBuilder 256; [W]::GetClassName($h, $c, 256) | Out-Null
+    $t = New-Object Text.StringBuilder 256; [W]::GetWindowText($h, $t, 256) | Out-Null
+    if ($c.ToString() -eq 'Tauri Window' -and $t.ToString() -like 'PP*Rust' -and (($r.R - $r.L) -gt 300 -or [W]::IsIconic($h))) { $script:best = $h } }
+  return $true }
+[W]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+$h = $script:best
+$o = @{ hwnd = [int64]$h }
+if ($Action -eq 'restore') { [W]::ShowWindow($h, 9) | Out-Null; Start-Sleep -m 300; [W]::SetWindowPos($h, [IntPtr]::Zero, 300, 300, 0, 0, 0x15) | Out-Null; Start-Sleep -m 300 }
+$r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
+$o.rect = @($r.L, $r.T, $r.R, $r.B); $o.iconic = [W]::IsIconic($h)
+if (-not $o.iconic) {
+  $y = $r.T + 15
+  $o.dpi = [W]::GetDpiForWindow($h)
+  # Win11 标准布局：窗口矩形左右各有 8px 看不见的边框，标题栏按钮每个 46px（按 DPI 缩放），最小化是从右数第三个
+  $s = $o.dpi / 96.0; $vr = $r.R - [int](8 * $s)
+  $o.min = @([int]($vr - 46 * $s * 2.5), $y)
+  $o.caption = @([int]($r.L + 200), $y)
+}
+$o | ConvertTo-Json -Compress | Out-File C:\Users\Administrator\Downloads\wininfo.json -Encoding ascii

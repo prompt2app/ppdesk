@@ -18,7 +18,7 @@ const EXE = args.exe || path.join(DESKTOP, 'target/rel-devflags/release/ppdesk')
 const SERVER = args.server || 'wss://desk.prompt2app.dev';
 const TARGET = { id: args.id, code: args.code };
 const SCREEN = (args.screen || '2560x1440').split('x').map(Number);
-const W188 = args.helper || '/tmp/w188run.sh';
+const W188 = args.helper || path.join(DESKTOP, 'tests/win188/run.sh');
 const DATA = path.join(os.tmpdir(), 'ppdesk-win-selftest');
 const E2E = path.join(DATA, 'e2e');
 
@@ -115,6 +115,30 @@ async function main() {
   await sleep(2500);
   const info = await ev('viewer', HELPER);
   log('画面', JSON.stringify(info));
+
+  // --align：在页面里按「页面认为的」远端坐标画红色十字（被控端 PP远程 窗口四角），截本机屏幕看与画面里的窗口角是否重合
+  // （原生画面层与页面坐标换算不一致时，点击 / 光标会偏，issue #4）
+  if (args.align) {
+    const [L, T, Rr, B] = w0.rect;
+    await ev('viewer', `
+      document.querySelectorAll('.__mk').forEach((e) => e.remove());
+      const pts = ${JSON.stringify([[L + 8, T], [Rr - 8, T], [L + 8, B - 8], [Rr - 8, B - 8]])};
+      const R = window.EDRtc, video = document.getElementById('video'), r = video.getBoundingClientRect();
+      for (const [sx, sy] of pts) {
+        const q = R.videoToElement(sx / ${SCREEN[0]}, sy / ${SCREEN[1]}, r, video.videoWidth, video.videoHeight);
+        for (const [w, h] of [[41, 1], [1, 41]]) {
+          const d = document.createElement('div'); d.className = '__mk';
+          d.style.cssText = 'position:fixed;z-index:99999;pointer-events:none;background:red;left:' + (r.left + q.left - (w - 1) / 2) + 'px;top:' + (r.top + q.top - (h - 1) / 2) + 'px;width:' + w + 'px;height:' + h + 'px';
+          document.body.appendChild(d);
+        }
+      }
+      return { inner: [innerWidth, innerHeight], rect: r.toJSON(), vw: video.videoWidth, vh: video.videoHeight };`, 5000, true);
+    await sleep(1500);
+    const out = path.join(DATA, 'align.png');
+    execFileSync('screencapture', ['-x', out]);
+    log('对齐截图', out);
+    return;
+  }
 
   let w1 = w0;
   if (!args['only-min']) {
