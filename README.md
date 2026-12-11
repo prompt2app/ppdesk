@@ -1,4 +1,4 @@
-# PP远程 PPDesk
+# PPDesk PP远程
 
 仓库地址：<https://github.com/prompt2app/ppdesk> · 许可证：[AGPL-3.0](LICENSE)
 

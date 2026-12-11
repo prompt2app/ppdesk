@@ -1,4 +1,4 @@
-# PP远程 PPDesk 信令服务器
+# PPDesk PP远程 信令服务器
 
 Node 22 + [ws](https://github.com/websockets/ws)。负责设备注册（分配 9 位设备 ID）、在线状态、会话建立与 WebRTC 信令转发。服务器**不接触验证码**，验证在被控端用挑战-应答完成；音视频和输入走 WebRTC 点对点，不经过服务器。
 
