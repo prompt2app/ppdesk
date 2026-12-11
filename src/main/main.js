@@ -293,6 +293,15 @@ function showMain() {
   mainWindow.focus();
 }
 
+/** 托盘 / 应用菜单「反馈问题…」：打开主窗口，并通知渲染进程弹出反馈弹窗（页面还在加载时等加载完再发） */
+function openFeedback() {
+  showMain();
+  const wc = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+  if (!wc) return;
+  if (wc.isLoading()) wc.once('did-finish-load', () => wc.send('app:feedback'));
+  else wc.send('app:feedback');
+}
+
 function quitApp() {
   quitting = true;
   app.quit();
@@ -310,6 +319,7 @@ function setupMenu() {
       submenu: [
         { role: 'about', label: '关于PP远程' },
         { label: '检查更新…', click: () => checkUpdateFromMenu() },
+        { label: '反馈问题…', click: () => openFeedback() },
         { type: 'separator' },
         { role: 'hide', label: '隐藏PP远程' },
         { role: 'hideOthers', label: '隐藏其他' },
@@ -569,6 +579,7 @@ const { sanitizeInput } = require('./input-core');
 function registerIpc() {
   // ===== 主窗口 =====
   handle('app:getState', ['app'], () => buildState());
+  handle('app:getVersion', ['app'], () => app.getVersion());
 
   handle('app:setAllowRemote', ['app'], (r, e, v) => {
     assert(isBool(v));
@@ -1143,6 +1154,7 @@ app.whenReady().then(() => {
       rdpToConsole,
       showOverlay: () => sm.overlayShow(),
       disconnectAllHosts: () => sm.overlayDisconnect('all'),
+      feedback: openFeedback,
     });
     tray.update(buildState());
   } catch (e) {

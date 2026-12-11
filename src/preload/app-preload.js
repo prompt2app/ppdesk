@@ -40,4 +40,13 @@ contextBridge.exposeInMainWorld('ppdesk', {
     ipcRenderer.on('app:update', listener);
     return () => ipcRenderer.removeListener('app:update', listener);
   },
+  // 应用版本号（app.getVersion，反馈弹窗用）
+  getVersion: () => ipcRenderer.invoke('app:getVersion'),
+  // 托盘 / 菜单点「反馈问题…」时，主进程通知渲染进程打开反馈弹窗
+  onFeedback: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = () => cb();
+    ipcRenderer.on('app:feedback', listener);
+    return () => ipcRenderer.removeListener('app:feedback', listener);
+  },
 });

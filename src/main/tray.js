@@ -135,6 +135,7 @@ function createTray(opts) {
         { label: '断开远程桌面（保持可被远控）', click: () => opts.rdpToConsole() },
       ] : []),
       { type: 'separator' },
+      { label: '反馈问题…', click: () => opts.feedback && opts.feedback() },
       { label: '退出PP远程', click: () => opts.quit() },
     ];
     const menu = Menu.buildFromTemplate(template);

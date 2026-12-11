@@ -33,6 +33,7 @@
     checkCircle: S('<circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.8 2.8L16.2 9.6"/>'),
     errorCircle: S('<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.3v.2"/>'),
     info: S('<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.7v.2"/>'),
+    chat: S('<path d="M4 5.5h16v10.5H9.5L5 20v-4H4z"/>'),
     warn: S('<path d="M10.3 4.2L2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4.5M12 17.2v.2"/>'),
     more: F('<circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/>'),
     search: S('<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/>'),
@@ -172,7 +173,9 @@
       },
       async skipUpdate(v) { await wait(); skippedVersion = String(v); },
       async openUpdate(kind) { await wait(); console.log('[mock] openUpdate', kind); },
-      onUpdate(cb) { updateListeners.add(cb); return () => updateListeners.delete(cb); }
+      onUpdate(cb) { updateListeners.add(cb); return () => updateListeners.delete(cb); },
+      async getVersion() { return state.version; },
+      onFeedback() { return () => {}; }
     };
   }
 
@@ -977,6 +980,7 @@
       { icon: 'settings', text: '设置', onClick: settingsDialog },
       { icon: 'info', text: '关于PP远程', onClick: aboutDialog },
       typeof api.checkUpdate === 'function' ? { icon: 'download', text: '检查更新', onClick: checkUpdateAction } : null,
+      { icon: 'chat', text: '反馈问题', onClick: feedbackAction },
       { icon: 'shield', text: '检查权限', onClick: permissionCheckAction },
       { sep: true },
       { icon: 'power', text: '退出', danger: true, onClick: quitApp }
@@ -1101,6 +1105,17 @@
     });
     $('#about-source', m.body).addEventListener('click', () => { safe(api.openExternal(SOURCE_URL), '无法打开浏览器，请手动访问 ' + SOURCE_URL); });
     $('#about-p2a', m.body).addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
+  }
+
+  /* ======================= 反馈问题（feedback-sdk） ======================= */
+  // 弹窗由 p2a-feedback.js 提供（index.html 里 type=module 引入，挂在 window.P2AFeedback）。
+  // 界面目前只有中文，所以 lang 固定 zh；版本号经 preload 的 getVersion（即 app.getVersion）拿。
+  async function feedbackAction() {
+    const P = window.P2AFeedback;
+    if (!P) { toast('反馈模块还没加载，请稍后再试', 'err'); return; }
+    let version = '';
+    try { if (typeof api.getVersion === 'function') version = await api.getVersion(); } catch (e) { console.error(e); }
+    P.open({ app: 'ppdesk', version: version || (state && state.version) || 'unknown', lang: 'zh', theme: 'auto' });
   }
 
   function settingsDialog() {
@@ -1228,6 +1243,7 @@
     if (typeof api.onState === 'function') api.onState(onState);
     try { onState(await api.getState()); } catch (e) { console.error(e); toast('无法读取应用状态', 'err'); }
     if (typeof api.onUpdate === 'function') api.onUpdate(onUpdateMsg);
+    if (typeof api.onFeedback === 'function') api.onFeedback(() => feedbackAction());
     if (typeof api.getUpdate === 'function') {
       // 界面打开前（如开机自启隐藏启动）已经查到的新版本
       try { const u = await api.getUpdate(); if (u && !updateInfo) { updateInfo = u; renderUpdate(); } } catch (e) { console.error(e); }
