@@ -148,6 +148,13 @@ function createSignalServer(opts = {}) {
       ...(turn && turn.pool && turn.pool.length > 1 ? { relayByServer: Object.fromEntries(turn.pool.map((e, i) => [e.host, relayCountsByServer()[i]])) } : {}),
       devices: store.size,
       uptime: Math.round((Date.now() - startedAt) / 1000),
+      // 服务器支持的上限（后台「PP远程」页显示「当前 / 上限」）。0 = 不限。
+      limits: {
+        maxConnections: limits.maxConnections,
+        maxTotalSessions: limits.maxTotalSessions,
+        maxRelaySessions: limits.maxRelaySessions,
+        turnPool: turn && turn.pool ? turn.pool.map((e) => ({ host: e.host, slots: e.slots })) : [],
+      },
     };
   }
 

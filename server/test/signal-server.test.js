@@ -347,6 +347,41 @@ describe('信令服务器', () => {
       assert.equal(body.ok, true);
       assert.equal(body.online, 2);
       assert.equal(body.sessions, 0);
+      // 后台「PP远程」页显示「当前 / 上限」；0 = 不限
+      assert.deepEqual(body.limits, {
+        maxConnections: 20000,
+        maxTotalSessions: 0,
+        maxRelaySessions: 0,
+        turnPool: [],
+      });
+    });
+
+    test('GET /health 带出配置的会话上限和中转池名额', async () => {
+      const s = await startServer({
+        port: 0,
+        maxTotalSessions: 5000,
+        maxRelaySessions: 20,
+        turn: {
+          urls: ['turn:p2app.cn:3478?transport=udp'],
+          secret: 'test',
+          ttl: 3600,
+          pool: [
+            { host: 'p2app.cn', slots: 4, urls: ['turn:p2app.cn:3478?transport=udp'], stun: [] },
+            { host: 'desk.prompt2app.dev', slots: 0, urls: ['turn:desk.prompt2app.dev:3478?transport=udp'], stun: [] },
+          ],
+        },
+      });
+      try {
+        const l = s.stats().limits;
+        assert.equal(l.maxTotalSessions, 5000);
+        assert.equal(l.maxRelaySessions, 20);
+        assert.deepEqual(l.turnPool, [
+          { host: 'p2app.cn', slots: 4 },
+          { host: 'desk.prompt2app.dev', slots: 0 },
+        ]);
+      } finally {
+        await s.close();
+      }
     });
 
     test('未知路径 404', async () => {
