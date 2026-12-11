@@ -1093,7 +1093,7 @@
 
   // 源码仓库地址写死在这里，不从状态或网络读取；主进程 app:openExternal 也只放行 github.com 的 https 链接
   const SOURCE_URL = 'https://github.com/prompt2app/ppdesk';
-  const P2A_URL = 'https://prompt2app.dev/builder/?ref=ppdesk';
+  const P2A_URL = 'https://prompt2app.dev/?ref=ppdesk';
   function aboutDialog() {
     const m = openModal({
       title: '关于',
