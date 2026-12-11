@@ -551,9 +551,9 @@ function on(channel, roles, fn) {
 }
 
 // app:openExternal 允许打开的站点
-const EXTERNAL_HOSTS = new Set(['github.com', 'prompt2app.dev']);
+const EXTERNAL_HOSTS = new Set(['prompt2app.dev']);
 // 公共服务器人数已满时，控制端窗口里「自建服务器教程」按钮打开的固定地址（渲染进程不能传入网址）
-const SELF_HOST_GUIDE_URL = 'https://github.com/prompt2app/ppdesk/tree/main/deploy';
+const SELF_HOST_GUIDE_URL = 'https://prompt2app.dev/apps/ppdesk/';
 
 class ArgError extends Error {}
 function assert(cond, msg) {
@@ -720,7 +720,7 @@ function registerIpc() {
       throw new ArgError('链接无效');
     }
     assert(u.protocol === 'https:', '只允许打开 https 链接');
-    // 只放行已知站点（「关于」里的源码仓库和 Prompt2App 官网），且不带账号密码，避免渲染进程被注入时借此打开任意链接
+    // 只放行 Prompt2App 官网，且不带账号密码，避免渲染进程被注入时借此打开任意链接
     assert(EXTERNAL_HOSTS.has(u.hostname) && !u.username && !u.password && !u.port, '不允许打开这个链接');
     await shell.openExternal(u.toString());
   });

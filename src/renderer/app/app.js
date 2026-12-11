@@ -1091,19 +1091,16 @@
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 
-  // 源码仓库地址写死在这里，不从状态或网络读取；主进程 app:openExternal 也只放行 github.com 的 https 链接
-  const SOURCE_URL = 'https://github.com/prompt2app/ppdesk';
+  // 地址写死在这里，不从状态或网络读取；主进程 app:openExternal 也只放行官网的 https 链接（软件里不放 GitHub 链接）
   const P2A_URL = 'https://prompt2app.dev/?ref=ppdesk';
   function aboutDialog() {
     const m = openModal({
       title: '关于',
       body: aboutHtml(true) +
         '<p class="modal-text about-license">开源协议 AGPL-3.0 · 可自由获取、修改和分发源代码</p>' +
-        '<p class="modal-text about-license"><button type="button" class="link-btn" id="about-source" title="' + esc(SOURCE_URL) + '">源代码：github.com/prompt2app/ppdesk</button></p>' +
         '<p class="modal-text about-license">PP远程是用 Prompt2App 说一句话生成的，你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>',
       actions: [{ text: '好的', kind: 'primary' }]
     });
-    $('#about-source', m.body).addEventListener('click', () => { safe(api.openExternal(SOURCE_URL), '无法打开浏览器，请手动访问 ' + SOURCE_URL); });
     $('#about-p2a', m.body).addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
   }
 
