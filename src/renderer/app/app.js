@@ -1092,17 +1092,18 @@
   }
 
   // 地址写死在这里，不从状态或网络读取；主进程 app:openExternal 也只放行官网的 https 链接（软件里不放 GitHub 链接）
-  const P2A_URL = 'https://prompt2app.dev/?ref=ppdesk';
+  const P2A_URL = 'https://prompt2app.cn/?ref=ppdesk';
   function aboutDialog() {
     const m = openModal({
       title: '关于',
       body: aboutHtml(true) +
         '<p class="modal-text about-license">开源协议 AGPL-3.0 · 可自由获取、修改和分发源代码</p>' +
         '<p class="modal-text about-license">PPDesk（PP远程）是用 Prompt2App 说一句话生成的，你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>' +
-        '<p class="modal-text about-license">官方联系方式：jeecg@qq.com（QQ 群 1061861709）</p>',
+        '<p class="modal-text about-license">官网：<button type="button" class="link-btn" id="about-site" title="' + esc(P2A_URL) + '">prompt2app.cn</button></p>',
       actions: [{ text: '好的', kind: 'primary' }]
     });
     $('#about-p2a', m.body).addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
+    $('#about-site', m.body).addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
   }
 
   /* ======================= 反馈问题（feedback-sdk） ======================= */
