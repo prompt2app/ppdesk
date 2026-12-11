@@ -113,8 +113,8 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
   border: 1px solid rgba(255, 255, 255, .14);
   color: #f2f2f7;
   white-space: nowrap;
-  -webkit-app-region: drag;
-  cursor: default;
+  -webkit-app-region: no-drag;
+  cursor: pointer;
 }
 .mini .rec { width: 6px; height: 6px; box-shadow: 0 0 0 2px rgba(255, 69, 58, .28); }
 .mini-count {
@@ -137,4 +137,3 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
 
 /* Rust 版：小标签不悬停时半透明（Electron 版用窗口不透明度 0.75，Tauri 用这个类，见 desktop/src-tauri/src/overlay.rs） */
 body.dim .mini { opacity: .75; }
-.mini { cursor: pointer; }

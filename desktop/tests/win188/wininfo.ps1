@@ -17,6 +17,22 @@ public static class W {
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
 }
 '@
+if ($Action -eq 'all') {
+  # 调试用：列出 PPDeskRS / ppdesk 进程的所有顶层窗口（类名、标题、可见性、rect）
+  [W]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
+  $pids = @((Get-Process PPDeskRS,ppdesk,ppdesk-new -EA SilentlyContinue).Id)
+  $list = @()
+  $cb = [W+EnumProc]{ param($h, $l)
+    $p = 0; [W]::GetWindowThreadProcessId($h, [ref]$p) | Out-Null
+    if ($pids -contains $p) { $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
+      $c = New-Object Text.StringBuilder 256; [W]::GetClassName($h, $c, 256) | Out-Null
+      $t = New-Object Text.StringBuilder 256; [W]::GetWindowText($h, $t, 256) | Out-Null
+      $script:list += [pscustomobject]@{ pid=$p; vis=[W]::IsWindowVisible($h); rect=@($r.L,$r.T,$r.R,$r.B); cls=$c.ToString(); title=$t.ToString() } }
+    return $true }
+  [W]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+  @{ windows = $list } | ConvertTo-Json -Compress -Depth 3 | Out-File C:\Users\Administrator\Downloads\wininfo.json -Encoding ascii
+  exit
+}
 if ($Action -eq 'ov') {
   # 找被控端悬浮条窗口（小标签约 96×22，展开后约 500×42）：返回 rect 和可见性
   [W]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
