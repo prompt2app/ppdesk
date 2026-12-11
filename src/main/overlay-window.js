@@ -96,6 +96,24 @@ class HostOverlay {
     this._apply(ov);
   }
 
+  /** 小标签按住开始拖动：主进程每 120ms 让窗口跟着光标走（-webkit-app-region 在 .mini 上已关，收不到系统拖动） */
+  miniDragStart() {
+    const ov = this.ov;
+    if (!ov || !ov.ready) return;
+    try {
+      ov.miniDrag = { last: screen.getCursorScreenPoint() };
+    } catch (_) {
+      ov.miniDrag = null;
+    }
+  }
+
+  /** 松开鼠标：拖动结束（位置已经在 move → _onMoved 里记下） */
+  miniDragEnd() {
+    const ov = this.ov;
+    if (!ov) return;
+    ov.miniDrag = null;
+  }
+
   /** 托盘「显示提示条」（窗口被意外关掉了也重新建） */
   show() {
     if (!this.ov) {
@@ -373,6 +391,23 @@ class HostOverlay {
         return;
       }
       inside = L.rectContains(win.getBounds(), p);
+    }
+    // 小标签按住拖动：窗口跟着光标走（mouseup 后 miniDragEnd 停）；拖动中 inside 恒真，不会误缩回
+    if (ov.miniDrag) {
+      let p;
+      try {
+        p = screen.getCursorScreenPoint();
+      } catch (_) {
+        return;
+      }
+      const dx = p.x - ov.miniDrag.last.x;
+      const dy = p.y - ov.miniDrag.last.y;
+      if (dx || dy) {
+        const b = win.getBounds();
+        win.setBounds({ x: b.x + dx, y: b.y + dy, width: b.width, height: b.height });
+      }
+      ov.miniDrag.last = p;
+      return;
     }
     const before = ov.st;
     ov.st = L.tick(ov.st, Date.now(), inside);

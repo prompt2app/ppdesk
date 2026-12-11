@@ -113,8 +113,8 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
   border: 1px solid rgba(255, 255, 255, .14);
   color: #f2f2f7;
   white-space: nowrap;
-  -webkit-app-region: drag;
-  cursor: default;
+  -webkit-app-region: no-drag;
+  cursor: pointer;
 }
 .mini .rec { width: 6px; height: 6px; box-shadow: 0 0 0 2px rgba(255, 69, 58, .28); }
 .mini-count {
@@ -127,7 +127,6 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
 .mini-count:empty { display: none; }
 .mini-timer { color: #e5e5ea; font: 11px "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 .mini.hidden { visibility: hidden; }
-.mini { cursor: pointer; }
 
 /* 窗口缩成小标签时：只显示 .mini；完整条移出文档流、隐藏（仍可量出完整宽度） */
 @media (max-width: 220px) {
@@ -135,3 +134,6 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
   .mini { display: flex; }
   .bar { position: absolute; left: 0; top: 0; visibility: hidden; pointer-events: none; }
 }
+
+/* Rust 版：小标签不悬停时半透明（Electron 版用窗口不透明度 0.75，Tauri 用这个类，见 desktop/src-tauri/src/overlay.rs） */
+body.dim .mini { opacity: .75; }

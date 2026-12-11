@@ -960,6 +960,10 @@ function registerIpc() {
   // 点小标签：展开成完整条（mini 不再点击穿透，页面收到点击后走这里）
   on('overlay:expand', ['overlay'], () => sm.overlayExpand());
 
+  // 小标签按住拖动（overlay.js 的 pointer 逻辑）
+  on('overlay:miniDragStart', ['overlay'], () => sm.overlayMiniDrag(true));
+  on('overlay:miniDragEnd', ['overlay'], () => sm.overlayMiniDrag(false));
+
   // 右键提示条：原生菜单「隐藏提示条 / 断开」。隐藏仍走 overlayHide（远程输入刚发生时会被拒绝并说明原因，
   // 控制端不能借右键替本机用户隐藏）；托盘图标不在时不给「隐藏」
   on('overlay:contextMenu', ['overlay'], (r, e, target) => {

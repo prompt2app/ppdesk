@@ -1391,6 +1391,12 @@ class SessionManager extends EventEmitter {
     this.overlay.expand();
   }
 
+  /** 小标签按住拖动（开始 / 结束） */
+  overlayMiniDrag(start) {
+    if (start) this.overlay.miniDragStart();
+    else this.overlay.miniDragEnd();
+  }
+
   /** 托盘 / 菜单栏「显示提示条」 */
   overlayShow() {
     this.overlay.show();
