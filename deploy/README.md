@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/prompt2app/ppdesk/main/deploy/insta
 | 升级到最新版 | 重新运行安装命令（密钥和配置保留不变） |
 | 看日志 | `cd /opt/ppdesk/deploy && docker compose logs -f` |
 | 改配置 | 编辑 `/opt/ppdesk/deploy/.env`，然后 `docker compose up -d` |
-| 限制同时远程的人数 | `.env` 里设 `MAX_TOTAL_SESSIONS=20`（0 = 不限） |
+| 限制同时远程的人数 | `.env` 里设 `MAX_RELAY_SESSIONS=20`：只限走中转的连接（直连不占服务器流量，不限）；`MAX_TOTAL_SESSIONS` 限全部连接（0 = 不限） |
 | 限制中转带宽 | `.env` 里设 `BPS_CAPACITY`（总带宽，字节/秒，如 30Mbps 填 3750000）、`MAX_BPS`（每路上限） |
 | 检查服务器 | 任意装了 Node 22 的电脑运行 `node deploy/check.mjs wss://你的地址`，7 项全过即正常 |
 

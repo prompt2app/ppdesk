@@ -228,3 +228,38 @@ test('默认不限整台服务器会话数', async () => {
     await ctrl.none('connect-error');
   });
 });
+
+test('中转会话上限：报告走中转的会话满了以后，新连接两端收到 relay-full（直连不计入）；结束一个又恢复', async () => {
+  await withServer({ maxRelaySessions: 1 }, async (srv, mk) => {
+    const a = await mk();
+    const hosts = [await mk(), await mk(), await mk(), await mk()];
+    // r1 直连（报告 on:false），不占名额
+    a.send({ type: 'connect', targetId: hosts[0].id, connId: 'r1' });
+    assert.equal((await hosts[0].next('incoming')).relayFull, undefined);
+    a.send({ type: 'session-relay', connId: 'r1', on: false });
+    // r2 走中转，占满
+    a.send({ type: 'connect', targetId: hosts[1].id, connId: 'r2' });
+    assert.equal((await hosts[1].next('incoming')).relayFull, undefined);
+    hosts[1].send({ type: 'session-relay', connId: 'r2', on: true });
+    await sleep(50);
+    // r3：中转满了，照样能连，但两端都被告知只能直连
+    a.send({ type: 'connect', targetId: hosts[2].id, connId: 'r3' });
+    const full = await a.next('relay-full');
+    assert.equal(full.connId, 'r3');
+    assert.equal((await hosts[2].next('incoming')).relayFull, true);
+    // 不相干的人不能改别人会话的中转状态
+    hosts[3].send({ type: 'session-relay', connId: 'r2', on: false });
+    await sleep(50);
+    a.send({ type: 'connect', targetId: hosts[3].id, connId: 'r4' });
+    await a.next('relay-full');
+    assert.equal((await hosts[3].next('incoming')).relayFull, true);
+    // 中转会话结束后恢复
+    a.send({ type: 'bye', connId: 'r2' });
+    await hosts[1].next('bye');
+    a.send({ type: 'bye', connId: 'r4' });
+    await hosts[3].next('bye');
+    a.send({ type: 'connect', targetId: hosts[3].id, connId: 'r5' });
+    assert.equal((await hosts[3].next('incoming')).relayFull, undefined);
+    await a.none('relay-full');
+  });
+});

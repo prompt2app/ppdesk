@@ -82,6 +82,7 @@ function createSignalServer(opts = {}) {
     deviceTtlDays: opts.deviceTtlDays ?? DEVICE_TTL_DAYS,
     // 整台服务器同时存在的远程会话上限（含未建立的；0 = 不限）。公共免费服务器用它控制中转流量费
     maxTotalSessions: opts.maxTotalSessions ?? 0,
+    maxRelaySessions: opts.maxRelaySessions ?? 0,
     serverFullMessage: opts.serverFullMessage || '',
   };
   const store = new DeviceStore(opts.dataFile || './data/devices.json', log);
@@ -125,6 +126,7 @@ function createSignalServer(opts = {}) {
       online: online.size,
       connections: allClients.size,
       sessions: sessions.size,
+      relaySessions: relaySessionCount(),
       devices: store.size,
       uptime: Math.round((Date.now() - startedAt) / 1000),
     };
@@ -324,9 +326,15 @@ function createSignalServer(opts = {}) {
     if (count.total >= MAX_SESSIONS_PER_CONTROLLER) return fail('too-many-sessions');
     if (count.pending >= MAX_PENDING_PER_CONTROLLER) return fail('rate-limited');
 
+    // 走中转（TURN）的会话已满：这次连接两端都不用中转，只试直连（新版客户端据此不申请中转，直连失败时提示人数已满）。
+    // 直连不经过服务器转发画面，不受这个上限影响
+    const relayFull = limits.maxRelaySessions > 0 && relaySessionCount() >= limits.maxRelaySessions;
+    if (relayFull) log.warn(`[connect] 中转会话已满（${relaySessionCount()}/${limits.maxRelaySessions}），${connId} 只能直连`);
     addSession({ connId, a: client.deviceId, b: targetId, createdAt: Date.now() });
+    if (relayFull) send(client, { type: 'relay-full', connId });
     send(target, {
       type: 'incoming',
+      ...(relayFull ? { relayFull: true } : {}),
       connId,
       from: client.deviceId,
       fromName: client.name,
@@ -359,6 +367,20 @@ function createSignalServer(opts = {}) {
     const reason = cleanStr(msg.reason, 64, '');
     if (reason) out.reason = reason;
     send(online.get(p.other), out);
+  }
+
+  /** 正在走中转的会话数（客户端连上后用 session-relay 报告；旧版客户端不报告，不计入） */
+  function relaySessionCount() {
+    let n = 0;
+    for (const s of sessions.values()) if (s.relay) n++;
+    return n;
+  }
+
+  /** 会话任一端报告当前是否走中转（选中的候选对含 relay） */
+  function onSessionRelay(client, msg) {
+    const p = peerOf(client, msg.connId);
+    if (!p) return;
+    p.s.relay = msg.on === true;
   }
 
   /** 被控端验证通过后告知：会话已建立（不再计入未完成会话上限，掉线时有宽限期） */
@@ -412,6 +434,7 @@ function createSignalServer(opts = {}) {
       case 'bye': return onBye(client, msg);
       case 'presence': return onPresence(client, msg);
       case 'session-active': return onSessionActive(client, msg);
+      case 'session-relay': return onSessionRelay(client, msg);
       case 'rename': return onRename(client, msg);
       case 'ice-refresh': return onIceRefresh(client);
       default: return sendError(client, '未知消息类型：' + msg.type.slice(0, 32));
