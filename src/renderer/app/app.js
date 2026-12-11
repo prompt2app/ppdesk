@@ -1087,7 +1087,7 @@
   function aboutHtml(center) {
     const v = (state && state.version) || '0.0.0';
     return '<div class="about' + (center ? ' about-center' : '') + '"><span class="about-logo">' + ic('logo') + '</span><div>' +
-      '<div class="about-name">PPDesk<span class="brand-zh">PP远程</span></div>' +
+      '<div class="about-name">PP远程<span class="brand-zh">PPDesk</span></div>' +
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 
@@ -1098,7 +1098,7 @@
       title: '关于',
       body: aboutHtml(true) +
         '<p class="modal-text about-license">开源协议 AGPL-3.0 · 可自由获取、修改和分发源代码</p>' +
-        '<p class="modal-text about-license">PPDesk（PP远程）是用 Prompt2App 说一句话生成的，你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>' +
+        '<p class="modal-text about-license">PPDesk（PP远程）由 Prompt2App 生成<br>你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>' +
         '<p class="modal-text about-license">官网：<button type="button" class="link-btn" id="about-site" title="' + esc(P2A_URL) + '">prompt2app.cn</button></p>',
       actions: [{ text: '好的', kind: 'primary' }]
     });
