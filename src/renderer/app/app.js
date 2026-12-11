@@ -1141,8 +1141,7 @@
       '<div class="form-row form-inline"><div><span class="form-label">自动检查更新</span><div class="form-help" style="margin-top:0">启动后和每隔 12 小时看一下官网有没有新版本，有就在主界面提醒（只读取版本号，不上传任何信息）。菜单里的「检查更新」随时可用</div></div>' +
       '<span class="switch"><input type="checkbox" id="st-update"><span class="slider"></span></span></div>' +
       '<div class="form-error" id="st-err"></div>' +
-      '<div class="form-row"><span class="form-label">关于</span>' + aboutHtml(false) +
-      '<div class="form-help" style="margin-top:8px">官网：<button type="button" class="link-btn" id="st-site">prompt2app.cn</button>（公司官网，软件介绍、更新和帮助都在这里）</div></div>' +
+      '<div class="form-row"><span class="form-label">关于</span>' + aboutHtml(false) + '</div>' +
       '</div>');
     $('#st-name', body).value = s.deviceName || '';
     $('#st-server', body).value = s.serverUrl || '';
@@ -1158,11 +1157,8 @@
     const drawSeg = () => $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.q === quality));
     drawSeg();
     seg.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) { quality = b.dataset.q; drawSeg(); } });
-    // 关于下面的官网链接
-    const site = $('#st-site', body);
-    if (site) site.addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
     const err = $('#st-err', body);
-    openModal({
+    const m = openModal({
       title: '设置', wide: true, body,
       actions: [{ text: '取消' }, {
         text: '保存', kind: 'primary', onClick: async () => {
@@ -1184,6 +1180,10 @@
         }
       }]
     });
+    // 公司官网固定在底栏左下角（不随内容滚动，不会被「取消 / 保存」挡住）
+    const site = el('<div class="modal-foot-site">官网：<button type="button" class="link-btn" title="公司官网，软件介绍、更新和帮助都在这里">prompt2app.cn</button></div>');
+    $('.modal-foot', m.root).prepend(site);
+    $('.link-btn', site).addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
   }
 
   /* ======================= 事件绑定 ======================= */

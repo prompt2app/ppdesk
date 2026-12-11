@@ -3274,7 +3274,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "ppdesk"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "arboard",
  "dirs 6.0.0",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-auth"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -3313,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "log",
  "ppdesk-auth",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-host"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-input"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "log",
  "serde_json",
@@ -3356,7 +3356,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-media"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "log",
  "objc2",
@@ -3372,7 +3372,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-rtc"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "libc",
  "log",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-signal"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "futures-util",
  "log",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "ppdesk-viewer"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "async-trait",
  "block2",

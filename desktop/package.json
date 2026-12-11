@@ -1,7 +1,7 @@
 {
   "name": "ppdesk-desktop-rs",
   "private": true,
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "PP远程 Rust 版桌面端（Tauri 2）",
   "license": "AGPL-3.0-only",
   "scripts": {

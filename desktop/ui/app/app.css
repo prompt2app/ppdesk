@@ -94,11 +94,12 @@ svg.ic { width: 18px; height: 18px; display: block; flex: none; }
 .nav-count { font-size: 12px; color: var(--text-2); }
 
 .sidebar-foot {
-  display: flex; align-items: center; gap: 7px;
-  padding: 14px 20px; font-size: 12px; color: var(--text-2);
+  display: flex; align-items: center; gap: 6px;
+  padding: 14px 12px; font-size: 12px; color: var(--text-2);
   border-top: 1px solid var(--border);
 }
-.foot-version { margin-left: auto; color: var(--text-3); }
+#foot-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.foot-version { margin-left: auto; color: var(--text-3); white-space: nowrap; flex: none; }
 .foot-settings { flex: none; width: 24px; height: 24px; color: var(--text-2); }
 .foot-settings:hover { color: var(--text-1); }
 .foot-settings .ic { width: 15px; height: 15px; }
@@ -476,6 +477,8 @@ svg.ic { width: 18px; height: 18px; display: block; flex: none; }
 .modal-body { padding: 10px 20px 4px; overflow-y: auto; }
 .modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 16px 20px 18px; }
 .modal-foot .spacer { flex: 1; }
+.modal-foot-site { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+.modal-foot-site .link-btn { font-size: 12px; }
 .modal-text { margin: 0 0 8px; line-height: 1.6; color: #3a3a3c; }
 
 .form-row { margin-bottom: 16px; }
