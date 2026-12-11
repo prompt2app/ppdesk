@@ -1,6 +1,6 @@
 // 多台中转选哪台的实测：本地信令服务器按 TURN_URL 下发多组公网中转（顺序 = 环境变量 RELAY_URLS），
 // 控制端只走中转（PPDESK_RELAY_ONLY），连上后从日志看选中的中转地址。TURN_SECRET 从环境变量传入。
-// 线上：node desktop/tests/relay-pick.mjs --prod --hold 15（不需要 TURN_SECRET）
+// 线上：node desktop/tests/relay-pick.mjs --prod --hold 15（不需要 TURN_SECRET）；--server wss://ppdesk.prompt2app.cn 测国内入口（同时加 --prod）
 // 运行：TURN_SECRET=… RELAY_POOL=主机:名额,主机（或 RELAY_URLS=turn:…,turn:…）node desktop/tests/relay-pick.mjs --server-dir <server 目录>
 // 下面是从 relay-full.mjs 复制的测试框架。原说明：中转名额已满（MAX_RELAY_SESSIONS）的端到端测试：本地信令服务器（中转上限 1）+ Rust 被控端（测试画面）+ Rust 控制端（只走中转）。
 //   1. 中转没满：控制端只走中转、本地没有 TURN → 连不上，提示「无法建立点对点连接」（对照）
@@ -20,7 +20,7 @@ const SERVER_DIR = path.resolve(args['server-dir'] || path.join(DESKTOP, '..', '
 const EXE = args.exe || path.join(DESKTOP, 'target/rel-devflags/release/ppdesk');
 const PORT = Number(process.env.E2E_PORT || 8878);
 // --prod：不起本地服务器，连线上信令（验证线上的中转分配）
-const URL = args.prod ? 'wss://desk.prompt2app.dev' : `ws://127.0.0.1:${PORT}`;
+const URL = args.server || (args.prod ? 'wss://desk.prompt2app.dev' : `ws://127.0.0.1:${PORT}`);
 const DATA = path.join(os.tmpdir(), 'ppdesk-relay-pick');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
