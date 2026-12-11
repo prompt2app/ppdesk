@@ -99,6 +99,10 @@ svg.ic { width: 18px; height: 18px; display: block; flex: none; }
   border-top: 1px solid var(--border);
 }
 .foot-version { margin-left: auto; color: var(--text-3); }
+.foot-settings { flex: none; width: 24px; height: 24px; color: var(--text-2); }
+.foot-settings:hover { color: var(--text-1); }
+.foot-settings .ic { width: 15px; height: 15px; }
+.brand-zh { margin-left: 6px; font-size: 11px; font-weight: 500; color: var(--text-2); letter-spacing: 1px; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); flex: none; }
 .status-dot.on { background: var(--success); }
 .status-dot.off { background: var(--text-3); }

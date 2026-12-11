@@ -1,4 +1,4 @@
-//! 发布名与标识（SPEC-RS §19）：PP远程 Rust 要和已安装的 Electron 版 PP远程 **并存、互不覆盖**，
+//! 发布名与标识（SPEC-RS §19）：PPDesk PP远程 要和已安装的 Electron 版 **并存、互不覆盖**，
 //! 所以产品名、Bundle ID、可执行文件名、用户数据目录都和 Electron 版不同。
 //!
 //! 由这里的名字派生、与 Electron 版不冲突的东西：
@@ -9,19 +9,24 @@
 //! - 两个平台：用户数据目录 `<系统配置目录>/<identifier>`（设备 ID、配置、日志、WebView2 数据都在里面，
 //!   与 Electron 版的 `PP远程` 目录分开，所以 Rust 版有自己的设备 ID）；NSIS 卸载时勾选「删除应用数据」删的也正是这个目录。
 //!
-//! 0.2.1 起产品名从「PP远程 Rust预览版」改为「PP远程 Rust」（[`LEGACY_PRODUCT_NAME`]）：identifier、可执行文件名、
+//! 0.2.1 起产品名从「PP远程 Rust预览版」改为「PP远程 Rust」；0.2.10 起 Rust 版成为主推版本，产品名改为
+//! 「PPDesk PP远程」（英文名在前，与组织命名规范一致，不再带 Rust 后缀）。identifier、可执行文件名、
 //! 用户数据目录**都不变**（已授权的屏幕录制 / 辅助功能、设备 ID、配置照旧）；Windows 安装时由 `windows/hooks.nsh`
-//! 静默卸载旧名字的安装（不删数据），mac 上旧的「PP远程 Rust预览版.app」请用户自己删掉。
+//! 静默卸载旧名字的安装（不删数据，见 [`LEGACY_PRODUCT_NAMES`]），mac 上旧的「PP远程 Rust.app」请用户自己删掉。
 //!
-//! 不注册 URL scheme、不建计划任务；开机自启默认关，打开后写 HKCU Run 值「PP远程 Rust」/ mac LaunchAgent `<identifier>.plist`（见 autostart.rs）。
+//! 不注册 URL scheme、不建计划任务；开机自启默认关，打开后写 HKCU Run 值「PPDesk PP远程」/ mac LaunchAgent `<identifier>.plist`（见 autostart.rs）。
 //! 这里的常量必须与 tauri.conf.json 一致（单测核对）。
 use std::path::{Path, PathBuf};
 
 /// tauri.conf.json 的 productName：mac 的 .app 名 / CFBundleName、Windows 安装目录与快捷方式名
-pub const PRODUCT_NAME: &str = "PP远程 Rust";
-/// 0.2.0 的产品名（Windows 安装目录 / 卸载项 / 快捷方式用过它，hooks.nsh 升级时清理）
+pub const PRODUCT_NAME: &str = "PPDesk PP远程";
+/// 用过的旧产品名（Windows 安装目录 / 卸载项 / 快捷方式 / 自启项用过它们，升级时清理）：
+/// 0.2.0「PP远程 Rust预览版」、0.2.1–0.2.9「PP远程 Rust」
 #[allow(dead_code)]
-pub const LEGACY_PRODUCT_NAME: &str = "PP远程 Rust预览版";
+pub const LEGACY_PRODUCT_NAMES: [&str; 2] = ["PP远程 Rust预览版", "PP远程 Rust"];
+/// 0.2.0 的产品名（单测用）
+#[allow(dead_code)]
+pub const LEGACY_PRODUCT_NAME: &str = LEGACY_PRODUCT_NAMES[0];
 /// tauri.conf.json 的 identifier（Bundle ID）
 pub const IDENTIFIER: &str = "dev.prompt2app.ppdesk.rs";
 /// tauri.conf.json 的 mainBinaryName：安装后的进程名（mac `PPDeskRS`，Windows `PPDeskRS.exe`；Clash 直连规则按它写）。
@@ -31,9 +36,10 @@ pub const MAIN_BINARY: &str = "PPDeskRS";
 /// 用户数据目录名：与 identifier 相同（Tauri 的 app_config_dir 约定；NSIS 卸载「删除应用数据」删 `%APPDATA%\<identifier>`）
 pub const DATA_DIR_NAME: &str = IDENTIFIER;
 
-/// 界面上显示的版本（主界面角落、「关于」、上报给信令服务器的 version，≤ 32 字符）
+/// 界面上显示的版本（主界面角落、「关于」、上报给信令服务器的 version，≤ 32 字符）。
+/// 0.2.10 起不再带「Rust」后缀（这是主推版本，不是预览）
 pub fn display_version() -> String {
-    format!("{} Rust", env!("CARGO_PKG_VERSION"))
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 /// 默认用户数据目录：`<系统配置目录>/<DATA_DIR_NAME>`（mac `~/Library/Application Support/…`，Windows `%APPDATA%\…`）
@@ -96,8 +102,8 @@ mod tests {
     #[test]
     fn display_version_fits_signal_limit() {
         let v = display_version();
-        assert_eq!(v, format!("{} Rust", env!("CARGO_PKG_VERSION")));
-        assert!(!v.contains("预览"), "0.2.1 起不叫预览版：{v}");
+        assert_eq!(v, env!("CARGO_PKG_VERSION"));
+        assert!(!v.contains("预览") && !v.contains("Rust"), "0.2.10 起是主推版本，不带预览 / Rust 后缀：{v}");
         assert!(v.chars().count() <= 32, "信令服务器 version 最多 32 字符：{v}");
     }
 
@@ -121,7 +127,7 @@ mod tests {
 
     #[test]
     fn no_preview_wording() {
-        assert!(!PRODUCT_NAME.contains("预览"), "0.2.1 起产品名是「PP远程 Rust」");
+        assert!(!PRODUCT_NAME.contains("预览") && !PRODUCT_NAME.contains("Rust"), "0.2.10 起产品名是「PPDesk PP远程」");
         let c = tauri_conf();
         assert!(!c["bundle"]["shortDescription"].as_str().unwrap_or("").contains("预览"));
         assert!(!read("Info.plist").contains("预览"), "Info.plist 的用途说明不要再写预览版");
@@ -129,10 +135,12 @@ mod tests {
 
     #[test]
     fn nsis_hook_migrates_legacy_install() {
-        // 旧名字的安装（%LOCALAPPDATA%\PP远程 Rust预览版）升级时要清理，否则开始菜单 / 卸载项里会有两个
+        // 旧名字的安装（%LOCALAPPDATA%\PP远程 Rust预览版 / PP远程 Rust）升级时要清理，否则开始菜单 / 卸载项里会有两个
         let nsh = read("windows/hooks.nsh");
-        assert!(nsh.contains(LEGACY_PRODUCT_NAME), "hooks.nsh 要处理旧产品名 {LEGACY_PRODUCT_NAME}");
-        assert_ne!(LEGACY_PRODUCT_NAME, PRODUCT_NAME);
+        for n in LEGACY_PRODUCT_NAMES {
+            assert!(nsh.contains(n), "hooks.nsh 要处理旧产品名 {n}");
+            assert_ne!(n, PRODUCT_NAME);
+        }
     }
 
     #[test]

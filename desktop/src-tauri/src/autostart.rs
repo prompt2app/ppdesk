@@ -1,6 +1,7 @@
 //! 开机自动启动（设置里的「开机自动启动」，issue #2：以前只记设置、没真正注册）。
 //!
-//! - Windows：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下写值 `PP远程 Rust` = `"<exe>" --hidden`；
+//! - Windows：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下写值 `PPDesk PP远程` = `"<exe>" --hidden`；
+//!   启动时顺手删掉旧产品名（PP远程 Rust / PP远程 Rust预览版）留下的 Run 值，免得指向已删的旧程序；
 //! - mac：`~/Library/LaunchAgents/dev.prompt2app.ppdesk.rs.plist`（RunAtLoad，参数 `<exe> --hidden`）。
 //!
 //! `--hidden` 启动不弹主窗口、只在托盘，随时可被协助（main.rs）。
@@ -20,7 +21,7 @@ pub fn allowed(user_data_overridden: bool) -> bool {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-/// Windows Run 键里的命令行：路径带引号（安装目录有空格「PP远程 Rust」）
+/// Windows Run 键里的命令行：路径带引号（安装目录有空格「PPDesk PP远程」）
 pub fn win_command(exe: &Path) -> String {
     format!("\"{}\" --hidden", exe.display())
 }
@@ -103,6 +104,10 @@ mod sys {
         let name = HSTRING::from(RUN_VALUE);
         // SAFETY: 标准注册表调用，键句柄用完关闭，缓冲区长度按字节传
         unsafe {
+            // 旧名字的 Run 值（0.2.10 改名）：删掉，免得开机时拉起已经不存在的旧程序
+            for legacy in crate::brand::LEGACY_PRODUCT_NAMES {
+                let _ = RegDeleteValueW(HKEY_CURRENT_USER, &HSTRING::from(legacy));
+            }
             let mut key = HKEY::default();
             let r = RegCreateKeyExW(
                 HKEY_CURRENT_USER,

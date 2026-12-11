@@ -7,16 +7,17 @@
 
 Var PPDeskHadDesktopLnk
 
-; 0.2.0 叫「PP远程 Rust预览版」：安装目录 %LOCALAPPDATA%\PP远程 Rust预览版、卸载项和快捷方式都用这个名字。
-; 0.2.1 起改名「PP远程 Rust」（identifier / 可执行文件名 / 用户数据目录不变，设备 ID 和配置照旧），
-; 安装新版前先静默卸载旧名字的安装（不加 /DELETEAPPDATA，数据保留），免得开始菜单 / 卸载列表里出现两个。
-!define PPDESK_LEGACY_NAME "PP远程 Rust预览版"
-!define PPDESK_LEGACY_UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PPDESK_LEGACY_NAME}"
+; 0.2.0 叫「PP远程 Rust预览版」、0.2.1–0.2.9 叫「PP远程 Rust」（安装目录 %LOCALAPPDATA%\<名字>、
+; 卸载项和快捷方式都用这个名字）。0.2.10 起改名「PPDesk PP远程」（identifier / 可执行文件名 / 用户数据目录
+; 不变，设备 ID 和配置照旧）。安装新版前先静默卸载旧名字的安装（不加 /DELETEAPPDATA，数据保留），
+; 免得开始菜单 / 卸载列表里出现两个。
+!define PPDESK_LEGACY_NAME "PP远程 Rust"
+!define PPDESK_LEGACY_NAME_020 "PP远程 Rust预览版"
 
-!macro PPDeskRemoveLegacy
+!macro PPDeskRemoveOneLegacyName NAME
   Push $R1
   Push $R2
-  ReadRegStr $R1 HKCU "${PPDESK_LEGACY_UNINSTKEY}" "InstallLocation"
+  ReadRegStr $R1 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${NAME}" "InstallLocation"
   ${If} $R1 != ""
     ; InstallLocation 带引号
     StrCpy $R2 $R1 1
@@ -26,17 +27,22 @@ Var PPDeskHadDesktopLnk
     ${EndIf}
     ${If} ${FileExists} "$R1\uninstall.exe"
     ${AndIf} $R1 != $INSTDIR
-      DetailPrint "卸载旧名字的安装「${PPDESK_LEGACY_NAME}」（保留数据）：$R1"
+      DetailPrint "卸载旧名字的安装「${NAME}」（保留数据）：$R1"
       ; _?= 让卸载程序就地运行并等它结束（不复制到临时目录）；之后自己删掉卸载程序和空目录
       ExecWait '"$R1\uninstall.exe" /S _?=$R1'
       Delete "$R1\uninstall.exe"
       RMDir "$R1"
     ${EndIf}
-    DeleteRegKey HKCU "${PPDESK_LEGACY_UNINSTKEY}"
-    DeleteRegKey HKCU "${MANUKEY}\${PPDESK_LEGACY_NAME}"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${NAME}"
+    DeleteRegKey HKCU "${MANUKEY}\${NAME}"
   ${EndIf}
   Pop $R2
   Pop $R1
+!macroend
+
+!macro PPDeskRemoveLegacy
+  !insertmacro PPDeskRemoveOneLegacyName "${PPDESK_LEGACY_NAME}"
+  !insertmacro PPDeskRemoveOneLegacyName "${PPDESK_LEGACY_NAME_020}"
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL

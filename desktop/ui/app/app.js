@@ -183,14 +183,8 @@
 
   if (!window.ppdesk) window.ppdesk = createMock();
   const api = window.ppdesk;
-  // 系统设置里显示的应用名（Rust 版为「PP远程 Rust」，与 Electron 版的「PP远程」是两个条目）
-  const APP_NAME = (api && api.appName) || 'PP远程';
-  // 左上角品牌字「PP远程」后面的版本名（Rust 版显示「Rust」，Electron 版没有）
-  const BRAND_EDITION = APP_NAME.indexOf('PP远程') === 0 ? APP_NAME.slice(4).trim() : '';
-  (function () {
-    const be = document.getElementById('brand-edition');
-    if (be && BRAND_EDITION) { be.textContent = BRAND_EDITION; be.hidden = false; }
-  })();
+  // 系统设置里显示的应用名（「PPDesk PP远程」，与 Electron 版的「PP远程」是两个条目）
+  const APP_NAME = (api && api.appName) || 'PPDesk PP远程';
   const QS = new URLSearchParams(location.search);
 
   /* ======================= 工具函数 ======================= */
@@ -1104,7 +1098,7 @@
   function aboutHtml(center) {
     const v = (state && state.version) || '0.0.0';
     return '<div class="about' + (center ? ' about-center' : '') + '"><span class="about-logo">' + ic('logo') + '</span><div>' +
-      '<div class="about-name">' + (BRAND_EDITION ? esc(APP_NAME) : 'PP远程') + ' PPDesk</div>' +
+      '<div class="about-name">PPDesk<span class="brand-zh">PP远程</span></div>' +
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 
@@ -1147,7 +1141,8 @@
       '<div class="form-row form-inline"><div><span class="form-label">自动检查更新</span><div class="form-help" style="margin-top:0">启动后和每隔 12 小时看一下官网有没有新版本，有就在主界面提醒（只读取版本号，不上传任何信息）。菜单里的「检查更新」随时可用</div></div>' +
       '<span class="switch"><input type="checkbox" id="st-update"><span class="slider"></span></span></div>' +
       '<div class="form-error" id="st-err"></div>' +
-      '<div class="form-row"><span class="form-label">关于</span>' + aboutHtml(false) + '</div>' +
+      '<div class="form-row"><span class="form-label">关于</span>' + aboutHtml(false) +
+      '<div class="form-help" style="margin-top:8px">官网：<button type="button" class="link-btn" id="st-site">prompt2app.cn</button>（公司官网，软件介绍、更新和帮助都在这里）</div></div>' +
       '</div>');
     $('#st-name', body).value = s.deviceName || '';
     $('#st-server', body).value = s.serverUrl || '';
@@ -1163,6 +1158,9 @@
     const drawSeg = () => $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.q === quality));
     drawSeg();
     seg.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) { quality = b.dataset.q; drawSeg(); } });
+    // 关于下面的官网链接
+    const site = $('#st-site', body);
+    if (site) site.addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });
     const err = $('#st-err', body);
     openModal({
       title: '设置', wide: true, body,
@@ -1229,6 +1227,12 @@
     $('#btn-notice').addEventListener('click', (e) => noticePanel(e.currentTarget));
     $('#btn-account').addEventListener('click', (e) => accountPanel(e.currentTarget));
     $('#btn-menu').addEventListener('click', (e) => mainMenu(e.currentTarget));
+    // 左下角「设置」：打开和 ⋮ 菜单里同一套设置弹窗
+    const footSettings = $('#btn-foot-settings');
+    if (footSettings) {
+      footSettings.innerHTML = ic('gear');
+      footSettings.addEventListener('click', settingsDialog);
+    }
     $('#update-banner').addEventListener('click', (e) => {
       const b = e.target.closest('[data-update]');
       if (b) onUpdateAction(b.dataset.update);

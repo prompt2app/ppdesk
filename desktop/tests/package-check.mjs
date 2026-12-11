@@ -172,7 +172,7 @@ async function launchOnce(exe, configBase) {
   const p = spawn(exe, ['--hidden'], { env, stdio: 'ignore' });
   let exited = null;
   p.on('exit', (c, s) => (exited = `${c ?? s}`));
-  const re = new RegExp(`${PRODUCT} ${VERSION.replace(/\./g, '\\.')} Rust（${ID.replace(/\./g, '\\.')}）启动`);
+  const re = new RegExp(`${PRODUCT} ${VERSION.replace(/\./g, '\\.')}（${ID.replace(/\./g, '\\.')}）启动`);
   const line = await waitFor(() => readOr(logFile).slice(logBefore).split('\n').find((l) => re.test(l)), 30000);
   check(!!line, `启动后日志写在新配置目录 ${logFile}${line ? '：' + line.slice(0, 160) : exited ? `（进程已退出 ${exited}）` : '（30 秒内没有启动行）'}`);
   check(line && line.includes(dataDir), 'userData 是 Rust 版自己的目录（' + ID + '）');
@@ -277,7 +277,7 @@ async function checkNsis(exe) {
   check(mine.length === 1 && mine[0].key === PRODUCT, `卸载项 HKCU\\…\\Uninstall\\${mine[0]?.key}（DisplayName ${mine[0]?.name}）`);
   const elAfter = after.filter((e) => e.name && e.name.startsWith(EL.productName) && !e.name.includes('Rust'));
   check(JSON.stringify(elAfter) === JSON.stringify(elEntries), `Electron 版卸载项未变（${elEntries.length} 个：${elEntries.map((e) => e.key).join(', ') || '本机没装'}）`);
-  const lnk = ps(`@(Get-ChildItem ([Environment]::GetFolderPath('Programs')), ([Environment]::GetFolderPath('Desktop')) -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ? { $_.Name -like '*Rust*' } | % { $_.FullName }) -join ';'`);
+  const lnk = ps(`@(Get-ChildItem ([Environment]::GetFolderPath('Programs')), ([Environment]::GetFolderPath('Desktop')) -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ? { $_.Name -like '*${PRODUCT}*' -or $_.Name -like '*Rust*' } | % { $_.FullName }) -join ';'`);
   console.log(`  快捷方式：${lnk || '（无）'}`);
   check(!lnk || lnk.split(';').every((f) => path.basename(f) === `${PRODUCT}.lnk`), '快捷方式名不与 Electron 版的「PP远程.lnk」相同');
   check(hadDeskLnk || !fs.existsSync(deskLnk), `静默安装（/S）没有新建桌面快捷方式${hadDeskLnk ? '（本来就有，保留）' : ''}（installerHooks：windows/hooks.nsh）`);
