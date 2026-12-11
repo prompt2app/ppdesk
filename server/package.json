@@ -1,7 +1,7 @@
 {
   "name": "ppdesk-server",
   "version": "0.1.10",
-  "description": "PP远程 PPDesk 信令服务器（Node 22 + ws）",
+  "description": "PPDesk PP远程 信令服务器（Node 22 + ws）",
   "main": "index.js",
   "license": "AGPL-3.0-only",
   "private": true,
