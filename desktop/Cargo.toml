@@ -49,6 +49,7 @@ dirs = "6"
 webrtc = { version = "=0.21.2", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
 rtc = { version = "=0.21.2", default-features = false, features = ["crypto-ring"] }
 bytes = "1.12"
+png = "0.18.1"
 async-trait = "0.1.89"
 
 # 大数运算在 debug/test 下也要快（SPAKE2 2048 位 modpow），否则单测很慢

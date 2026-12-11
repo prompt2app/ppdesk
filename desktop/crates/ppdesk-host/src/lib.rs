@@ -8,6 +8,7 @@
 //! 各工作线程自己捕获（见各模块）。
 
 pub mod abr;
+pub mod clip;
 pub mod cursor;
 pub mod files;
 pub mod resolution;
@@ -32,6 +33,21 @@ pub trait HostEnv: Send + Sync + 'static {
     fn read_clipboard(&self) -> String;
     /// 写系统剪贴板文本（阻塞调用）
     fn write_clipboard(&self, text: &str);
+    /// 剪贴板序号（内容每变一次就变；macOS changeCount、Windows 剪贴板序号）和类型，只看类型不读内容（很快，每秒调一次）。
+    /// 默认 (0, None) = 不支持图片 / 文件同步
+    fn clip_probe(&self) -> (u64, clip::ClipKind) {
+        (0, clip::ClipKind::None)
+    }
+    /// 读剪贴板里的图片（RGBA）或文件路径（阻塞调用）。Err 是要提示给用户的原因
+    fn read_clip_media(&self, kind: clip::ClipKind) -> Result<clip::ClipMedia, String> {
+        let _ = kind;
+        Err("不支持剪贴板图片 / 文件".into())
+    }
+    /// 把图片（RGBA）或文件列表放进剪贴板（阻塞调用），返回写入后的剪贴板序号
+    fn write_clip_media(&self, m: clip::ClipMedia) -> Result<u64, String> {
+        let _ = m;
+        Err("不支持剪贴板图片 / 文件".into())
+    }
     /// 接收文件的保存目录（「下载」，测试时 PPDESK_DOWNLOAD_DIR）
     fn download_dir(&self) -> PathBuf;
 }

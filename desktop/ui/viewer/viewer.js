@@ -63,6 +63,8 @@
     scale: 'fit',
     clipSync: true,
     lastClip: null,
+    peerClip: false,         // 被控端报过 clip-caps：能收发剪贴板图片 / 文件（旧版本只同步文字）
+    clipSeq: null,           // 上次处理过的本机剪贴板序号（图片 / 文件用，避免重复发送、收到的内容发回去）
     displays: [],
     currentDisplay: null,
     fullscreen: false,
@@ -578,6 +580,9 @@
         st.res.status = 'old';
         renderResMenu();
       }, RES_OLD_MS);
+      // 剪贴板图片 / 文件能力（旧版被控端不认识，忽略）；被控端报了 clip-caps 才会发
+      sendCtrl({ t: 'clip-caps', img: true, files: true });
+      sendCtrl({ t: 'clip-sync', on: !!st.clipSync });
       syncClipboardToPeer();
       clearTimer('ping');
       st.timers.ping = setInterval(function () { sendCtrl({ t: 'ping', ts: Date.now() }); }, PING_INTERVAL);
@@ -592,6 +597,7 @@
       switch (msg.t) {
         case 'displays': onDisplays(msg); break;
         case 'clip': onRemoteClip(msg.text); break;
+        case 'clip-caps': st.peerClip = true; break;
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
         // Rust 被控端每 10 秒发一次：抓屏路径（DXGI / GDI…）与抓屏、编码帧率，写进下一行 [视频] 日志方便排查帧率低
@@ -889,7 +895,8 @@
   function syncClipboardToPeer() {
     if (!st.clipSync || !st.ctrl || st.ctrl.readyState !== 'open') return;
     ED.readClipboard().then(function (text) {
-      if (typeof text !== 'string' || !text) return;
+      // 文字为空：看看是不是图片或文件（截图、Finder / 资源管理器里复制的文件）
+      if (typeof text !== 'string' || !text) { syncMediaToPeer(); return; }
       if (text === st.lastClip) return;
       if (!R.clipFits(text)) {
         if (clipTooBig !== text) toast('剪贴板内容过大（超过 ' + R.formatBytes(R.CLIP_MAX) + '），未同步到对方');
@@ -898,6 +905,27 @@
       }
       // 发送成功后才记为已同步，失败的下次还会再试
       if (sendCtrl({ t: 'clip', text: text })) st.lastClip = text;
+    }).catch(function () { /* ignore */ });
+  }
+
+  /**
+   * 本机剪贴板是图片或文件（文字为空时才看）：序号变了才读出来准备一批，排进发送队列（pumpFiles 里按顺序发，
+   * 与用户选的文件共用 file 通道，不能交错）。对方没报 clip-caps（旧版本）或本端没有 Tauri 桥接时什么都不做。
+   */
+  function syncMediaToPeer() {
+    if (clipApplying || !st.peerClip || !st.clipSync || !st.ctrl || st.ctrl.readyState !== 'open') return;
+    if (typeof ED.clipProbe !== 'function') return;
+    ED.clipProbe().then(function (p) {
+      if (!p || p.seq === st.clipSeq) return;
+      st.clipSeq = p.seq;
+      if (!p.kind) return;
+      return ED.clipPrepare().then(function (batch) {
+        if (batch.skipped) toast('剪贴板里的 ' + batch.skipped + ' 个文件夹暂不支持同步，已跳过');
+        clipJobs.push(batch);
+        pumpFiles();
+      }, function (err) {
+        toast('剪贴板内容未同步：' + ((err && err.message) || err));
+      });
     }).catch(function () { /* ignore */ });
   }
 
@@ -911,6 +939,8 @@
     st.clipSync = !!on;
     $('btn-clip').classList.toggle('on', st.clipSync);
     $('btn-clip').title = st.clipSync ? '剪贴板同步：已开启（点击关闭）' : '剪贴板同步：已关闭（点击开启）';
+    // 告诉被控端：关着就不发图片 / 文件（旧版本忽略）
+    sendCtrl({ t: 'clip-sync', on: st.clipSync });
     if (st.clipSync) syncClipboardToPeer();
   }
 
@@ -1658,8 +1688,12 @@
     ch.binaryType = 'arraybuffer';
     ch.onopen = function () { pumpFiles(); };
     ch.onmessage = function (e) {
+      if (typeof e.data !== 'string') { clipRecvBytes(e.data); return; }
       var msg = R.parseJson(e.data);
       if (!msg) return;
+      // 被控端发来的剪贴板图片 / 文件（带 clip 字段的 file-start / file-end）
+      if (msg.t === 'file-start' && msg.clip) { clipRecvStart(msg); return; }
+      if (msg.t === 'file-end' && clipIn && msg.id === clipIn.id) { clipRecvEnd(); return; }
       if (msg.t === 'file-pause' || msg.t === 'file-resume') { R.setFilePaused(ch, msg.t === 'file-pause'); return; }
       if (msg.t !== 'file-done') return;
       var tf = transfers.find(function (x) { return x.id === msg.id; });
@@ -1690,11 +1724,139 @@
     pumpFiles();
   }
 
+  // ================================================================ 剪贴板图片 / 文件（与被控端互相同步）
+  // 发：syncMediaToPeer 准备好一批 → clipJobs → pumpFiles 里和用户选的文件一样走 file 通道（file-start 带 clip 字段）。
+  // 收：被控端的文件按 file-start 的 clip 攒在内存里，file-end 时交给 Rust 存进暂存目录；整批齐了 clipApply 放进本机剪贴板。
+
+  /** 等待发送的批次（clipPrepare 的结果：{bid, kind, items:[{name,size}]}） */
+  var clipJobs = [];
+  /** 正在收的一个文件：{id, index, name, size, parts, got, drop} */
+  var clipIn = null;
+  /** 正在收的一批：{bid, kind, count, total, names, done, failed} */
+  var clipBatch = null;
+  /** 收完的文件逐个交给 Rust 存盘（串行） */
+  var clipPutChain = Promise.resolve();
+  /** 正在把收到的内容写进本机剪贴板：这段时间不检查剪贴板（否则会把刚写进去的当成新内容发回去） */
+  var clipApplying = false;
+  /** 单次 clipPut 的字节数（Tauri 请求体大小的保守上限） */
+  var CLIP_PUT_PIECE = 4 * 1024 * 1024;
+
+  /** 把 Rust 端暂存的第 index 个文件伪装成 File（R.sendFile 只用 name / size / slice().arrayBuffer()），字节按需从 Rust 读 */
+  function clipFileLike(batch, index) {
+    var it = batch.items[index];
+    return {
+      name: it.name,
+      size: it.size,
+      slice: function (a, b) {
+        return { arrayBuffer: function () { return ED.clipReadRange(batch.bid, index, a, b - a); } };
+      }
+    };
+  }
+
+  async function sendClipBatch(batch, ch) {
+    var n = batch.items.length;
+    toast(batch.kind === 'img' ? '正在把剪贴板图片发送到对方…' : '正在把剪贴板文件发送到对方…', 2000);
+    for (var i = 0; i < n; i++) {
+      try {
+        await R.sendFile(ch, clipFileLike(batch, i), {
+          id: R.uuid(),
+          extra: { clip: { bid: batch.bid, kind: batch.kind, index: i, count: n } }
+        });
+      } catch (e) {
+        toast('剪贴板内容发送失败：' + ((e && e.message) || e), 4000);
+        return;
+      }
+    }
+  }
+
+  /** 收到被控端的 file-start（带 clip）：同一批的文件共用一个 clipBatch；超过上限或同步已关闭的整批丢弃 */
+  function clipRecvStart(msg) {
+    var m = msg.clip || {};
+    var size = Number(msg.size) || 0;
+    if (!clipBatch || clipBatch.bid !== String(m.bid)) {
+      clipBatch = { bid: String(m.bid), kind: m.kind, count: Number(m.count) || 0, total: 0, names: [], done: 0, failed: false };
+    }
+    clipBatch.total += size;
+    var limit = m.kind === 'img' ? R.CLIP_IMG_MAX : R.CLIP_FILES_MAX;
+    var drop = !st.clipSync || clipBatch.failed;
+    if (!drop && clipBatch.total > limit) {
+      clipBatch.failed = true;
+      drop = true;
+      toast(m.kind === 'img' ? '对方的剪贴板图片过大（超过 10 MB），未同步' : '对方的剪贴板文件总大小超过 100 MB，未同步', 4000);
+    }
+    clipIn = { id: msg.id, index: Number(m.index) || 0, name: String(msg.name || ''), size: size, parts: [], got: 0, drop: drop };
+  }
+
+  function clipRecvBytes(buf) {
+    if (!clipIn || clipIn.drop) return;
+    clipIn.parts.push(buf);
+    clipIn.got += buf.byteLength;
+    if (clipIn.got > clipIn.size) {
+      clipIn.drop = true;
+      if (clipBatch) clipBatch.failed = true;
+      toast('对方的剪贴板内容数据异常，未同步', 4000);
+    }
+  }
+
+  function clipRecvEnd() {
+    var cur = clipIn;
+    clipIn = null;
+    if (!cur || !clipBatch || cur.drop) return;
+    var batch = clipBatch;
+    if (cur.got !== cur.size) {
+      batch.failed = true;
+      toast('对方的剪贴板内容接收不完整，未同步', 4000);
+      return;
+    }
+    var all = new Uint8Array(cur.got);
+    var off = 0;
+    cur.parts.forEach(function (p) { all.set(new Uint8Array(p), off); off += p.byteLength; });
+    cur.parts = null;
+    // 按顺序一个个交给 Rust 存盘（前一个没完成不开始下一个）
+    clipPutChain = clipPutChain.then(function () { return clipPutItem(batch, cur.index, cur.name, all); });
+  }
+
+  async function clipPutItem(batch, index, name, bytes) {
+    if (batch.failed) return;
+    try {
+      var len = bytes.byteLength;
+      var off = 0;
+      do {
+        var piece = bytes.subarray(off, Math.min(len, off + CLIP_PUT_PIECE));
+        await ED.clipPut(batch.bid, index, off, piece);
+        off += piece.byteLength;
+      } while (off < len);
+      batch.names[index] = name;
+      batch.done++;
+      if (batch.done === batch.count) await finishClipBatch(batch);
+    } catch (e) {
+      batch.failed = true;
+      toast('对方的剪贴板内容接收失败：' + ((e && e.message) || e), 4000);
+    }
+  }
+
+  /** 整批收齐：放进本机剪贴板（图片 / 文件列表），记下序号，避免又被当成新内容发回去 */
+  async function finishClipBatch(batch) {
+    if (!st.clipSync) return;
+    clipApplying = true;
+    try {
+      st.clipSeq = await ED.clipApply(batch.bid, batch.kind, batch.names);
+    } finally {
+      clipApplying = false;
+    }
+    toast(batch.kind === 'img' ? '已把对方的图片放进本机剪贴板，可直接粘贴' : '已把对方的文件放进本机剪贴板，可直接粘贴', 3000);
+  }
+
   async function pumpFiles() {
     if (sendingFiles) return;
     sendingFiles = true;
     try {
       for (;;) {
+        // 剪贴板图片 / 文件排在前面（通常是用户刚做的事）；和用户选的文件共用一个通道，必须串行
+        if (clipJobs.length && st.file && st.file.readyState === 'open') {
+          await sendClipBatch(clipJobs.shift(), st.file);
+          continue;
+        }
         var tf = transfers.find(function (x) { return x.status === 'queued'; });
         if (!tf) break;
         var ch = st.file;
@@ -1723,6 +1885,7 @@
   }
 
   function failPendingTransfers(why) {
+    clipJobs.length = 0;
     transfers.forEach(function (tf) {
       if (tf.status === 'queued' || tf.status === 'sending' || tf.status === 'waiting') {
         tf.status = 'failed';

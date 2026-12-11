@@ -501,6 +501,16 @@
       setTitle: function (title) { fire('viewer_set_title', { v: String(title) }); },
       readClipboard: function () { return call('clip_read'); },
       writeClipboard: function (text) { return call('clip_write', { v: text }); },
+      // 剪贴板图片 / 文件（issue #3）：探测序号和类型 → 准备一批 → 分段读出来发；收到的字节分段写进暂存目录 → 攒齐后放进剪贴板
+      clipProbe: function () { return call('clip_probe'); },
+      clipPrepare: function () { return call('clip_prepare'); },
+      clipReadRange: function (bid, index, offset, len) { return call('clip_read_range', { bid: bid, index: index, offset: offset, len: len }); },
+      clipPut: function (bid, index, offset, bytes) {
+        // Tauri 按整个底层 ArrayBuffer 发原始请求体，子视图要先拷贝成独立的一块
+        if (ArrayBuffer.isView(bytes) && (bytes.byteOffset !== 0 || bytes.byteLength !== bytes.buffer.byteLength)) bytes = bytes.slice();
+        return T.core.invoke('clip_put', bytes, { headers: { 'ppdesk-clip-bid': bid, 'ppdesk-clip-index': String(index), 'ppdesk-clip-offset': String(offset) } });
+      },
+      clipApply: function (bid, kind, names) { return call('clip_apply', { bid: bid, kind: kind, names: names }); },
       setFullScreen: function (v) { fire('viewer_set_full_screen', { v: !!v }); },
       isFullScreen: function () { return call('viewer_is_full_screen'); },
       onWindowFocus: function (cb) { return subscribe('viewer:focus', cb); },

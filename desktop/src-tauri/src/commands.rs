@@ -73,6 +73,10 @@ pub fn read_clipboard() -> String {
     if let Some(t) = crate::e2e::clipboard_read() {
         return t;
     }
+    // 剪贴板里是文件列表时不当作文字（Finder 复制文件时，剪贴板上可能还带着文件名文字）：返回空，让图片 / 文件同步去处理
+    if crate::clip_media::probe().1 == ppdesk_host::clip::ClipKind::Files {
+        return String::new();
+    }
     for _ in 0..3 {
         match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
             Ok(t) => return t,
@@ -417,6 +421,125 @@ async fn clip_write(w: WebviewWindow, v: Option<Value>) -> R<()> {
     Ok(())
 }
 
+// ================================================================ 剪贴板图片 / 文件（issue #3，控制端一侧）
+// viewer.js 的流程：clip_probe 看序号和类型，变了就 clip_prepare 准备一批（图片编码成 PNG、检查大小，结果存在 CLIP_OUT，只留一批），
+// 再 clip_read_range 分段取字节经 file 通道发出去；收到的字节 clip_put 存进暂存目录，攒齐后 clip_apply 放进剪贴板。
+
+/// 控制端准备好、还没发完的几批（排队中的可能不止一批，只留最近 4 批，图片最多各 10 MB）
+static CLIP_OUT: Mutex<Vec<ppdesk_host::clip::OutBatch>> = Mutex::new(Vec::new());
+const CLIP_OUT_KEEP: usize = 4;
+/// 收到的图片 / 文件暂存在用户数据目录下（与被控端的 clip-staging 分开，互不清理）
+const CLIP_STAGING_VIEWER: &str = "clip-staging-viewer";
+/// 单次 clip_put 的上限（JS 按这个切块发）
+const CLIP_PUT_MAX: usize = 4 * 1024 * 1024;
+
+fn clip_staging(core: &Core) -> std::path::PathBuf {
+    core.user_data().join(CLIP_STAGING_VIEWER)
+}
+
+#[tauri::command]
+async fn clip_probe(w: WebviewWindow) -> R {
+    need(&w, Role::Viewer)?;
+    let (seq, kind) =
+        tauri::async_runtime::spawn_blocking(crate::clip_media::probe).await.unwrap_or((0, ppdesk_host::clip::ClipKind::None));
+    Ok(json!({"seq": seq, "kind": kind.wire()}))
+}
+
+#[tauri::command]
+async fn clip_prepare(w: WebviewWindow) -> R {
+    need(&w, Role::Viewer)?;
+    let planned = tauri::async_runtime::spawn_blocking(|| {
+        let (_, kind) = crate::clip_media::probe();
+        let m = crate::clip_media::read_media(kind)?;
+        ppdesk_host::clip::plan_media(m)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let (batch, skipped) = planned?;
+    let items: Vec<Value> = batch.items.iter().map(|i| json!({"name": i.name, "size": i.size})).collect();
+    let out = json!({"bid": batch.bid, "kind": batch.kind.wire(), "items": items, "skipped": skipped});
+    let mut g = CLIP_OUT.lock().unwrap_or_else(|p| p.into_inner());
+    g.push(batch);
+    let excess = g.len().saturating_sub(CLIP_OUT_KEEP);
+    g.drain(..excess);
+    Ok(out)
+}
+
+#[tauri::command]
+async fn clip_read_range(w: WebviewWindow, bid: String, index: usize, offset: u64, len: usize) -> R<tauri::ipc::Response> {
+    need(&w, Role::Viewer)?;
+    let item = {
+        let g = CLIP_OUT.lock().unwrap_or_else(|p| p.into_inner());
+        let b = g.iter().find(|b| b.bid == bid).ok_or("剪贴板内容已过期，请重新复制")?;
+        b.items.get(index).cloned().ok_or("参数错误")?
+    };
+    let len = len.min(1024 * 1024);
+    let data = tauri::async_runtime::spawn_blocking(move || ppdesk_host::clip::read_range(&item, offset, len))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("读取文件失败：{e}"))?;
+    Ok(tauri::ipc::Response::new(data))
+}
+
+/// 收到的一段文件字节（请求体；批次号、序号、偏移在请求头 ppdesk-clip-bid / -index / -offset）
+#[tauri::command]
+async fn clip_put(w: WebviewWindow, core: State<'_, Core>, request: tauri::ipc::Request<'_>) -> R<()> {
+    need(&w, Role::Viewer)?;
+    let hdr = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let bid = hdr("ppdesk-clip-bid").filter(|b| ppdesk_host::clip::valid_bid(b)).ok_or("参数错误")?;
+    let index: usize = hdr("ppdesk-clip-index").and_then(|s| s.parse().ok()).ok_or("参数错误")?;
+    let offset: u64 = hdr("ppdesk-clip-offset").and_then(|s| s.parse().ok()).ok_or("参数错误")?;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else { return Err("需要二进制请求体".into()) };
+    if data.len() > CLIP_PUT_MAX || index > ppdesk_host::clip::FILES_COUNT_MAX {
+        return Err("参数错误".into());
+    }
+    let root = clip_staging(&core);
+    let dir = root.join(&bid);
+    if !dir.exists() {
+        // 新的一批：删掉旧批次（只保留最新一批）
+        ppdesk_host::clip::clean_stale(&root, &bid);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+    }
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(offset == 0)
+        .open(dir.join(format!("{index}.bin")))
+        .map_err(|e| format!("写入暂存文件失败：{e}"))?;
+    f.seek(SeekFrom::Start(offset)).and_then(|_| f.write_all(data)).map_err(|e| format!("写入暂存文件失败：{e}"))?;
+    Ok(())
+}
+
+/// 一批收完：按序号把暂存文件改成原名，图片解码后放进剪贴板，文件列表放进剪贴板。返回写入后的剪贴板序号
+#[tauri::command]
+async fn clip_apply(w: WebviewWindow, core: State<'_, Core>, bid: String, kind: String, names: Vec<String>) -> R<u64> {
+    need(&w, Role::Viewer)?;
+    if !ppdesk_host::clip::valid_bid(&bid) || names.is_empty() || names.len() > ppdesk_host::clip::FILES_COUNT_MAX {
+        return Err("参数错误".into());
+    }
+    let kind = ppdesk_host::clip::ClipKind::from_wire(&kind).ok_or("参数错误")?;
+    let dir = clip_staging(&core).join(&bid);
+    tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+        let mut paths = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let src = dir.join(format!("{i}.bin"));
+            if !src.is_file() {
+                return Err("文件不完整".into());
+            }
+            let safe = ppdesk_host::files::sanitize_file_name(name);
+            let (f, dst) = ppdesk_host::files::create_unique(&dir, &safe).map_err(|e| format!("创建文件失败：{e}"))?;
+            drop(f);
+            std::fs::rename(&src, &dst).map_err(|e| format!("保存文件失败：{e}"))?;
+            paths.push(dst);
+        }
+        let m = ppdesk_host::clip::inbox_media(kind, &paths)?;
+        crate::clip_media::write_media(m)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// mac 同一局域网却走了中转：弹系统提示框，「打开系统设置」直接到「隐私与安全性 › 本地网络」。每次运行只弹一次（不反复打扰）
 #[tauri::command]
 fn viewer_local_network_prompt(w: WebviewWindow, app: AppHandle, v: Option<Value>) -> R<()> {
@@ -559,6 +682,11 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         viewer_remember,
         clip_read,
         clip_write,
+        clip_probe,
+        clip_prepare,
+        clip_read_range,
+        clip_put,
+        clip_apply,
         viewer_local_network_prompt,
         overlay_get_sessions,
         overlay_disconnect,
