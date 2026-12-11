@@ -104,11 +104,11 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
   display: none;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 6px;
   width: 100%;
   height: 100%;
-  padding: 0 8px;
-  border-radius: 11px;
+  padding: 0 12px;
+  border-radius: 14px;
   background: rgba(24, 24, 28, .86);
   border: 1px solid rgba(255, 255, 255, .14);
   color: #f2f2f7;
@@ -116,16 +116,16 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
   -webkit-app-region: no-drag;
   cursor: pointer;
 }
-.mini .rec { width: 6px; height: 6px; box-shadow: 0 0 0 2px rgba(255, 69, 58, .28); }
+.mini .rec { width: 7px; height: 7px; box-shadow: 0 0 0 2.5px rgba(255, 69, 58, .28); }
 .mini-count {
-  padding: 1px 5px;
-  border-radius: 7px;
+  padding: 2px 7px;
+  border-radius: 9px;
   background: #1f6fff;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
 }
 .mini-count:empty { display: none; }
-.mini-timer { color: #e5e5ea; font: 11px "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.mini-timer { color: #e5e5ea; font: 13px "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 .mini.hidden { visibility: hidden; }
 
 /* 窗口缩成小标签时：只显示 .mini；完整条移出文档流、隐藏（仍可量出完整宽度） */

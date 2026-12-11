@@ -37,7 +37,8 @@ if ($Action -eq 'ov') {
   # 找被控端悬浮条窗口（小标签约 96×22，展开后约 500×42）：返回 rect 和可见性
   [W]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
   $pids = @((Get-Process PPDeskRS,ppdesk -EA SilentlyContinue).Id)
-  $o = @{ found = $false }
+  $sb = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $o = @{ found = $false; screen = @($sb.Left, $sb.Top, $sb.Width, $sb.Height) }
   $cb = [W+EnumProc]{ param($h, $l)
     $p = 0; [W]::GetWindowThreadProcessId($h, [ref]$p) | Out-Null
     if ($pids -contains $p) { $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null

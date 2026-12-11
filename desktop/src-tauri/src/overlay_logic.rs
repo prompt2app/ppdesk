@@ -10,10 +10,10 @@
 //! 坐标单位：调用方传入的物理像素；尺寸常量是逻辑像素，按显示器缩放 `s` 换算。
 
 /// 小标签「● 00:12:34」
-pub const MINI_W: f64 = 96.0;
+pub const MINI_W: f64 = 132.0;
 /// 多个会话时多一个数量角标
-pub const MINI_W_MULTI: f64 = 116.0;
-pub const MINI_H: f64 = 22.0;
+pub const MINI_W_MULTI: f64 = 160.0;
+pub const MINI_H: f64 = 28.0;
 /// 完整条量不出宽度时的兜底宽度
 pub const FULL_W: f64 = 520.0;
 pub const FULL_MIN_W: f64 = 240.0;
@@ -394,19 +394,20 @@ mod tests {
         // WA：y 25..1080（顶部菜单栏 25），底部无任务栏
         let a = default_anchor(WA, 1.0);
         assert_eq!(a.cx, 960.0);
-        assert_eq!(a.y, 1080.0 - 22.0 - 6.0);
+        assert_eq!(a.y, 1080.0 - MINI_H - 6.0);
         let b = bounds_for(&a, WA, MINI_W, MINI_H, 1.0);
-        assert_eq!(b, Rect { x: 912.0, y: 1052.0, w: 96.0, h: 22.0 });
+        assert_eq!(b, Rect { x: 960.0 - MINI_W / 2.0, y: 1080.0 - MINI_H - 6.0, w: MINI_W, h: MINI_H });
         // 完整条居中、和小标签下边对齐往上展开
         assert_eq!(expand_align(&a, WA), Side::Center);
         let f = bounds_for(&a, WA, 520.0, FULL_H, 1.0);
-        assert_eq!(f, Rect { x: 700.0, y: 1074.0 - 42.0, w: 520.0, h: 42.0 });
+        assert_eq!(f, Rect { x: 700.0, y: 1080.0 - MINI_H - 6.0 + MINI_H - FULL_H, w: 520.0, h: FULL_H });
         // 拖动完整条后换算回来的锚点不变
         assert_eq!(anchor_from_bounds(f, WA, true, 1.0), a);
         // 2 倍缩放
         let wa2 = Rect { x: 0.0, y: 50.0, w: 3840.0, h: 2110.0 };
         let a2 = default_anchor(wa2, 2.0);
-        assert_eq!(bounds_for(&a2, wa2, MINI_W * 2.0, MINI_H * 2.0, 2.0), Rect { x: 1824.0, y: 2160.0 - 56.0, w: 192.0, h: 44.0 });
+        let b2 = bounds_for(&a2, wa2, MINI_W * 2.0, MINI_H * 2.0, 2.0);
+        assert_eq!((b2.x, b2.y, b2.w, b2.h), (wa2.x + wa2.w / 2.0 - MINI_W, wa2.y + wa2.h - MINI_H * 2.0 - 12.0, MINI_W * 2.0, MINI_H * 2.0));
         // 屏幕上半部分：完整条从小标签上边往下展开（与以前一样）
         let top = Anchor { cx: 960.0, y: 29.0, side: Side::Center };
         assert_eq!(bounds_for(&top, WA, 520.0, FULL_H, 1.0).y, 29.0);

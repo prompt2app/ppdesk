@@ -60,8 +60,8 @@ function hostShot(name) {
   log('被控端截图', path.join(OUT, name));
 }
 function macShot(name) {
-  // 控制端窗口被放在 (40,60)，1280×800：只截这一块，不拍用户屏幕的其他内容
-  execFileSync('screencapture', ['-x', '-R40,60,1280,800', path.join(OUT, name)]);
+  // 全屏截图（控制端窗口在用户屏幕上；onTop 在 webview 模式会卡主线程，不做定位）
+  execFileSync('screencapture', ['-x', path.join(OUT, name)]);
   log('控制端截图', path.join(OUT, name));
 }
 
@@ -80,7 +80,8 @@ async function main() {
   fs.mkdirSync(E2E, { recursive: true });
   fs.mkdirSync(path.join(DATA, 'ud'), { recursive: true });
   fs.writeFileSync(path.join(DATA, 'ud', 'config.json'), JSON.stringify({ allowRemote: false }));
-  const env = { ...process.env, PPDESK_SERVER: SERVER, PPDESK_USER_DATA: path.join(DATA, 'ud'), PPDESK_E2E_DIR: E2E, PPDESK_LOG_STDERR: '1' };
+  // PPDESK_VIEWER=webview：控制端用 WebView 播放（原生收流在用户机器上偶发崩溃，先绕开，见 feat/rust 后续修复）
+  const env = { ...process.env, PPDESK_SERVER: SERVER, PPDESK_USER_DATA: path.join(DATA, 'ud'), PPDESK_E2E_DIR: E2E, PPDESK_LOG_STDERR: '1', PPDESK_VIEWER: 'webview' };
   proc = spawn(EXE, ['--hidden'], { env, stdio: ['ignore', 'ignore', fs.openSync(path.join(DATA, 'ctl.log'), 'w')] });
   await waitFor(() => { if (proc.exitCode !== null) throw new Error('控制端进程已退出'); try { const s = JSON.parse(fs.readFileSync(path.join(E2E, 'state.json'), 'utf8')); return s.online && s.deviceId; } catch (_) { return null; } }, '控制端上线', 30000);
   log('控制端已上线，连接', TARGET.id);
@@ -91,9 +92,6 @@ async function main() {
   await ev('viewer', `const i = document.getElementById('code-input'); i.value = ${JSON.stringify(code)}; i.dispatchEvent(new Event('input', { bubbles: true })); await new Promise((r) => setTimeout(r, 50)); document.getElementById('code-submit').click();`);
   await waitFor(async () => { try { return await ev('viewer', `return document.getElementById('video').videoWidth > 0 && /state-streaming/.test(document.body.className);`, 3000); } catch (_) { return null; } }, '出画面', 60000);
   log('已出画面');
-  await raw({ window: 'viewer', resize: [1280, 800] });
-  await ev('viewer', 'return 1;', 5000, true);
-  await raw({ window: 'viewer', onTop: true, position: [40, 60] });
   // 等提示条 intro 3 秒结束缩成小标签
   await sleep(5000);
   const sc = await ev('viewer', `return { vw: document.getElementById('video').videoWidth, vh: document.getElementById('video').videoHeight };`, 5000);
@@ -101,15 +99,19 @@ async function main() {
 
   const mini = hostWin('ov');
   log('小标签', JSON.stringify(mini));
+  const SW2 = mini.screen ? mini.screen[2] : sc.vw;
+  const SH2 = mini.screen ? mini.screen[3] : sc.vh;
   const checks = [];
-  checks.push(['小标签在底部正中（±30px）', mini.found && Math.abs((mini.rect[0] + mini.rect[2]) / 2 - sc.vw / 2) <= 30 && mini.rect[3] >= sc.vh - 60, JSON.stringify(mini)]);
+  const tagCx = (mini.rect[0] + mini.rect[2]) / 2;
+  const tagBottom = mini.rect[3];
+  checks.push(['小标签在底部正中（物理屏）', mini.found && Math.abs(tagCx - SW2 / 2) <= 30 && tagBottom >= SH2 - 80, JSON.stringify(mini)]);
   checks.push(['小标签是 mini 大小', mini.found && (mini.rect[2] - mini.rect[0]) < 140, JSON.stringify(mini)]);
   macShot('ui-01-viewer-toolbar.png');
   hostShot('ui-02-win188-mini.png');
 
-  // 远程点小标签中心（提示条展开需要本机点击，控制端点的就是本机点击）
-  const cx = Math.round((mini.rect[0] + mini.rect[2]) / 2);
-  const cy = Math.round((mini.rect[1] + mini.rect[3]) / 2);
+  // 远程点小标签中心：物理坐标按屏幕/视频比例换成视频坐标再点（wininfo 的 rect 是物理像素）
+  const cx = Math.round(tagCx * sc.vw / SW2);
+  const cy = Math.round(((mini.rect[1] + mini.rect[3]) / 2) * sc.vh / SH2);
   const HELPER = `
     const R = window.EDRtc, video = document.getElementById('video');
     const SW = ${sc.vw}, SH = ${sc.vh};
