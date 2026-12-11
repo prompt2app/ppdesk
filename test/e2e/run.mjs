@@ -980,7 +980,7 @@ async function main() {
     const dt = new DataTransfer();
     dt.setData('text/plain', text);
     input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-  }, `我的PP远程设备 ID：${fmt(idA)}，验证码：${codeA2}`);
+  }, `我的PPDesk（PP远程）设备 ID：${fmt(idA)}，验证码：${codeA2}`);
   assert((await viewer2.inputValue('#code-input')) === codeA2, '粘贴分享文字应自动提取验证码');
   await viewer2.fill('#code-input', codeA2);
   await waitFor(() => viewer2.isEnabled('#code-submit'), '提交按钮可用', 5000);

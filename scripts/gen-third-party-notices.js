@@ -129,9 +129,9 @@ for (const id of needStd) {
 }
 
 const lines = [];
-lines.push('PP远程（PPDesk）第三方组件许可声明 / Third-Party Notices');
+lines.push('PPDesk（PP远程）第三方组件许可声明 / Third-Party Notices');
 lines.push('');
-lines.push(`PP远程 ${pkg.version} 以 ${pkg.license} 许可发布，源代码：${pkg.homepage}`);
+lines.push(`PPDesk ${pkg.version} 以 ${pkg.license} 许可发布，源代码：${pkg.homepage}`);
 lines.push('本程序的许可原文见同目录下的 LICENSE 文件。');
 lines.push('');
 lines.push('本程序包含以下第三方组件，各自按其许可发布，许可原文附后。');

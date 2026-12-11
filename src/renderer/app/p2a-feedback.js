@@ -1,4 +1,4 @@
-// 来自 prompt2app/feedback-sdk，请勿直接修改，版本号 0.1.1
+// 来自 prompt2app/feedback-sdk，请勿直接修改，版本号 0.1.2
 // 同步脚本：scripts/sync.sh。改动请到 feedback-sdk 仓库做，再重新同步。
 /*!
  * p2a-feedback.js：Prompt2App「反馈问题」SDK（JS 版）
@@ -8,7 +8,7 @@
  * 用户填写的内容直接发到 Prompt2App 后台，不上报其他任何数据。
  */
 
-export const VERSION = '0.1.1';
+export const VERSION = '0.1.2';
 
 /** 按顺序尝试，前一个失败（网络错误 / 超时 / 5xx / 413）再换下一个 */
 export const ENDPOINTS = Object.freeze([
@@ -28,15 +28,15 @@ const CONTACT_KEY = 'p2a-feedback-contact';
 const HOST_ID = 'p2a-feedback-host';
 
 const APP_NAMES = {
-  '100bot': '百工 100bot',
-  '100shot': '百截 100shot',
-  ppdesk: 'PP远程 ppdesk',
-  '100pass': '百密 100pass',
-  '100mail': '百邮 100mail',
-  localblock: 'LocalBlock',
-  '100night': '百夜 100night',
-  quickswitch: '开关栏 QuickSwitch',
-  'weblink-launcher': '网页快开 weblink-launcher',
+  '100bot': '100bot 百工',
+  '100shot': '100shot 百截',
+  ppdesk: 'PPDesk PP远程',
+  '100pass': '100Pass 百密',
+  '100mail': '100mail 百邮',
+  localblock: 'LocalBlock 本地拦截',
+  '100night': '100night 百夜',
+  quickswitch: 'QuickSwitch 开关栏',
+  'weblink-launcher': 'WebLink 网页快开',
 };
 
 const I18N = {

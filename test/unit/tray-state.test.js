@@ -8,21 +8,21 @@ const host = (id, name) => ({ connId: 'c' + id, role: 'host', peerId: id, peerNa
 const ctrl = (id) => ({ connId: 'v' + id, role: 'controller', peerId: id, peerName: '', startedAt: 1 });
 
 test('没有被控：普通提示，离线和控制别人的会话数照旧', () => {
-  assert.deepEqual(trayInfo({ online: true, activeSessions: [] }), { remote: false, tooltip: 'PP远程', title: '', hostLines: [] });
-  assert.equal(trayInfo({ online: false }).tooltip, 'PP远程（离线）');
+  assert.deepEqual(trayInfo({ online: true, activeSessions: [] }), { remote: false, tooltip: 'PPDesk PP远程', title: '', hostLines: [] });
+  assert.equal(trayInfo({ online: false }).tooltip, 'PPDesk PP远程（离线）');
   const t = trayInfo({ online: true, activeSessions: [ctrl('111222333')] });
   assert.equal(t.remote, false, '只是在控制别人，不算远控中');
-  assert.equal(t.tooltip, 'PP远程 · 1 个会话进行中');
+  assert.equal(t.tooltip, 'PPDesk PP远程 · 1 个会话进行中');
 });
 
 test('被控：提示写明谁在控制，菜单列出每台设备，mac 菜单栏标题「远控中」', () => {
   const one = trayInfo({ online: true, activeSessions: [host('612408337', '财务部-王会计'), ctrl('111222333')] });
   assert.equal(one.remote, true);
   assert.equal(one.title, '远控中');
-  assert.equal(one.tooltip, 'PP远程 · 远控中：设备 612 408 337（财务部-王会计） 正在远程控制本机');
+  assert.equal(one.tooltip, 'PPDesk PP远程 · 远控中：设备 612 408 337（财务部-王会计） 正在远程控制本机');
   assert.deepEqual(one.hostLines, ['● 设备 612 408 337（财务部-王会计） 正在远程控制本机']);
   const two = trayInfo({ online: true, activeSessions: [host('612408337', ''), host('508113920', 'IT')] });
-  assert.equal(two.tooltip, 'PP远程 · 远控中：2 台设备正在远程控制本机');
+  assert.equal(two.tooltip, 'PPDesk PP远程 · 远控中：2 台设备正在远程控制本机');
   assert.equal(two.hostLines.length, 2);
   assert.equal(two.hostLines[0], '● 设备 612 408 337 正在远程控制本机');
 });

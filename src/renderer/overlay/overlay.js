@@ -137,7 +137,7 @@
   });
   // 托盘叫法：mac 是「菜单栏」，Windows 是「任务栏右下角托盘」
   var trayName = ED && ED.platform === 'mac' ? '菜单栏' : '任务栏右下角托盘';
-  $('hide').title = '隐藏提示条（也可右键提示条）：本次远控期间不再显示，' + trayName + '的 PP远程 图标会显示「远控中」，可在它的菜单里重新显示或断开';
+  $('hide').title = '隐藏提示条（也可右键提示条）：本次远控期间不再显示，' + trayName + '的 PPDesk PP远程 图标会显示「远控中」，可在它的菜单里重新显示或断开';
   $('hide').addEventListener('click', function () {
     try { ED.hide(); } catch (e) { console.error(e); }
   });

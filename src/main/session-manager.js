@@ -977,7 +977,7 @@ class SessionManager extends EventEmitter {
       width: 800,
       height: 600,
       show: SHOW_HOST,
-      title: `PP远程 - 被控会话 ${fmtId(h.peerId)}`,
+      title: `PPDesk PP远程 - 被控会话 ${fmtId(h.peerId)}`,
       skipTaskbar: !SHOW_HOST,
       webPreferences: baseWebPreferences('host-preload.js', {
         backgroundThrottling: false,
@@ -1170,7 +1170,7 @@ class SessionManager extends EventEmitter {
         try { this.store.set({ uacHintPeers: [h.peerId].concat(shown).slice(0, 50) }); } catch (_) { /* ignore */ }
         this._deliverHost(h, {
           kind: 'toast',
-          msg: '提示：对方电脑弹出 UAC 授权框或前台是管理员程序时，无法远程操作（画面也可能暂停）。请让对方手动处理，或以管理员身份运行PP远程。',
+          msg: '提示：对方电脑弹出 UAC 授权框或前台是管理员程序时，无法远程操作（画面也可能暂停）。请让对方手动处理，或以管理员身份运行PPDesk（PP远程）。',
         });
       }
     }

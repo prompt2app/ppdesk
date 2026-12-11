@@ -368,7 +368,7 @@
   try { notices = JSON.parse(localStorage.getItem(NOTICE_KEY) || '[]') || []; } catch (e) { notices = []; }
   if (!Array.isArray(notices)) notices = [];
   if (!localStorage.getItem('ppdesk.welcomed')) {
-    notices.unshift({ ts: Date.now(), kind: 'info', text: '欢迎使用PP远程！把「设备 ID」和「验证码」发给伙伴，对方即可远程协助你。', read: false });
+    notices.unshift({ ts: Date.now(), kind: 'info', text: '欢迎使用PPDesk（PP远程）！把「设备 ID」和「验证码」发给伙伴，对方即可远程协助你。', read: false });
     try { localStorage.setItem('ppdesk.welcomed', '1'); } catch (e) { /* 忽略 */ }
   }
   function saveNotices() {
@@ -531,7 +531,7 @@
     const parts = [];
     if (noScreen) parts.push('「屏幕录制」权限（伙伴才能看到本机画面）');
     if (noAccess) parts.push('「辅助功能」权限（伙伴才能操作鼠标键盘）');
-    $('#perm-banner-desc').textContent = '请在系统设置中为PP远程开启' + parts.join('和') + '，授权后可能需要重启应用。';
+    $('#perm-banner-desc').textContent = '请在系统设置中为PPDesk（PP远程）开启' + parts.join('和') + '，授权后可能需要重启应用。';
   }
 
   /* ---------- 最近连接 ---------- */
@@ -720,7 +720,7 @@
       '<li class="info-row"><span class="info-key">设备 ID</span><span class="info-val"><span class="mono">' + (s.deviceId ? esc(fmtId(s.deviceId)) : '尚未分配') + '</span>' +
       (s.deviceId ? '<button class="icon-btn" id="local-copy-id" type="button" title="复制设备 ID">' + ic('copy') + '</button>' : '') + '</span></li>' +
       '<li class="info-row"><span class="info-key">操作系统</span><span class="info-val">' + esc(platName(platform)) + '</span></li>' +
-      '<li class="info-row"><span class="info-key">应用版本</span><span class="info-val">PP远程 v' + esc(s.version || '0.0.0') + '</span></li>' +
+      '<li class="info-row"><span class="info-key">应用版本</span><span class="info-val">PPDesk PP远程 v' + esc(s.version || '0.0.0') + '</span></li>' +
       '<li class="info-row"><span class="info-key">信令服务器</span><span class="info-val">' +
       (s.online ? '<span class="tag ok"><span class="status-dot on"></span>已连接</span>' : '<span class="tag warn"><span class="status-dot"></span>连接中…</span>') +
       '<span class="sub" title="' + esc(s.serverUrl) + '">' + esc(s.serverUrl || '') + '</span>' +
@@ -777,15 +777,15 @@
 
   async function openPerm(kind) {
     if (await safe(api.openPermissionSettings(kind)) === FAIL) return;
-    toast('请在系统设置中勾选「PP远程」，完成后回到本窗口', 'info');
+    toast('请在系统设置中勾选「PPDesk（PP远程）」，完成后回到本窗口', 'info');
     setTimeout(checkPerms, 1500);
   }
 
   function shareText() {
     const s = state;
     const id = fmtId(s.deviceId);
-    if (s.verifyMode === 'fixed') return '我的PP远程设备 ID：' + id + '，验证方式：固定密码（请向我索取）';
-    return '我的PP远程设备 ID：' + id + '，验证码：' + s.tempCode;
+    if (s.verifyMode === 'fixed') return '我的PPDesk（PP远程）设备 ID：' + id + '，验证方式：固定密码（请向我索取）';
+    return '我的PPDesk（PP远程）设备 ID：' + id + '，验证码：' + s.tempCode;
   }
 
   function verifyMenu(anchor) {
@@ -966,7 +966,7 @@
       '<div class="account-card"><span class="avatar">' + platIcon(platform) + '</span><div style="min-width:0">' +
       '<div class="account-name">' + esc(s.deviceName || '本机') + '</div>' +
       '<div class="account-id">设备 ID ' + esc(s.deviceId ? fmtId(s.deviceId) : '分配中…') + ' · ' + esc(platName(platform)) + '</div></div></div>' +
-      '<div class="account-note">PP远程无需注册登录，设备 ID 就是这台电脑的身份。设备列表和收藏只保存在本机。</div>' +
+      '<div class="account-note">PPDesk（PP远程）无需注册登录，设备 ID 就是这台电脑的身份。设备列表和收藏只保存在本机。</div>' +
       '</div>');
     panel.appendChild(buildMenu([
       { icon: 'devices', text: '本机设备信息', onClick: () => setPage('local') },
@@ -978,7 +978,7 @@
   function mainMenu(anchor) {
     const menu = buildMenu([
       { icon: 'settings', text: '设置', onClick: settingsDialog },
-      { icon: 'info', text: '关于PP远程', onClick: aboutDialog },
+      { icon: 'info', text: '关于 PPDesk PP远程', onClick: aboutDialog },
       typeof api.checkUpdate === 'function' ? { icon: 'download', text: '检查更新', onClick: checkUpdateAction } : null,
       { icon: 'chat', text: '反馈问题', onClick: feedbackAction },
       { icon: 'shield', text: '检查权限', onClick: permissionCheckAction },
@@ -1000,7 +1000,7 @@
 
   function quitApp() {
     openModal({
-      title: '退出PP远程',
+      title: '退出 PPDesk PP远程',
       body: '<p class="modal-text">退出后伙伴将无法再远程连接这台电脑' + ((state && state.activeSessions && state.activeSessions.length) ? '，当前进行中的会话也会断开' : '') + '。确定退出吗？</p>',
       actions: [{ text: '取消' }, {
         text: '退出', kind: 'danger', onClick: () => {
@@ -1016,7 +1016,7 @@
   // 主进程（Electron：src/main/update.js；Rust 版：ppdesk-core update.rs）定时读取官网 latest.json，
   // 有新版本时推送 {status:'available', info}；手动「检查更新」的结果（已是最新 / 失败）也经 onUpdate 推送。
   // info = {version, current, date, notes: [最多 3 条], hasDownload}；链接由主进程打开，界面不接触地址
-  const UPDATE_APP_NAME = (api && api.appName) || 'PP远程';
+  const UPDATE_APP_NAME = (api && api.appName) || 'PPDesk PP远程';
   let updateInfo = null;
   let updateDismissed = ''; // 点了 × 的版本：本次运行不再显示（手动检查会重新显示）
   let updateChecking = false;
@@ -1087,7 +1087,7 @@
   function aboutHtml(center) {
     const v = (state && state.version) || '0.0.0';
     return '<div class="about' + (center ? ' about-center' : '') + '"><span class="about-logo">' + ic('logo') + '</span><div>' +
-      '<div class="about-name">PP远程 PPDesk</div>' +
+      '<div class="about-name">PPDesk<span class="brand-zh">PP远程</span></div>' +
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 
@@ -1098,7 +1098,7 @@
       title: '关于',
       body: aboutHtml(true) +
         '<p class="modal-text about-license">开源协议 AGPL-3.0 · 可自由获取、修改和分发源代码</p>' +
-        '<p class="modal-text about-license">PP远程是用 Prompt2App 说一句话生成的，你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>',
+        '<p class="modal-text about-license">PPDesk（PP远程）是用 Prompt2App 说一句话生成的，你也可以做一个自己的软件 <button type="button" class="link-btn" id="about-p2a" title="' + esc(P2A_URL) + '">去试试 →</button></p>',
       actions: [{ text: '好的', kind: 'primary' }]
     });
     $('#about-p2a', m.body).addEventListener('click', () => { safe(api.openExternal(P2A_URL), '无法打开浏览器，请手动访问 ' + P2A_URL); });

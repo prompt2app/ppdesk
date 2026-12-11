@@ -179,7 +179,7 @@ class HostOverlay {
       hasShadow: false,
       alwaysOnTop: true,
       show: false,
-      title: 'PP远程',
+      title: 'PPDesk PP远程',
       webPreferences: this.opts.webPreferences,
     });
     this._stop();

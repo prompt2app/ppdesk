@@ -133,9 +133,9 @@ async function promptLocalNetwork() {
     if (store && store.get && store.get('localNetworkPromptOff')) return;
     const r = await dialog.showMessageBox({
       type: 'warning',
-      title: 'PP远程',
-      message: '请允许 PP远程 访问「本地网络」',
-      detail: '没有这个权限时，和同一局域网里的电脑也只能经服务器中转，画面会卡、延迟高。\n\n点「去打开」后，在「本地网络」列表里把 PP远程 的开关打开，然后重新打开 PP远程。',
+      title: 'PPDesk PP远程',
+      message: '请允许 PPDesk（PP远程）访问「本地网络」',
+      detail: '没有这个权限时，和同一局域网里的电脑也只能经服务器中转，画面会卡、延迟高。\n\n点「去打开」后，在「本地网络」列表里把 PPDesk（PP远程）的开关打开，然后重新打开 PPDesk。',
       buttons: ['去打开', '以后再说', '不再提醒'],
       defaultId: 0,
       cancelId: 1,
@@ -251,7 +251,7 @@ function createMainWindow(showOnReady) {
     minWidth: 860,
     minHeight: 600,
     show: false,
-    title: 'PP远程',
+    title: 'PPDesk PP远程',
     backgroundColor: '#ffffff',
     webPreferences: {
       preload: path.join(PRELOAD_DIR, 'app-preload.js'),
@@ -315,17 +315,17 @@ function setupMenu() {
   }
   const template = [
     {
-      label: 'PP远程',
+      label: 'PPDesk PP远程',
       submenu: [
-        { role: 'about', label: '关于PP远程' },
+        { role: 'about', label: '关于 PPDesk PP远程' },
         { label: '检查更新…', click: () => checkUpdateFromMenu() },
         { label: '反馈问题…', click: () => openFeedback() },
         { type: 'separator' },
-        { role: 'hide', label: '隐藏PP远程' },
+        { role: 'hide', label: '隐藏 PPDesk PP远程' },
         { role: 'hideOthers', label: '隐藏其他' },
         { role: 'unhide', label: '全部显示' },
         { type: 'separator' },
-        { label: '退出PP远程', accelerator: 'Command+Q', click: quitApp },
+        { label: '退出 PPDesk PP远程', accelerator: 'Command+Q', click: quitApp },
       ],
     },
     {
@@ -426,7 +426,7 @@ async function rdpToConsole() {
     cancelled: '没有获得管理员权限，未切换。',
     unknown: '无法识别当前会话，未切换。',
   }[r.reason] || '切换失败。';
-  dialog.showMessageBox({ type: 'info', title: 'PP远程', message: '断开远程桌面（保持可被远控）', detail: msg }).catch(() => {});
+  dialog.showMessageBox({ type: 'info', title: 'PPDesk PP远程', message: '断开远程桌面（保持可被远控）', detail: msg }).catch(() => {});
 }
 
 // ---------- 权限 ----------

@@ -98,7 +98,7 @@ function createTray(opts) {
   const icon = createIcon();
   let remoteIcon = null;
   const tray = new Tray(icon);
-  tray.setToolTip('PP远程');
+  tray.setToolTip('PPDesk PP远程');
   let last = null;
   let lastRemote = false;
 
@@ -136,7 +136,7 @@ function createTray(opts) {
       ] : []),
       { type: 'separator' },
       { label: '反馈问题…', click: () => opts.feedback && opts.feedback() },
-      { label: '退出PP远程', click: () => opts.quit() },
+      { label: '退出 PPDesk PP远程', click: () => opts.quit() },
     ];
     const menu = Menu.buildFromTemplate(template);
     tray.setContextMenu(menu);

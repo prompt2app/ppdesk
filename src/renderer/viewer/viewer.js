@@ -141,7 +141,7 @@
   }
 
   function updateTitle(prefix) {
-    var t = (prefix ? prefix + ' - ' : '') + peerLabel() + ' - PP远程';
+    var t = (prefix ? prefix + ' - ' : '') + peerLabel() + ' - PPDesk PP远程';
     try { ED.setTitle(t); } catch (e) { /* ignore */ }
     document.title = t;
   }
@@ -162,7 +162,7 @@
   function reasonInfo(reason, extra) {
     var r = String(reason || '');
     var map = {
-      offline: ['对方设备不在线', '请确认对方已打开PP远程，并且设备 ID 输入正确。'],
+      offline: ['对方设备不在线', '请确认对方已打开PPDesk（PP远程），并且设备 ID 输入正确。'],
       self: ['不能远程控制本机', '请输入远控伙伴的设备 ID。', 'noretry'],
       'rate-limited': ['连接请求过于频繁', '请稍等一分钟后再试。'],
       invalid: ['设备 ID 无效', '请检查伙伴的 9 位设备 ID。', 'noretry'],
@@ -195,9 +195,9 @@
       closed: ['对方已结束远程控制', '']
     };
     if (r === 'capture-failed' && st.hostPlatform === 'win') {
-      map[r] = ['对方电脑没有可显示的桌面', '对方电脑是通过远程桌面（RDP）登录的，远程桌面断开后 Windows 会停止输出画面。\n请对方重新打开远程桌面；以后断开时，改用 PP远程 托盘菜单里的「断开远程桌面（保持可被远控）」。'];
+      map[r] = ['对方电脑没有可显示的桌面', '对方电脑是通过远程桌面（RDP）登录的，远程桌面断开后 Windows 会停止输出画面。\n请对方重新打开远程桌面；以后断开时，改用 PPDesk（PP远程）托盘菜单里的「断开远程桌面（保持可被远控）」。'];
     } else if (r === 'capture-failed' && st.hostPlatform === 'mac') {
-      map[r] = ['对方无法共享屏幕', '对方 Mac 尚未给 PP远程 授予「屏幕录制」权限。'];
+      map[r] = ['对方无法共享屏幕', '对方 Mac 尚未给 PPDesk（PP远程）授予「屏幕录制」权限。'];
     }
     var hit = map[r];
     if (!hit) {
