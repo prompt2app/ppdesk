@@ -67,11 +67,15 @@ function macShot(name) {
 
 async function main() {
   if (!TARGET.id) throw new Error('需要 --id');
-  // 密码从 win188 的 dev 配置读（不打印）
+  // 密码从 win188 的 dev 配置读（不打印）：正式版固定密码是 DPAPI 密文，用不上，改用当前临时码
   const cfg = execFileSync('ssh', ['win188', 'type C:\\Users\\Administrator\\AppData\\Roaming\\dev.prompt2app.ppdesk.rs\\config.json 2>nul'], { encoding: 'utf8', timeout: 30000 });
-  const m = cfg.match(/"fixedPassword":\s*"plain:([A-Za-z0-9+/=]+)"/);
-  if (!m) throw new Error('win188 配置里没有固定密码');
-  const code = Buffer.from(m[1], 'base64').toString('utf8').trim();
+  let m = cfg.match(/"fixedPassword":\s*"plain:([A-Za-z0-9+/=]+)"/);
+  let code = m ? Buffer.from(m[1], 'base64').toString('utf8').trim() : '';
+  if (!code) {
+    m = cfg.match(/"tempCode":\s*"([A-Z0-9]+)"/);
+    if (!m) throw new Error('win188 配置里没有可用密码');
+    code = m[1];
+  }
   fs.rmSync(E2E, { recursive: true, force: true });
   fs.mkdirSync(E2E, { recursive: true });
   fs.mkdirSync(path.join(DATA, 'ud'), { recursive: true });
@@ -82,10 +86,10 @@ async function main() {
   log('控制端已上线，连接', TARGET.id);
   await waitFor(() => { try { return fs.readFileSync(path.join(DATA, 'ctl.log'), 'utf8').match(/([A-Z0-9*]{4,})/); } catch (_) { return null; } }, 'ctl 日志', 3000).catch(() => {});
   await ev('main', `const i = document.getElementById('partner-id'); i.value = ${JSON.stringify(TARGET.id)}; i.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btn-connect').click();`);
-  await waitFor(async () => { try { return await ev('viewer', `location.pathname.endsWith('/viewer/viewer.html') && document.readyState === 'complete'`, 2000); } catch (_) { return null; } }, '打开控制端窗口', 20000);
-  await waitFor(async () => { try { return await ev('viewer', `document.getElementById('code-input').offsetParent !== null`, 2000); } catch (_) { return null; } }, '验证码输入框', 10000);
+  await waitFor(async () => { try { return await ev('viewer', `return location.pathname.endsWith('/viewer/viewer.html') && document.readyState === 'complete';`, 2000); } catch (_) { return null; } }, '打开控制端窗口', 20000);
+  await waitFor(async () => { try { return await ev('viewer', `return document.getElementById('code-input').offsetParent !== null;`, 2000); } catch (_) { return null; } }, '验证码输入框', 10000);
   await ev('viewer', `const i = document.getElementById('code-input'); i.value = ${JSON.stringify(code)}; i.dispatchEvent(new Event('input', { bubbles: true })); await new Promise((r) => setTimeout(r, 50)); document.getElementById('code-submit').click();`);
-  await waitFor(async () => { try { return await ev('viewer', `document.getElementById('video').videoWidth > 0 && /state-streaming/.test(document.body.className)`, 3000); } catch (_) { return null; } }, '出画面', 60000);
+  await waitFor(async () => { try { return await ev('viewer', `return document.getElementById('video').videoWidth > 0 && /state-streaming/.test(document.body.className);`, 3000); } catch (_) { return null; } }, '出画面', 60000);
   log('已出画面');
   await raw({ window: 'viewer', resize: [1280, 800] });
   await ev('viewer', 'return 1;', 5000, true);
