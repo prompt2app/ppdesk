@@ -18,8 +18,8 @@ function run(st, t0, ms, inside) {
   return { st, modes };
 }
 
-test('数值：小标签更小、点击展开、离开 1.5 秒缩回', () => {
-  assert.ok(L.MINI_W <= 100 && L.MINI_H <= 24);
+test('数值：小标签小但不挡事、点击展开、离开 1.5 秒缩回', () => {
+  assert.ok(L.MINI_W <= 140 && L.MINI_H <= 30);
   assert.equal(L.LEAVE_MS, 1500);
   assert.equal(L.INTRO_MS, 3000);
   assert.ok(L.MINI_OPACITY > 0.6 && L.MINI_OPACITY < 0.9);

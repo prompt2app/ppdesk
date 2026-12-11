@@ -11,9 +11,9 @@
 // stayHidden：intro / full 结束后回到 hidden 而不是 mini（用户隐藏过，或设置关闭）。
 // waitReady：窗口还没真正显示出来（ready-to-show 之前），intro 的 3 秒不开始计时（onReady 时才开始）。
 
-const MINI_W = 96; // 小标签「● 00:12:34」
-const MINI_W_MULTI = 116; // 多个会话时多一个数量角标
-const MINI_H = 22;
+const MINI_W = 132; // 小标签「● 00:12:34」
+const MINI_W_MULTI = 160; // 多个会话时多一个数量角标
+const MINI_H = 28;
 const FULL_W = 520; // 完整条量不出宽度时的兜底宽度
 const FULL_MIN_W = 240;
 const FULL_MAX_W = 760; // 多个会话时有数量、切换、全部断开，约 740
