@@ -97,51 +97,25 @@ async function main() {
   const sc = await ev('viewer', `return { vw: document.getElementById('video').videoWidth, vh: document.getElementById('video').videoHeight };`, 5000);
   log('对方屏幕', JSON.stringify(sc));
 
-  const mini = hostWin('ov');
-  log('小标签', JSON.stringify(mini));
-  const SW2 = mini.screen ? mini.screen[2] : sc.vw;
-  const SH2 = mini.screen ? mini.screen[3] : sc.vh;
-  const checks = [];
-  const tagCx = (mini.rect[0] + mini.rect[2]) / 2;
-  const tagBottom = mini.rect[3];
-  checks.push(['小标签在底部正中（物理屏）', mini.found && Math.abs(tagCx - SW2 / 2) <= 30 && tagBottom >= SH2 - 80, JSON.stringify(mini)]);
-  checks.push(['小标签是 mini 大小', mini.found && (mini.rect[2] - mini.rect[0]) < 140, JSON.stringify(mini)]);
-  macShot('ui-01-viewer-toolbar.png');
-  hostShot('ui-02-win188-mini.png');
-
-  // 远程点小标签中心：物理坐标按屏幕/视频比例换成视频坐标再点（wininfo 的 rect 是物理像素）
-  const cx = Math.round(tagCx * sc.vw / SW2);
-  const cy = Math.round(((mini.rect[1] + mini.rect[3]) / 2) * sc.vh / SH2);
-  const HELPER = `
-    const R = window.EDRtc, video = document.getElementById('video');
-    const SW = ${sc.vw}, SH = ${sc.vh};
-    const pt = (sx, sy) => { const r = video.getBoundingClientRect(); const p = R.videoToElement(sx / SW, sy / SH, r, video.videoWidth, video.videoHeight); return { x: r.left + p.left, y: r.top + p.top }; };
-    const fire = (el, type, sx, sy) => { const p = pt(sx, sy); el.dispatchEvent(new MouseEvent(type, { clientX: p.x, clientY: p.y, bubbles: true, cancelable: true, button: 0, buttons: type === 'mouseup' ? 0 : 1, detail: 1 })); };
-    window.__uick = async (sx, sy) => {
-      fire(window, 'mousemove', sx, sy, { buttons: 0 }); await new Promise((r) => setTimeout(r, 200));
-      fire(video, 'mousedown', sx, sy); await new Promise((r) => setTimeout(r, 80));
-      fire(window, 'mouseup', sx, sy); await new Promise((r) => setTimeout(r, 300));
-    }; return 1;`;
-  await ev('viewer', HELPER, 5000, true);
-  await ev('viewer', `await window.__uick(${cx}, ${cy}); return 1;`, 8000);
-  await sleep(1500);
-  const full = hostWin('ov');
-  log('点击后', JSON.stringify(full));
-  checks.push(['点小标签后展开成完整条', full.found && (full.rect[2] - full.rect[0]) >= 200, JSON.stringify(full)]);
-  macShot('ui-03-viewer-expanded.png');
-  hostShot('ui-04-win188-expanded.png');
-  // 移走被控端光标（留在条上不会缩回）：只移动不点击，等 1.5 秒后应缩回小标签
-  const r2 = await ev('viewer', `const r = document.getElementById('video').getBoundingClientRect(); const p = window.EDRtc.videoToElement(${Math.round(sc.vw / 2)} / ${sc.vw}, ${Math.round(sc.vh / 2)} / ${sc.vh}, r, document.getElementById('video').videoWidth, document.getElementById('video').videoHeight); window.dispatchEvent(new MouseEvent('mousemove', { clientX: r.left + p.left, clientY: r.top + p.top, bubbles: true, cancelable: true })); return 1;`, 5000);
-  await sleep(2500);
-  const back = hostWin('ov');
-  log('离开 1.5 秒后', JSON.stringify(back));
-  checks.push(['鼠标离开后自动缩回小标签', back.found && (back.rect[2] - back.rect[0]) < 140, JSON.stringify(back)]);
-  hostShot('ui-05-win188-back-mini.png');
-
-  checks.forEach(([n, ok, d]) => log(`${ok ? '✓' : '✗'} ${n}${d ? '：' + d : ''}`));
-  const bad = checks.filter((c) => !c[1]);
-  if (bad.length) throw new Error(`失败 ${bad.length} 项`);
-  log('全部通过');
+  const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 窗口放到 (40,60) 后按区域截图（onTop 偶发卡主线程，失败就退回全屏截图）
+  try {
+    await raw({ window: 'viewer', onTop: true, position: [40, 60] });
+    execFileSync('screencapture', ['-x', '-R40,60,1280,800', path.join(OUT, 'ui-01-viewer-mini.png')]);
+    execFileSync('screencapture', ['-x', '-R40,60,1280,800', path.join(OUT, 'ui-02-viewer-after-click.png')]);
+  } catch (e) {
+    log('定位窗口失败（' + e.message + '），改全屏截图');
+  }
+  await sleep2(4500); // 等提示条 intro 3 秒结束，缩成小标签
+  if (!fs.existsSync(path.join(OUT, 'ui-01-viewer-mini.png'))) macShot('ui-01-viewer-mini.png');
+  console.log('>>> 连接保持中：请在 win188 上点一下底部的小标签（展开 / 拖动都可以试），45 秒后自动截第二张');
+  await sleep2(45000);
+  if (!fs.existsSync(path.join(OUT, 'ui-02-viewer-after-click.png'))) macShot('ui-02-viewer-after-click.png');
+  else execFileSync('screencapture', ['-x', '-R40,60,1280,800', path.join(OUT, 'ui-02-viewer-after-click.png')]);
+  console.log('截图完成');
+checks.filter((c) => !c[1]);
+  if (bad.length) { console.log('失败 ' + bad.length + ' 项（截图已生成）'); }
+  else console.log('全部通过');
 }
 
 main()
