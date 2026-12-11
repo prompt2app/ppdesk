@@ -1694,10 +1694,12 @@ impl SessionManager {
 /// 去掉 TURN（中转）服务器只留 STUN（与 rtc-common.js withoutTurn 相同）：服务器中转会话已满时这次连接只试直连
 pub fn without_turn(list: &Value) -> Value {
     let Some(arr) = list.as_array() else { return list.clone() };
-    let is_turn = |u: &Value| u.as_str().is_some_and(|u| {
-        let l = u.to_ascii_lowercase();
-        l.starts_with("turn:") || l.starts_with("turns:")
-    });
+    let is_turn = |u: &Value| {
+        u.as_str().is_some_and(|u| {
+            let l = u.to_ascii_lowercase();
+            l.starts_with("turn:") || l.starts_with("turns:")
+        })
+    };
     let mut out = vec![];
     for s in arr {
         let urls = match s.get("urls") {

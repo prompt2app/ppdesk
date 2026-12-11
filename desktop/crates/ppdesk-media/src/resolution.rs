@@ -232,8 +232,10 @@ mod mac {
             return Err(gone("找不到该显示器"));
         }
         let r = with_modes(id, |m, d, _| {
-            let hit =
-                d.w == mode.w && d.h == mode.h && (mode.pw == 0 || d.pw == mode.pw) && (!(mode.hz > 0.0) || (d.hz - mode.hz).abs() < 0.5);
+            let hit = d.w == mode.w
+                && d.h == mode.h
+                && (mode.pw == 0 || d.pw == mode.pw)
+                && (mode.hz.is_nan() || mode.hz <= 0.0 || (d.hz - mode.hz).abs() < 0.5);
             if !hit {
                 return None;
             }

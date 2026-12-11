@@ -257,10 +257,7 @@ fn run(stop: Arc<AtomicBool>, d: DisplayInfo, size: (u32, u32), fps: u32, sink: 
                     let first = !desk_from_gdi;
                     let changed = !first && desk.as_ref().is_some_and(|k| k.px != g.px);
                     if policy.gdi_frame(changed, Instant::now()) == policy::Action::DropDxgi {
-                        log::warn!(
-                            "[capture] 画面在变化但 DXGI 一直不给帧（未接显示器 / 虚拟显卡？），改用 WGC / GDI 抓屏 {}",
-                            d.id,
-                        );
+                        log::warn!("[capture] 画面在变化但 DXGI 一直不给帧（未接显示器 / 虚拟显卡？），改用 WGC / GDI 抓屏 {}", d.id,);
                         dxgi = None;
                     }
                     dirty |= first || changed;

@@ -89,8 +89,8 @@ mod sys {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -129,7 +129,11 @@ mod sys {
                 } else {
                     let bytes = std::slice::from_raw_parts(want.as_ptr() as *const u8, want.len() * 2);
                     let r = RegSetValueExW(key, &name, None, REG_SZ, Some(bytes));
-                    if r.is_ok() { Ok("已写入注册表 Run") } else { Err(format!("写 Run 键失败：{r:?}")) }
+                    if r.is_ok() {
+                        Ok("已写入注册表 Run")
+                    } else {
+                        Err(format!("写 Run 键失败：{r:?}"))
+                    }
                 }
             } else {
                 let r = RegDeleteValueW(key, &name);

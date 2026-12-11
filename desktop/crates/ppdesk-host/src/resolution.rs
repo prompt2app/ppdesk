@@ -67,7 +67,7 @@ fn is_mode(m: &Mode) -> bool {
 
 fn hz_close(a: f64, b: f64) -> bool {
     // 刷新率未知（0）时不按刷新率过滤（mac 内建屏、部分虚拟显示器报 0）
-    if !(a > 0.0) || !(b > 0.0) {
+    if a.is_nan() || b.is_nan() || a <= 0.0 || b <= 0.0 {
         return true;
     }
     (a - b).abs() <= HZ_TOLERANCE

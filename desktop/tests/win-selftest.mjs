@@ -118,6 +118,45 @@ async function main() {
 
   // --align：在页面里按「页面认为的」远端坐标画红色十字（被控端 PP远程 窗口四角），截本机屏幕看与画面里的窗口角是否重合
   // （原生画面层与页面坐标换算不一致时，点击 / 光标会偏，issue #4）
+  // --clip：剪贴板图片 / 文件双向同步（issue #3）。会改动本机剪贴板（先自己备份）；Mac 剪贴板用 tests/win188/pb.swift 编译的 /tmp/pbtool
+  if (args.clip) {
+    const PB = args.pbtool || '/tmp/pbtool';
+    const pb = (...a) => JSON.parse(execFileSync(PB, a, { encoding: 'utf8' }));
+    const focusViewer = () => ev('viewer', `window.dispatchEvent(new Event('focus')); return 1;`, 5000, true);
+    const dir = path.join(DATA, 'clip');
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    // 1. Mac → Windows 图片
+    const png = path.join(dir, 'mac.png');
+    execFileSync('python3', ['-c', `from PIL import Image; Image.new('RGB', (400, 300), (220, 40, 40)).save(${JSON.stringify(png)})`]);
+    pb('setimg', png);
+    await focusViewer();
+    let got = await waitFor(() => { const c = hostWin('clip-info'); return c.image && c.image[0] === 400 && c.image[1] === 300 && c; }, 'Windows 剪贴板出现 400×300 图片', 30000, 1000).catch((e) => ({ err: e.message }));
+    check('Mac → Windows 图片', !got.err, JSON.stringify(got));
+    // 2. Mac → Windows 文件
+    const fa = path.join(dir, 'mac-a.txt');
+    const fb = path.join(dir, 'mac-b.bin');
+    fs.writeFileSync(fa, 'hello from mac');
+    fs.writeFileSync(fb, Buffer.alloc(300 * 1024, 7));
+    pb('setfiles', fa, fb);
+    await focusViewer();
+    got = await waitFor(() => { const c = hostWin('clip-info'); const f = c.files || []; return f.length === 2 && f.some((x) => /mac-a\.txt$/.test(x.path) && x.size === 14) && f.some((x) => /mac-b\.bin$/.test(x.path) && x.size === 300 * 1024) && c; }, 'Windows 剪贴板出现两个文件', 40000, 1000).catch((e) => ({ err: e.message }));
+    check('Mac → Windows 文件（2 个，含 300KB）', !got.err, JSON.stringify(got));
+    // 3. Windows → Mac 图片
+    hostWin('clip-setimg');
+    got = await waitFor(() => { const c = pb('info'); return c.image && c.image[0] === 320 && c.image[1] === 200 && c; }, 'Mac 剪贴板出现 320×200 图片', 30000, 1000).catch((e) => ({ err: e.message }));
+    check('Windows → Mac 图片', !got.err, JSON.stringify(got));
+    // 4. Windows → Mac 文件
+    hostWin('clip-setfiles');
+    got = await waitFor(() => { const c = pb('info'); const f = c.files || []; return f.length === 2 && f.some((x) => /win-a\.txt$/.test(x.path) && x.size === 19) && f.some((x) => /win-b\.bin$/.test(x.path) && x.size === 200) && c; }, 'Mac 剪贴板出现两个文件', 40000, 1000).catch((e) => ({ err: e.message }));
+    if (!got.err) {
+      const a = got.files.find((x) => /win-a\.txt$/.test(x.path));
+      got.content = fs.readFileSync(a.path, 'utf8').trim();
+    }
+    check('Windows → Mac 文件（2 个）', !got.err && got.content === 'hello from win188', JSON.stringify(got));
+    return;
+  }
+
   if (args.align) {
     const [L, T, Rr, B] = w0.rect;
     await ev('viewer', `

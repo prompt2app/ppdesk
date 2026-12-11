@@ -902,8 +902,14 @@ fn relay_full_strips_turn_and_reports_relay() {
     b.sm.viewer_send_signal(&label, &json!({"kind": "relay", "on": true}));
     a.sm.host_send_signal(&conn, &json!({"kind": "relay", "on": false}));
     srv.pump(&mut [&mut a, &mut b]);
-    assert_eq!(srv.sent_by("222222222", |m| m["type"] == "session-relay"), vec![json!({"type": "session-relay", "connId": conn, "on": true})]);
-    assert_eq!(srv.sent_by("111111111", |m| m["type"] == "session-relay"), vec![json!({"type": "session-relay", "connId": conn, "on": false})]);
+    assert_eq!(
+        srv.sent_by("222222222", |m| m["type"] == "session-relay"),
+        vec![json!({"type": "session-relay", "connId": conn, "on": true})]
+    );
+    assert_eq!(
+        srv.sent_by("111111111", |m| m["type"] == "session-relay"),
+        vec![json!({"type": "session-relay", "connId": conn, "on": false})]
+    );
     assert!(srv.sent_by("222222222", |m| m["data"]["kind"] == "relay").is_empty(), "不发给对方");
     assert!(srv.sent_by("111111111", |m| m["data"]["kind"] == "relay").is_empty(), "不发给对方");
 }

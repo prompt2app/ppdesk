@@ -17,6 +17,27 @@ public static class W {
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
 }
 '@
+if ($Action -like 'clip-*') {
+  # 剪贴板测试：clip-info 读当前剪贴板；clip-setimg 放一张 320x200 的图；clip-setfiles 放两个测试文件
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  $o = @{}
+  if ($Action -eq 'clip-setimg') {
+    $b = New-Object Drawing.Bitmap 320, 200; $g = [Drawing.Graphics]::FromImage($b); $g.Clear([Drawing.Color]::FromArgb(255, 30, 144, 255)); $g.Dispose()
+    [Windows.Forms.Clipboard]::SetImage($b)
+  } elseif ($Action -eq 'clip-setfiles') {
+    $d = 'C:\Users\Administrator\Downloads\cliptest'; New-Item -ItemType Directory -Force $d | Out-Null
+    Set-Content "$d\win-a.txt" 'hello from win188' -Encoding ascii; [IO.File]::WriteAllBytes("$d\win-b.bin", [byte[]](1..200))
+    $c = New-Object Collections.Specialized.StringCollection; $c.Add("$d\win-a.txt") | Out-Null; $c.Add("$d\win-b.bin") | Out-Null
+    [Windows.Forms.Clipboard]::SetFileDropList($c)
+  }
+  if ([Windows.Forms.Clipboard]::ContainsImage()) { $i = [Windows.Forms.Clipboard]::GetImage(); $o.image = @($i.Width, $i.Height) }
+  if ([Windows.Forms.Clipboard]::ContainsFileDropList()) {
+    $o.files = @([Windows.Forms.Clipboard]::GetFileDropList() | % { @{ path = $_; size = (Get-Item $_ -EA SilentlyContinue).Length } })
+  }
+  if ([Windows.Forms.Clipboard]::ContainsText()) { $t = [Windows.Forms.Clipboard]::GetText(); $o.text = $t.Substring(0, [Math]::Min(80, $t.Length)) }
+  $o | ConvertTo-Json -Compress -Depth 4 | Out-File C:\Users\Administrator\Downloads\wininfo.json -Encoding ascii
+  exit
+}
 [W]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $pids = @((Get-Process PPDeskRS -EA SilentlyContinue).Id)
 $best = [IntPtr]::Zero

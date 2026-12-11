@@ -203,8 +203,8 @@ mod sys {
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::Networking::WinSock::{
-        setsockopt, WSAGetLastError, WSAIoctl, SIO_UDP_CONNRESET, SIO_UDP_NETRESET, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKADDR_IN,
-        SOCKADDR_IN6, SOCKET,
+        setsockopt, WSAGetLastError, WSAIoctl, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
+        SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SOCKADDR_IN, SOCKADDR_IN6, SOCKET,
     };
 
     /// 关掉 UDP 套接字的 ICMP 不可达 / TTL 超时报告（SIO_UDP_CONNRESET / SIO_UDP_NETRESET 设为 FALSE），
@@ -215,9 +215,7 @@ mod sys {
             let off: i32 = 0;
             let mut ret = 0u32;
             // SAFETY: 输入缓冲是 4 字节 BOOL，没有输出缓冲，同步调用
-            let r = unsafe {
-                WSAIoctl(s, code, Some(&off as *const i32 as *const _), 4, None, 0, &mut ret, None, None)
-            };
+            let r = unsafe { WSAIoctl(s, code, Some(&off as *const i32 as *const _), 4, None, 0, &mut ret, None, None) };
             if r != 0 {
                 // SAFETY: 读本线程最后的 WinSock 错误
                 return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0));
