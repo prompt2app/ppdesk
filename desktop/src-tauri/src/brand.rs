@@ -19,7 +19,11 @@
 use std::path::{Path, PathBuf};
 
 /// tauri.conf.json 的 productName：mac 的 .app 名 / CFBundleName、Windows 安装目录与快捷方式名
+/// （保持 PPDesk PP远程 不动：安装目录/卸载项/快捷方式都按它，改名会再迁移一次、且和 Electron 版撞名）
 pub const PRODUCT_NAME: &str = "PPDesk PP远程";
+/// 界面上显示的产品名（用户定：PP远程 中文名为主）：菜单栏、窗口标题、托盘、授权提示里都用它；
+/// 英文名 PPDesk 只作小字副名（侧栏 / 关于）
+pub const DISPLAY_NAME: &str = "PP远程";
 /// 用过的旧产品名（Windows 安装目录 / 卸载项 / 快捷方式 / 自启项用过它们，升级时清理）：
 /// 0.2.0「PP远程 Rust预览版」、0.2.1–0.2.9「PP远程 Rust」
 #[allow(dead_code)]
@@ -126,6 +130,12 @@ mod tests {
     }
 
     #[test]
+    fn display_name_is_chinese_primary() {
+        assert_eq!(DISPLAY_NAME, "PP远程");
+        assert!(!DISPLAY_NAME.contains("Rust") && !DISPLAY_NAME.contains("预览"));
+    }
+
+    #[test]
     fn no_preview_wording() {
         assert!(!PRODUCT_NAME.contains("预览") && !PRODUCT_NAME.contains("Rust"), "0.2.10 起产品名是「PPDesk PP远程」");
         let c = tauri_conf();
@@ -150,7 +160,7 @@ mod tests {
             let i = plist.find(key).unwrap_or_else(|| panic!("Info.plist 缺 {key}"));
             let s = &plist[i..];
             let text = &s[s.find("<string>").unwrap() + 8..s.find("</string>").unwrap()];
-            assert!(text.starts_with(PRODUCT_NAME), "{key} 应以「{PRODUCT_NAME}」开头（系统授权弹窗里区分两个版本）：{text}");
+            assert!(text.starts_with(DISPLAY_NAME), "{key} 应以「{DISPLAY_NAME}」开头（用户定中文名为主）：{text}");
         }
         assert!(!plist.contains("CFBundleIdentifier"), "Bundle ID 由 tauri.conf.json 决定，Info.plist 不要覆盖");
     }

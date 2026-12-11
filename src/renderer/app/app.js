@@ -184,7 +184,7 @@
   if (!window.ppdesk) window.ppdesk = createMock();
   const api = window.ppdesk;
   // 系统设置里显示的应用名（「PPDesk PP远程」，与 Electron 版的「PP远程」是两个条目）
-  const APP_NAME = (api && api.appName) || 'PPDesk PP远程';
+  const APP_NAME = (api && api.appName) || 'PP远程';
   const QS = new URLSearchParams(location.search);
 
   /* ======================= 工具函数 ======================= */
@@ -1098,7 +1098,7 @@
   function aboutHtml(center) {
     const v = (state && state.version) || '0.0.0';
     return '<div class="about' + (center ? ' about-center' : '') + '"><span class="about-logo">' + ic('logo') + '</span><div>' +
-      '<div class="about-name">PPDesk<span class="brand-zh">PP远程</span></div>' +
+      '<div class="about-name">PP远程<span class="brand-zh">PPDesk</span></div>' +
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 

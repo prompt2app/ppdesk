@@ -227,7 +227,7 @@ impl OverlayMgr {
         let b = inner.bounds(true);
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(inner);
         let builder = WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("overlay/overlay.html".into()))
-            .title(crate::brand::PRODUCT_NAME)
+            .title(crate::brand::DISPLAY_NAME)
             .inner_size(b.w / scale, b.h / scale)
             .position(b.x / scale, b.y / scale)
             .decorations(false)

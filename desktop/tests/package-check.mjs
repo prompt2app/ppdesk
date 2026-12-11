@@ -135,7 +135,7 @@ function checkBranding() {
   const ui = (f) => fs.readFileSync(path.join(DESKTOP, 'ui', f), 'utf8');
   check(/ED\.appName/.test(ui('viewer/viewer.js')) && /appName: boot\.appName/.test(ui('bridge/ppdesk-bridge.js')), '查看窗口标题用壳提供的应用名（显示「' + PRODUCT + '」）');
   check(!/为PP远程开启|勾选「PP远程」/.test(ui('app/app.js')) && /APP_NAME/.test(ui('app/app.js')), 'mac 授权提示里的应用名用壳提供的名字');
-  check(/"appName": crate::brand::PRODUCT_NAME/.test(fs.readFileSync(path.join(DESKTOP, 'src-tauri', 'src', 'ui.rs'), 'utf8')), '壳把 brand::PRODUCT_NAME 注入页面（__PPDESK_BOOT__.appName）');
+  check(/"appName": crate::brand::DISPLAY_NAME/.test(fs.readFileSync(path.join(DESKTOP, 'src-tauri', 'src', 'ui.rs'), 'utf8')), '壳把 brand::DISPLAY_NAME（中文为主）注入页面（__PPDESK_BOOT__.appName）');
 }
 checkBranding();
 

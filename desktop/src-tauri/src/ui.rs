@@ -17,7 +17,7 @@ pub use crate::overlay::OVERLAY;
 
 /// 页面脚本执行前注入：窗口类型与平台（bridge 据此组装 window.ppdesk）
 pub(crate) fn boot_script(kind: &str) -> String {
-    let boot = json!({"kind": kind, "platform": ppdesk_core::platform_name(), "appName": crate::brand::PRODUCT_NAME});
+    let boot = json!({"kind": kind, "platform": ppdesk_core::platform_name(), "appName": crate::brand::DISPLAY_NAME});
     format!("Object.defineProperty(window,'__PPDESK_BOOT__',{{value:Object.freeze({boot}),writable:false,configurable:false}});")
 }
 
@@ -62,7 +62,7 @@ pub(crate) fn with_data_dir<'a>(
 
 pub fn create_main_window(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> {
     let b = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("app/index.html".into()))
-        .title(crate::brand::PRODUCT_NAME)
+        .title(crate::brand::DISPLAY_NAME)
         .inner_size(1000.0, 720.0)
         .min_inner_size(860.0, 600.0)
         .visible(show)
@@ -95,18 +95,18 @@ pub fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
         let sep = || PredefinedMenuItem::separator(app);
         let app_menu = Submenu::with_items(
             app,
-            crate::brand::PRODUCT_NAME,
+            crate::brand::DISPLAY_NAME,
             true,
             &[
-                &PredefinedMenuItem::about(app, Some(&format!("关于{}", crate::brand::PRODUCT_NAME)), None)?,
+                &PredefinedMenuItem::about(app, Some(&format!("关于{}", crate::brand::DISPLAY_NAME)), None)?,
                 &MenuItem::with_id(app, "check-update", "检查更新…", true, None::<&str>)?,
                 &MenuItem::with_id(app, "feedback", "反馈问题…", true, None::<&str>)?,
                 &sep()?,
-                &PredefinedMenuItem::hide(app, Some(&format!("隐藏{}", crate::brand::PRODUCT_NAME)))?,
+                &PredefinedMenuItem::hide(app, Some(&format!("隐藏{}", crate::brand::DISPLAY_NAME)))?,
                 &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
                 &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
                 &sep()?,
-                &MenuItem::with_id(app, "quit", format!("退出{}", crate::brand::PRODUCT_NAME), true, Some("Cmd+Q"))?,
+                &MenuItem::with_id(app, "quit", format!("退出{}", crate::brand::DISPLAY_NAME), true, Some("Cmd+Q"))?,
             ],
         )?;
         // 「编辑」菜单不能少：WKWebView 里 ⌘C / ⌘V 依赖它（验证码框粘贴）
@@ -191,12 +191,12 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
     let id = MenuItem::with_id(app, "tray-id", "本机 ID：未连接", true, None::<&str>)?;
     let allow = CheckMenuItem::with_id(app, "tray-allow", "允许远程协助", true, false, None::<&str>)?;
     let overlay = MenuItem::with_id(app, "tray-overlay", "显示提示条（远控中）", false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray-quit", format!("退出{}", crate::brand::PRODUCT_NAME), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", format!("退出{}", crate::brand::DISPLAY_NAME), true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[&show, &overlay, &PredefinedMenuItem::separator(app)?, &id, &allow, &PredefinedMenuItem::separator(app)?, &quit],
     )?;
-    let mut b = TrayIconBuilder::with_id("main").menu(&menu).tooltip(crate::brand::PRODUCT_NAME).show_menu_on_left_click(false);
+    let mut b = TrayIconBuilder::with_id("main").menu(&menu).tooltip(crate::brand::DISPLAY_NAME).show_menu_on_left_click(false);
     if let Some(icon) = app.default_window_icon() {
         b = b.icon(icon.clone());
     }
@@ -217,9 +217,9 @@ pub fn set_tray_overlay_hidden(app: &AppHandle, hidden: bool) {
     let t = t.lock().unwrap_or_else(|p| p.into_inner());
     let _ = t.overlay.set_enabled(hidden);
     let tip = if hidden {
-        format!("{}：远控中（有人正在控制本机）", crate::brand::PRODUCT_NAME)
+        format!("{}：远控中（有人正在控制本机）", crate::brand::DISPLAY_NAME)
     } else {
-        crate::brand::PRODUCT_NAME.to_string()
+        crate::brand::DISPLAY_NAME.to_string()
     };
     let _ = t.tray.set_tooltip(Some(tip));
     #[cfg(target_os = "macos")]
