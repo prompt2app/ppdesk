@@ -18,12 +18,12 @@ function run(st, t0, ms, inside) {
   return { st, modes };
 }
 
-test('数值：小标签更小、展开要停留、离开 1 秒缩回', () => {
+test('数值：小标签更小、点击展开、离开 1.5 秒缩回', () => {
   assert.ok(L.MINI_W <= 100 && L.MINI_H <= 24);
-  assert.equal(L.HOVER_MS, 600);
-  assert.equal(L.LEAVE_MS, 1000);
+  assert.equal(L.LEAVE_MS, 1500);
   assert.equal(L.INTRO_MS, 3000);
   assert.ok(L.MINI_OPACITY > 0.6 && L.MINI_OPACITY < 0.9);
+  assert.ok(L.BOTTOM_GAP >= 0 && L.BOTTOM_GAP < 20);
 });
 
 test('开始被控：完整显示 3 秒，之后缩成小标签', () => {
@@ -35,47 +35,50 @@ test('开始被控：完整显示 3 秒，之后缩成小标签', () => {
   assert.equal(st1.mode, 'mini');
   const v = L.view(st1);
   assert.equal(v.expanded, false);
-  assert.equal(v.clickThrough, true, '小标签点击穿透，不挡本机操作');
+  assert.equal(v.clickThrough, false, '小标签要点一下展开、按住拖动，不再点击穿透');
   assert.equal(v.opacity, L.MINI_OPACITY);
 });
 
-test('3 秒到时鼠标正停在条上：保持展开，离开 1 秒后才缩', () => {
+test('3 秒到时鼠标正停在条上：保持展开，离开 1.5 秒后才缩', () => {
   let st = L.tick(L.initialState(0), 3000, true);
   assert.equal(st.mode, 'full');
   st = L.tick(st, 3100, false);
   assert.equal(st.mode, 'full');
-  assert.equal(L.tick(st, 4099, false).mode, 'full');
-  assert.equal(L.tick(st, 4100, false).mode, 'mini');
+  assert.equal(L.tick(st, 4599, false).mode, 'full');
+  assert.equal(L.tick(st, 4600, false).mode, 'mini');
 });
 
-test('鼠标掠过小标签不展开，停留 600ms 才展开；悬停时不透明', () => {
+test('鼠标停在小标签上多久都不展开，点一下才展开；悬停时不透明', () => {
   const mini = L.tick(L.initialState(0), 3000, false);
-  // 掠过 360ms
-  let r = run(mini, 10000, 1200, (t) => t < 400);
-  assert.ok(r.modes.every((m) => m === 'mini'), r.modes.join());
-  // 悬停中不透明
+  // 持续停留也不展开，只是不透明
   const hovering = L.tick(mini, 20000, true);
   assert.equal(hovering.mode, 'mini');
   assert.equal(L.view(hovering).opacity, 1);
-  assert.equal(L.tick(hovering, 20599, true).mode, 'mini');
-  assert.equal(L.tick(hovering, 20600, true).mode, 'full');
-  // 离开后 hover 计时清零：再回来要重新停够 600ms
+  const r = run(mini, 30000, 1000, () => true);
+  assert.equal(r.st.mode, 'mini', '只悬停不展开');
+  // 点一下展开
+  let full = L.expand(r.st);
+  assert.equal(full.mode, 'full');
+  full = L.tick(full, 31000, true);
+  full = L.tick(full, 32499, false);
+  assert.equal(full.mode, 'full');
+  assert.equal(L.tick(full, 33999, false).mode, 'mini', '离开 1.5 秒缩回');
+  // 隐藏 / intro / full 时点击无效
+  assert.equal(L.expand(L.hide(r.st)).mode, 'hidden');
+  assert.equal(L.expand(full).mode, 'full');
+  // 离开后 hover 计时清零
   const left = L.tick(hovering, 20300, false);
   assert.equal(left.hoverSince, 0);
-  assert.equal(L.tick(L.tick(left, 20400, true), 20900, true).mode, 'mini');
-  // 持续停留
-  r = run(mini, 30000, 1000, () => true);
-  assert.equal(r.st.mode, 'full');
 });
 
-test('展开后离开 1 秒缩回，中途回来不缩', () => {
+test('展开后离开 1.5 秒缩回，中途回来不缩', () => {
   let st = { ...L.initialState(0), mode: 'full' };
   st = L.tick(st, 100, false);
   st = L.tick(st, 900, true); // 回来了
   assert.equal(st.leaveSince, 0);
   st = L.tick(st, 1000, false);
-  assert.equal(L.tick(st, 1999, false).mode, 'full');
-  assert.equal(L.tick(st, 2000, false).mode, 'mini');
+  assert.equal(L.tick(st, 2499, false).mode, 'full');
+  assert.equal(L.tick(st, 2500, false).mode, 'mini');
 });
 
 test('点「隐藏」：本次不再显示，展开 / 3 秒介绍结束都回到隐藏；托盘「显示提示条」恢复', () => {
@@ -103,7 +106,7 @@ test('设置关闭「显示顶部提示条」：开始时仍完整显示 3 秒�
   // 3 秒时鼠标在上面：展开，离开后隐藏
   const full = L.tick(st0, 3000, true);
   assert.equal(full.mode, 'full');
-  assert.equal(L.tick(L.tick(full, 3100, false), 4100, false).mode, 'hidden');
+  assert.equal(L.tick(L.tick(full, 3100, false), 4600, false).mode, 'hidden');
 });
 
 test('会话进行中改设置：关 → 立即隐藏（介绍期间等 3 秒到），开 → 显示小标签', () => {
@@ -117,17 +120,18 @@ test('会话进行中改设置：关 → 立即隐藏（介绍期间等 3 秒到
   assert.equal(back.stayHidden, false);
 });
 
-test('默认位置：主屏顶部偏右，避开 Windows 右上角三个窗口按钮；窄屏不越界', () => {
+test('默认位置：主屏底部正中（任务栏 / Dock 上方），完整条下边对齐往上展开；窄屏不越界', () => {
   const a = L.defaultAnchor(WA);
   assert.equal(a.side, 'center');
-  assert.equal(a.y, WA.y + L.TOP_GAP);
+  assert.equal(a.cx, Math.round(WA.x + WA.width / 2));
+  assert.equal(a.y, WA.y + WA.height - (L.MINI_H + L.BOTTOM_GAP));
   const mini = L.boundsFor(a, WA, L.MINI_W, L.MINI_H);
-  assert.equal(mini.x + mini.width, WA.x + WA.width - L.RIGHT_MARGIN);
-  assert.ok(WA.x + WA.width - (mini.x + mini.width) >= 138, '右边留出最小化/最大化/关闭按钮');
-  // 展开时往左展开，右边缘不动，不越出屏幕
+  assert.equal(mini.y + mini.height, WA.y + WA.height - L.BOTTOM_GAP);
+  // 完整条居中、和小标签下边对齐往上展开，不压到任务栏 / Dock 上
   const full = L.boundsFor(a, WA, 480, L.FULL_H);
-  assert.equal(full.x + full.width, mini.x + mini.width);
-  assert.equal(full.y, mini.y);
+  assert.equal(full.x, Math.round(a.cx - 480 / 2));
+  assert.equal(full.y + full.height, mini.y + mini.height);
+  assert.ok(full.y >= WA.y, '不越出工作区');
   // 很窄的屏幕
   const narrow = { x: 0, y: 0, width: 200, height: 300 };
   const b = L.boundsFor(L.defaultAnchor(narrow), narrow, 480, L.FULL_H);
@@ -163,6 +167,11 @@ test('拖动后换算锚点：贴边、完整条拖动后缩回的小标签在�
   // 中间
   const fm = { x: 480, y: 100, width: 480, height: 42 };
   assert.deepEqual(L.boundsFor(L.anchorFromBounds(fm, WA, true), WA, 480, 42), fm);
+  // 屏幕下半部分：小标签和完整条下边对齐（往上展开），拖动后换算回来不变
+  const fb2 = { x: 700, y: 700, width: 480, height: 42 };
+  const fa2 = L.anchorFromBounds(fb2, WA, true);
+  assert.deepEqual(L.boundsFor(fa2, WA, 480, 42), fb2);
+  assert.equal(fa2.y, 700 + 42 - L.MINI_H);
 });
 
 test('记住位置：同一显示器沿用（含副屏），显示器变了回到默认', () => {
@@ -188,6 +197,8 @@ test('记住位置：同一显示器沿用（含副屏），显示器变了回�
   assert.equal(L.restoreAnchor({ cx: 'x' }, [DISPLAY], DISPLAY).restored, false);
   assert.equal(L.restoreAnchor({ ...saved, side: 'top' }, [DISPLAY], DISPLAY).restored, false);
   assert.equal(L.restoreAnchor({ ...saved, display: { x: 0, y: 0, width: 0, height: 900 } }, [DISPLAY], DISPLAY).restored, false);
+  // 旧版本存档（v1，顶部默认位置）：作废，回到新默认位置
+  assert.equal(L.restoreAnchor({ ...saved, v: 1 }, [DISPLAY], DISPLAY).restored, false);
   // 位置在显示器外（配置被改坏）
   assert.equal(L.restoreAnchor({ ...saved, cx: 5000 }, [DISPLAY], DISPLAY).restored, false);
 });
@@ -197,9 +208,11 @@ test('sanitizeSaved：只留需要的字段并取整', () => {
   assert.equal(L.sanitizeSaved([]), null);
   assert.equal(L.sanitizeSaved({ cx: 1, y: 2, side: 'center' }), null);
   assert.deepEqual(
-    L.sanitizeSaved({ cx: 10.4, y: 20.6, side: 'right', display: { x: 0, y: 0, width: 100, height: 50, extra: 1 }, evil: '<x>' }),
-    { cx: 10, y: 21, side: 'right', display: { x: 0, y: 0, width: 100, height: 50 } }
+    L.sanitizeSaved({ v: 2, cx: 10.4, y: 20.6, side: 'right', display: { x: 0, y: 0, width: 100, height: 50, extra: 1 }, evil: '<x>' }),
+    { v: 2, cx: 10, y: 21, side: 'right', display: { x: 0, y: 0, width: 100, height: 50 } }
   );
+  // 旧版本存档（v1）作废
+  assert.equal(L.sanitizeSaved({ v: 1, cx: 10, y: 20, side: 'right', display: { x: 0, y: 0, width: 100, height: 50 } }), null);
 });
 
 test('完整条宽度：量到的内容宽度 + 留白，夹在上下限和屏幕宽度之间', () => {
@@ -232,7 +245,7 @@ test('窗口还没显示出来时 3 秒不开始算：加载慢也保证本机�
 });
 
 test('展开方向与排版：右侧往左展开时，原来小标签的位置不是按钮所在的一端', () => {
-  assert.equal(L.expandAlign(L.defaultAnchor(WA), WA), 'right', '默认位置（顶部偏右）往左展开');
+  assert.equal(L.expandAlign(L.defaultAnchor(WA), WA), 'center', '默认位置（底部正中）居中展开');
   assert.equal(L.expandAlign({ cx: 200, y: 30, side: 'center' }, WA), 'left');
   assert.equal(L.expandAlign({ cx: 720, y: 30, side: 'center' }, WA), 'center');
   assert.equal(L.expandAlign({ cx: 1400, y: 30, side: 'right' }, WA), 'right');

@@ -86,6 +86,16 @@ class HostOverlay {
     }, REMOTE_CHECK_DELAY_MS);
   }
 
+  /** 点小标签：展开成完整条 */
+  expand() {
+    const ov = this.ov;
+    if (!ov || !ov.ready) return;
+    const next = L.expand(ov.st);
+    if (next === ov.st) return;
+    ov.st = next;
+    this._apply(ov);
+  }
+
   /** 托盘「显示提示条」（窗口被意外关掉了也重新建） */
   show() {
     if (!this.ov) {

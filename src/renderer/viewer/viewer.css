@@ -216,8 +216,6 @@ body.state-streaming #toolbar-wrap { display: flex; }
 /* 收起按钮：带文字、浅底色，比普通图标按钮更醒目 */
 #btn-collapse { background: rgba(255,255,255,.10); box-shadow: inset 0 0 0 1px rgba(255,255,255,.18); margin-left: 2px; }
 #btn-collapse:hover { background: #1f6fff; box-shadow: none; }
-#btn-pin svg { transform: rotate(35deg); }
-#btn-pin.active svg { fill: currentColor; transform: none; }
 #toolbar-wrap.collapsed #toolbar-handle { display: flex; }
 
 .tb-peer { display: flex; align-items: center; gap: 6px; padding: 0 8px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; color: #d1d1d6; }
@@ -250,11 +248,12 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
 
 .switch { width: 26px; height: 15px; border-radius: 8px; background: rgba(255,255,255,.25); position: relative; transition: background .15s; }
 .switch span { position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: #fff; transition: left .15s; }
-#btn-clip.on .switch { background: #34c759; }
-#btn-clip.on .switch span { left: 13px; }
+#btn-clip.on .switch, #btn-pin.active .switch { background: #34c759; }
+#btn-clip.on .switch span, #btn-pin.active .switch span { left: 13px; }
 
-.tb-stats { display: flex; gap: 10px; padding: 0 6px; font: 11.5px "SF Mono", Menlo, Consolas, monospace; color: #aeaeb2; font-variant-numeric: tabular-nums; }
-.tb-stats span { min-width: 34px; text-align: center; }
+.tb-stats { display: flex; gap: 6px; padding: 0 6px; cursor: default; font: 11.5px "SF Mono", Menlo, Consolas, monospace; color: #aeaeb2; font-variant-numeric: tabular-nums; }
+.tb-stats span { text-align: center; }
+.tb-stats span[hidden] { display: none; }
 .tb-stats .good { color: #30d158; }
 .tb-stats .mid { color: #ffd60a; }
 .tb-stats .bad { color: #ff6961; }
@@ -278,7 +277,19 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
   box-shadow: 0 12px 32px rgba(0,0,0,.5);
   z-index: 40;
 }
-.tb-item.open .menu { display: block; }
+.tb-item.open > .menu { display: block; }
+/* 「更多」菜单：靠按钮右边对齐；子菜单向左弹出（右边常常放不下分辨率菜单） */
+.more-menu { left: auto; right: 0; min-width: 210px; }
+.sub { position: relative; }
+.sub > .menu { top: -6px; right: 100%; left: auto; }
+.sub > .res-menu { max-height: calc(100vh - 140px); }
+.sub:hover > .menu, .sub.open > .menu { display: block; }
+.sub:hover > .sub-head, .sub.open > .sub-head { background: rgba(255,255,255,.12); }
+.sub-head .arrow { margin-left: 6px; color: #98989d; font-size: 15px; line-height: 1; }
+.sub-head small + .arrow { margin-left: 4px; }
+.sub-head:not(:has(small)) .arrow { margin-left: auto; }
+.more-menu > .menu-item .switch { margin-left: auto; flex: none; }
+.more-menu > .menu-item small { color: #6ea2ff; }
 .menu-item {
   display: flex;
   align-items: center;
@@ -404,19 +415,9 @@ body:has(.tb-item.open) #toasts { z-index: 29; }
 #drop-hint > div { padding: 14px 22px; border-radius: 12px; background: rgba(0,0,0,.55); }
 body.dragging #drop-hint { display: flex; }
 
-/* 窗口较窄时次要按钮只留图标（悬停有 title 提示），保证工具栏一行放下、「收起」按钮不被挤到第二行 */
-@media (max-width: 1440px) {
-  #btn-scale > span, #btn-file > span, #btn-clip > span:not(.switch), [data-menu="keys"] > span, [data-menu="cursor"] > span { display: none; }
-  #btn-scale, #btn-file, #btn-clip, [data-menu="keys"], [data-menu="cursor"] { padding: 0 7px; }
-}
-/* 加了「分辨率」按钮后工具栏更宽：1200 以下它也只留图标、设备名收窄，保证一行放下 */
-@media (max-width: 1200px) {
-  [data-menu="res"] > span { display: none; }
-  [data-menu="res"] { padding: 0 7px; }
-  .tb-peer { max-width: 130px; }
-}
-@media (max-width: 1100px) {
-  #tb-stats .path, #st-res { display: none; }
-  /* 加了「指针」按钮后：只留图标的下拉按钮再去掉小箭头，保证 1000 宽时仍一行放下 */
-  [data-menu="keys"] > .caret, [data-menu="cursor"] > .caret, [data-menu="res"] > .caret { display: none; }
+/* 窗口较窄时「发送文件」「更多」只留图标（悬停有 title 提示），设备名收窄 */
+@media (max-width: 900px) {
+  #btn-file > span, [data-menu="more"] > span { display: none; }
+  #btn-file, [data-menu="more"] { padding: 0 7px; }
+  .tb-peer { max-width: 120px; }
 }

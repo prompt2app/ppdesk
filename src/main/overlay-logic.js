@@ -4,8 +4,9 @@
 //
 // 形态（mode）：
 //   intro  刚开始被控 / 新会话接入 / 托盘点「显示提示条」：完整条显示 INTRO_MS，让本机用户看清是谁在控制
-//   full   鼠标停在小标签上 HOVER_MS 后展开的完整条（可拖动、断开、隐藏），离开 LEAVE_MS 缩回
-//   mini   平时的小标签「● 00:12:34」：半透明、鼠标点击穿透（不挡本机操作）
+//   full   点一下小标签展开的完整条（可拖动、断开、隐藏），鼠标离开 LEAVE_MS 缩回
+//   mini   平时的小标签「● 00:12:34」：默认在屏幕底部正中，半透明；鼠标经过不展开（不挡本机操作），
+//          点一下才展开，按住可拖动
 //   hidden 用户点了「隐藏」，或设置里关了「显示顶部提示条」：不显示，只靠托盘 / 菜单栏图标提示「远控中」
 // stayHidden：intro / full 结束后回到 hidden 而不是 mini（用户隐藏过，或设置关闭）。
 // waitReady：窗口还没真正显示出来（ready-to-show 之前），intro 的 3 秒不开始计时（onReady 时才开始）。
@@ -19,14 +20,12 @@ const FULL_MAX_W = 760; // 多个会话时有数量、切换、全部断开，�
 const FULL_H = 42; // 完整条 34 + 上下各 4 留白
 const TOP_GAP = 4;
 const INTRO_MS = 3000; // 刚开始被控时完整显示 3 秒（防诈骗底线：设置关了提示条也照样显示）
-const HOVER_MS = 600; // 鼠标在小标签上停这么久才展开，掠过不展开
-const LEAVE_MS = 1000; // 展开后鼠标离开这么久缩回
+const LEAVE_MS = 1500; // 展开后鼠标离开这么久缩回
 const SNAP_PX = 40; // 拖到离屏幕左/右边缘这么近就贴边
 const MINI_OPACITY = 0.75; // 小标签不悬停时的不透明度
-// 默认位置：屏幕顶部偏右，小标签右边离工作区右边缘 RIGHT_MARGIN。
-// 顶部正中通常是标签页、窗口标题、地址栏（mac 刘海屏还有刘海），一碰就挡；
-// 标签栏右侧多半是空白拖动区。再往右留出 Windows 窗口右上角「最小化 / 最大化 / 关闭」三个按钮（约 138px）的位置。
-const RIGHT_MARGIN = 160;
+// 默认位置：屏幕底部正中（任务栏 / Dock 上方），小标签下边离工作区下边缘 BOTTOM_GAP。
+// 以前放顶部偏右，总挡住浏览器的标签页和地址栏
+const BOTTOM_GAP = 6;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(v, hi));
@@ -60,6 +59,11 @@ function onNewSession(st, now) {
   return { ...st, mode: 'intro', introUntil: now + INTRO_MS, hoverSince: 0, leaveSince: 0 };
 }
 
+/** 点小标签：展开成完整条（隐藏状态下不处理） */
+function expand(st) {
+  return st.mode === 'mini' ? { ...st, mode: 'full', hoverSince: 0, leaveSince: 0 } : st;
+}
+
 /** 用户点「隐藏」：本次远控期间不再显示（新会话接入时仍完整显示 3 秒） */
 function hide(st) {
   return { ...st, mode: 'hidden', hoverSince: 0, leaveSince: 0, stayHidden: true };
@@ -89,9 +93,9 @@ function tick(st, now, inside) {
       if (inside) return { ...st, mode: 'full', leaveSince: 0 };
       return { ...st, mode: st.stayHidden ? 'hidden' : 'mini', hoverSince: 0, leaveSince: 0 };
     case 'mini':
+      // 鼠标经过只是变不透明（hoverSince 记下），不展开；展开靠点击（expand）
       if (!inside) return st.hoverSince ? { ...st, hoverSince: 0 } : st;
       if (!st.hoverSince) return { ...st, hoverSince: now };
-      if (now - st.hoverSince >= HOVER_MS) return { ...st, mode: 'full', hoverSince: 0, leaveSince: 0 };
       return st;
     case 'full':
       if (inside) return st.leaveSince ? { ...st, leaveSince: 0 } : st;
@@ -107,7 +111,8 @@ function tick(st, now, inside) {
 function view(st) {
   if (st.mode === 'hidden') return { visible: false, expanded: false, opacity: 1, clickThrough: true };
   if (st.mode === 'mini') {
-    return { visible: true, expanded: false, opacity: st.hoverSince ? 1 : MINI_OPACITY, clickThrough: true };
+    // 不再点击穿透：小标签要能点一下展开、按住拖动（只占 96×22）
+    return { visible: true, expanded: false, opacity: st.hoverSince ? 1 : MINI_OPACITY, clickThrough: false };
   }
   return { visible: true, expanded: true, opacity: 1, clickThrough: false };
 }
@@ -116,8 +121,8 @@ function view(st) {
 
 /** 锚点：{cx, y, side}。cx 是小标签的水平中心，side 为 left/right 表示贴边 */
 function defaultAnchor(wa) {
-  const right = wa.x + wa.width - Math.min(RIGHT_MARGIN, Math.max(0, (wa.width - MINI_W) / 2));
-  return { cx: right - MINI_W / 2, y: wa.y + TOP_GAP, side: 'center' };
+  const y = Math.max(wa.y, wa.y + wa.height - (MINI_H + BOTTOM_GAP));
+  return { cx: Math.round(wa.x + wa.width / 2), y: Math.round(y), side: 'center' };
 }
 
 function miniWidth(count) {
@@ -157,7 +162,9 @@ function boundsFor(anchor, wa, width, height) {
   else if (align === 'left') x = anchor.cx - MINI_W / 2;
   else x = anchor.cx - width / 2;
   x = clamp(Math.round(x), wa.x, wa.x + wa.width - width);
-  const y = clamp(Math.round(anchor.y), wa.y, wa.y + wa.height - height);
+  // 小标签在屏幕下半部分时，完整条和小标签下边对齐往上展开（不压到任务栏 / Dock 上）
+  const yRaw = anchor.y - wa.y > wa.height / 2 ? anchor.y + MINI_H - height : anchor.y;
+  const y = clamp(Math.round(yRaw), wa.y, wa.y + wa.height - height);
   return { x, y, width, height };
 }
 
@@ -180,7 +187,9 @@ function anchorFromBounds(b, wa, expanded) {
     else cx = b.x + b.width / 2;
   }
   cx = clamp(cx, wa.x + Math.min(MINI_W / 2, wa.width / 2), wa.x + wa.width - Math.min(MINI_W / 2, wa.width / 2));
-  const y = clamp(b.y, wa.y, Math.max(wa.y, wa.y + wa.height - MINI_H));
+  // 完整条在屏幕下半部分拖动：小标签和它下边对齐（与 boundsFor 相反）
+  const yRaw = expanded && b.y - wa.y > wa.height / 2 ? b.y + b.height - MINI_H : b.y;
+  const y = clamp(yRaw, wa.y, Math.max(wa.y, wa.y + wa.height - MINI_H));
   return { cx: Math.round(cx), y: Math.round(y), side };
 }
 
@@ -191,9 +200,13 @@ function sameAnchor(a, b) {
   return !!a && !!b && Math.round(a.cx) === Math.round(b.cx) && Math.round(a.y) === Math.round(b.y) && a.side === b.side;
 }
 
+/** 位置版本：改默认位置 / 锚点算法时 +1。默认位置从顶部改到底部后是 2，老版本的存档（含旧默认位置）作废 */
+const SAVED_V = 2;
+
 /** 存到配置里的位置：锚点 + 当时所在显示器的范围（换了显示器 / 分辨率就作废） */
 function toSaved(anchor, displayBounds) {
   return {
+    v: SAVED_V,
     cx: Math.round(anchor.cx),
     y: Math.round(anchor.y),
     side: anchor.side,
@@ -204,10 +217,12 @@ function toSaved(anchor, displayBounds) {
 /** 校验配置文件里的 overlayPos，不合法返回 null */
 function sanitizeSaved(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  if (v.v !== SAVED_V) return null; // 旧版本存档（旧默认位置）作废，回到新默认位置
   if (!Number.isFinite(v.cx) || !Number.isFinite(v.y) || !['left', 'right', 'center'].includes(v.side)) return null;
   if (!isRect(v.display)) return null;
   const d = v.display;
   return {
+    v: SAVED_V,
     cx: Math.round(v.cx),
     y: Math.round(v.y),
     side: v.side,
@@ -273,8 +288,8 @@ function menuGate(now = Date.now) {
 
 module.exports = {
   MINI_W, MINI_W_MULTI, MINI_H, FULL_W, FULL_MIN_W, FULL_MAX_W, FULL_H, TOP_GAP,
-  INTRO_MS, HOVER_MS, LEAVE_MS, SNAP_PX, MINI_OPACITY, RIGHT_MARGIN,
-  rectContains, initialState, onReady, onNewSession, hide, show, applySetting, tick, view,
+  INTRO_MS, LEAVE_MS, SNAP_PX, MINI_OPACITY, BOTTOM_GAP,
+  rectContains, initialState, onReady, onNewSession, expand, hide, show, applySetting, tick, view,
   defaultAnchor, miniWidth, fullWidth, expandAlign, boundsFor, anchorFromBounds, sameAnchor, toSaved, sanitizeSaved, restoreAnchor,
   contextMenuItems, onSystemContextMenu, menuGate, OPEN_MENU_JS, MENU_DEDUP_MS,
 };

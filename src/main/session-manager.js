@@ -1386,6 +1386,11 @@ class SessionManager extends EventEmitter {
     this.overlay.hide();
   }
 
+  /** 点小标签：展开成完整条 */
+  overlayExpand() {
+    this.overlay.expand();
+  }
+
   /** 托盘 / 菜单栏「显示提示条」 */
   overlayShow() {
     this.overlay.show();

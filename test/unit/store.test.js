@@ -161,7 +161,7 @@ test('悬浮条设置：默认显示、没有记住的位置；读回时校验�
   const s = new Store(dir, quiet);
   assert.equal(s.get('overlayShow'), true);
   assert.equal(s.get('overlayPos'), null);
-  const pos = { cx: 30, y: 300, side: 'left', display: { x: 0, y: 0, width: 1440, height: 900 } };
+  const pos = { v: 2, cx: 30, y: 300, side: 'left', display: { x: 0, y: 0, width: 1440, height: 900 } };
   s.set({ overlayShow: false, overlayPos: pos });
   const s2 = new Store(dir, quiet);
   assert.equal(s2.get('overlayShow'), false);
@@ -170,6 +170,8 @@ test('悬浮条设置：默认显示、没有记住的位置；读回时校验�
   const raw = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
   raw.overlayShow = 'no';
   raw.overlayPos = { cx: 'x', y: 1, side: 'left', display: pos.display };
+  // 旧版本存档（v1，旧默认位置）也作废
+  raw.overlayPos2 = raw.overlayPos;
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(raw));
   const s3 = new Store(dir, quiet);
   assert.equal(s3.get('overlayShow'), true);

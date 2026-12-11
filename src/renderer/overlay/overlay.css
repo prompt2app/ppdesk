@@ -1,5 +1,5 @@
 /* PP远程 — 被控端顶部悬浮条（透明无边框窗口，可拖动）
- * 平时窗口缩成约 96×22 的小标签（.mini，半透明、点击穿透），鼠标停留约 0.6 秒主进程把窗口放大成完整条（.bar），
+ * 平时窗口缩成约 96×22 的小标签（.mini，半透明，默认在屏幕底部正中），点一下主进程把窗口放大成完整条（.bar），
  * 两种形态按窗口宽度切换（见文末 @media），不靠透明遮挡，窗口外的区域不拦截鼠标。 */
 * { box-sizing: border-box; }
 html, body {
@@ -127,6 +127,7 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
 .mini-count:empty { display: none; }
 .mini-timer { color: #e5e5ea; font: 11px "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 .mini.hidden { visibility: hidden; }
+.mini { cursor: pointer; }
 
 /* 窗口缩成小标签时：只显示 .mini；完整条移出文档流、隐藏（仍可量出完整宽度） */
 @media (max-width: 220px) {
