@@ -54,6 +54,22 @@ function buildTurnUrls(env) {
 }
 
 /**
+ * 多台中转（TURN_POOL）："主机[:名额],主机[:名额]"，例如 "p2app.cn:4,desk.prompt2app.dev"。
+ * 每次连接只给两端一台中转（Rust 版控制端同时拿到多台中转时会断开）：按顺序挑第一台还有名额的，
+ * 名额 = 同时走这台中转的会话数，不写或 0 = 不限。每台都用 TURN_PORT / TURNS_PORT，coturn 共用 TURN_SECRET。
+ * 返回 [{ host, slots, urls, stun }]，没设返回 []。
+ */
+function buildTurnPool(env) {
+  return (env.TURN_POOL || '').split(',').map((x) => x.trim()).filter(Boolean).map((item) => {
+    const m = /^([^:\s]+)(?::(\d+))?$/.exec(item);
+    if (!m) throw new Error(`TURN_POOL 格式不对：${item}（应为 主机 或 主机:名额）`);
+    const urls = buildTurnUrls({ ...env, TURN_URL: '', TURN_HOST: m[1] });
+    const stun = [...new Set(urls.map(stunFromTurn).filter(Boolean))];
+    return { host: m[1], slots: m[2] ? Number(m[2]) : 0, urls, stun };
+  });
+}
+
+/**
  * 根据环境变量计算 ICE 配置：
  * - ICE_SERVERS：JSON 数组，默认空；解析失败或格式不对时回落默认值并打印警告
  * - TURN_URL 或 TURN_HOST：配置了 TURN 时自动追加同主机同端口的 stun: 地址和 turn:/turns: 地址
@@ -74,6 +90,15 @@ function buildIceConfig(env = process.env, log = console) {
     } catch (err) {
       log.warn('[config] ICE_SERVERS 不是合法 JSON，使用默认值：' + err.message);
     }
+  }
+  const pool = buildTurnPool(env);
+  if (pool.length) {
+    const secret = (env.TURN_SECRET || '').trim();
+    if (!secret) throw new Error('TURN_POOL 需要 TURN_SECRET');
+    const ttl = Math.max(MIN_TURN_TTL, intEnv(env.TURN_TTL, DEFAULT_TURN_TTL) || DEFAULT_TURN_TTL);
+    // 注册时（还不知道要不要中转）先给最后一台（兜底那台），连接开始时再按名额推送这次用哪台
+    const last = pool[pool.length - 1];
+    return { iceServers: list, turn: { urls: last.urls, stun: last.stun, secret, ttl, pool } };
   }
   const turnUrls = buildTurnUrls(env);
   if (!turnUrls.length) {
@@ -123,10 +148,13 @@ function turnCredential(secret, deviceId, ttlSec, nowMs = Date.now()) {
  * 给某台设备生成要下发的 iceServers。
  * 返回 { iceServers, iceTtl }：iceTtl 为临时凭证剩余秒数（静态配置时为 undefined）。
  */
-function iceServersFor(iceServers, turn, deviceId, nowMs = Date.now()) {
+function iceServersFor(iceServers, turn, deviceId, nowMs = Date.now(), entry = null) {
   if (!turn || !turn.secret) return { iceServers, iceTtl: undefined };
   const { username, credential } = turnCredential(turn.secret, deviceId, turn.ttl, nowMs);
-  return { iceServers: iceServers.concat([{ urls: turn.urls, username, credential }]), iceTtl: turn.ttl };
+  const e = entry || turn;
+  const one = (a) => (a.length === 1 ? a[0] : a);
+  const stun = e.stun && e.stun.length ? [{ urls: one(e.stun) }] : [];
+  return { iceServers: iceServers.concat(stun, [{ urls: e.urls, username, credential }]), iceTtl: turn.ttl };
 }
 
 function loadConfig(env = process.env, log = console) {
@@ -153,6 +181,7 @@ module.exports = {
   DEFAULT_TURN_TTL,
   buildIceServers,
   buildIceConfig,
+  buildTurnPool,
   turnCredential,
   iceServersFor,
   stunFromTurn,

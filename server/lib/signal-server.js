@@ -127,6 +127,7 @@ function createSignalServer(opts = {}) {
       connections: allClients.size,
       sessions: sessions.size,
       relaySessions: relaySessionCount(),
+      ...(turn && turn.pool && turn.pool.length > 1 ? { relayByServer: Object.fromEntries(turn.pool.map((e, i) => [e.host, relayCountsByServer()[i]])) } : {}),
       devices: store.size,
       uptime: Math.round((Date.now() - startedAt) / 1000),
     };
@@ -290,8 +291,8 @@ function createSignalServer(opts = {}) {
   }
 
   /** 该设备要下发的 { iceServers, iceTtl? }（TURN_SECRET 方式每次都签发新的临时凭证） */
-  function iceFor(deviceId) {
-    const r = iceServersFor(iceServers, turn, deviceId, clock());
+  function iceFor(deviceId, entry = null) {
+    const r = iceServersFor(iceServers, turn, deviceId, clock(), entry);
     return r.iceTtl ? { iceServers: r.iceServers, iceTtl: r.iceTtl } : { iceServers: r.iceServers };
   }
 
@@ -330,8 +331,16 @@ function createSignalServer(opts = {}) {
     // 直连不经过服务器转发画面，不受这个上限影响
     const relayFull = limits.maxRelaySessions > 0 && relaySessionCount() >= limits.maxRelaySessions;
     if (relayFull) log.warn(`[connect] 中转会话已满（${relaySessionCount()}/${limits.maxRelaySessions}），${connId} 只能直连`);
-    addSession({ connId, a: client.deviceId, b: targetId, createdAt: Date.now() });
+    const s = { connId, a: client.deviceId, b: targetId, createdAt: Date.now() };
+    addSession(s);
     if (relayFull) send(client, { type: 'relay-full', connId });
+    else if (turn && turn.pool && turn.pool.length > 1) {
+      // 多台中转：这次连接用哪台（第一台还有名额的），在 incoming 之前推给两端，客户端建连接时就用它
+      s.relayIdx = pickRelay();
+      const entry = turn.pool[s.relayIdx];
+      send(client, { type: 'ice-servers', ...iceFor(client.deviceId, entry) });
+      send(target, { type: 'ice-servers', ...iceFor(targetId, entry) });
+    }
     send(target, {
       type: 'incoming',
       ...(relayFull ? { relayFull: true } : {}),
@@ -374,6 +383,20 @@ function createSignalServer(opts = {}) {
     let n = 0;
     for (const s of sessions.values()) if (s.relay) n++;
     return n;
+  }
+
+  /** 每台中转正在中转的会话数（TURN_POOL 多台时按连接开始时分配的那台算） */
+  function relayCountsByServer() {
+    const n = turn && turn.pool ? turn.pool.map(() => 0) : [];
+    for (const s of sessions.values()) if (s.relay && s.relayIdx !== undefined) n[s.relayIdx]++;
+    return n;
+  }
+
+  /** 按顺序挑第一台还有名额的中转；都满了用最后一台 */
+  function pickRelay() {
+    const n = relayCountsByServer();
+    const i = turn.pool.findIndex((e, k) => !e.slots || n[k] < e.slots);
+    return i < 0 ? turn.pool.length - 1 : i;
   }
 
   /** 会话任一端报告当前是否走中转（选中的候选对含 relay） */

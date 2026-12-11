@@ -15,6 +15,8 @@ services:
       DATA_FILE: /data/devices.json
       TRUST_PROXY: "1"           # 在 caddy 后面，按 X-Forwarded-For 取真实 IP 限流
       TURN_HOST: ${DOMAIN:?请在 .env 里设置 DOMAIN}
+      TURN_URL: ${TURN_URL:-}         # 多台中转：逗号分隔的 turn:/turns: 地址，填了就不用 TURN_HOST 自动生成
+      TURN_POOL: ${TURN_POOL:-}       # 多台中转按名额分配，例 p2app.cn:4,desk.prompt2app.dev（见 .env.example）
       TURN_PORT: ${TURN_PORT:-3478}
       TURNS_PORT: ${TURNS_PORT:-5349}
       TURN_SECRET: ${TURN_SECRET:?请在 .env 里设置 TURN_SECRET（openssl rand -hex 32）}

@@ -32,6 +32,7 @@ npm test             # node --test，测试在 8877 端口起真实服务器（�
 | `TURN_HOST` | 空 | TURN 域名，自动生成 `stun:H:3478`、`turn:H:3478?transport=udp`、`turn:H:3478?transport=tcp`、`turns:H:443?transport=tcp` |
 | `TURN_PORT` / `TURNS_PORT` | `3478` / `443` | 自动生成地址的端口；`TURNS_PORT=0` 不生成 `turns:` |
 | `TURN_URL` | 空 | 直接指定 TURN 地址（逗号分隔，优先于 TURN_HOST）；自动补同主机同端口的 `stun:` |
+| `TURN_POOL` | 空 | 多台中转：`主机[:名额],主机[:名额]`，每次连接按顺序给两端第一台还有名额的（名额 = 同时中转的连接数，不写 = 不限），优先于 TURN_URL / TURN_HOST |
 | `TURN_SECRET` / `TURN_TTL` | 空 / `86400` | coturn `use-auth-secret` 方式：注册时为每台设备签发临时凭证（`username=过期时间戳:deviceId`，`credential=base64(HMAC-SHA1(secret, username))`），`registered` 带 `iceTtl`；客户端可发 `ice-refresh` 续期（每分钟 1 次） |
 | `TURN_USER` / `TURN_PASS` | 空 | 静态凭证（兼容旧配置；设了 TURN_SECRET 时忽略） |
 | `TRUST_PROXY` | 空 | 设为 `1` 时，若直连方是回环/内网地址（反代），用 `X-Forwarded-For` 最后一个地址作客户端 IP |
