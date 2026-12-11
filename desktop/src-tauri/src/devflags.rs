@@ -33,6 +33,11 @@ pub fn fake_safe_storage() -> bool {
     flag("PPDESK_FAKE_SAFESTORAGE")
 }
 
+/// PPDESK_RELAY_ONLY=1：原生控制端只走 TURN 中转（本机没有「本地网络」权限、局域网直连发不出包时测试用）
+pub fn relay_only() -> bool {
+    flag("PPDESK_RELAY_ONLY")
+}
+
 pub fn fake_input() -> bool {
     flag("PPDESK_FAKE_INPUT")
 }

@@ -146,7 +146,7 @@ async fn start_session(app: &AppHandle, core: &Core, label: &str, conn_id: &str,
     ppdesk_viewer::native_capable()?;
     let presenter = presenter_for(app, label).await?;
     let env = Arc::new(Env { app: app.clone(), core: core.clone(), label: label.to_string(), conn_id: conn_id.to_string() });
-    let cfg = ViewerConfig { conn_id: conn_id.to_string(), ice_servers, offer_sdp: sdp };
+    let cfg = ViewerConfig { conn_id: conn_id.to_string(), ice_servers, offer_sdp: sdp, relay_only: crate::devflags::relay_only() };
     ViewerSession::start(cfg, env, presenter).await
 }
 

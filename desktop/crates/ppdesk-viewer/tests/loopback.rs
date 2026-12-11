@@ -103,7 +103,7 @@ async fn connect(loss: f64) -> Pair {
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Value>();
     *env.to_host.lock().unwrap() = Some(vtx);
     let viewer = ViewerSession::start(
-        ViewerConfig { conn_id: "loop".into(), ice_servers: json!([]), offer_sdp: offer },
+        ViewerConfig { conn_id: "loop".into(), ice_servers: json!([]), offer_sdp: offer, relay_only: false },
         env.clone(),
         Box::new(NullPresenter),
     )

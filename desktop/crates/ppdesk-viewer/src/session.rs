@@ -39,6 +39,8 @@ pub struct ViewerConfig {
     pub conn_id: String,
     pub ice_servers: Value,
     pub offer_sdp: String,
+    /// 只用 TURN 中转候选（测试开关 PPDESK_RELAY_ONLY，正式包恒为 false）
+    pub relay_only: bool,
 }
 
 pub trait ViewerEnv: Send + Sync + 'static {
@@ -257,7 +259,12 @@ impl ViewerSession {
         let reg = configure_twcc_receiver_only(reg, &mut me).map_err(|e| format!("注册 TWCC 失败：{e}"))?;
         let reg = configure_rtcp_reports(reg);
         let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
-        let rcfg = RTCConfigurationBuilder::new().with_ice_servers(ppdesk_rtc::ice_servers(&cfg.ice_servers)).build();
+        let mut rb = RTCConfigurationBuilder::new().with_ice_servers(ppdesk_rtc::ice_servers(&cfg.ice_servers));
+        if cfg.relay_only {
+            log::info!("[viewer] 测试开关：只走 TURN 中转");
+            rb = rb.with_ice_transport_policy(webrtc::peer_connection::RTCIceTransportPolicy::Relay);
+        }
+        let rcfg = rb.build();
         let se = SettingEngineBuilder::new().with_sctp_max_message_size(SctpMaxMessageSize::Bounded(ppdesk_rtc::MAX_MESSAGE_SIZE)).build();
         let pc = PeerConnectionBuilder::new()
             .with_configuration(rcfg)

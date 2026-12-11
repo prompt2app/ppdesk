@@ -95,7 +95,7 @@ async function main() {
   fs.mkdirSync(E2E, { recursive: true });
   fs.mkdirSync(path.join(DATA, 'ud'), { recursive: true });
   fs.writeFileSync(path.join(DATA, 'ud', 'config.json'), JSON.stringify({ allowRemote: false }));
-  const env = { ...process.env, PPDESK_SERVER: SERVER, PPDESK_USER_DATA: path.join(DATA, 'ud'), PPDESK_E2E_DIR: E2E, PPDESK_LOG_STDERR: '1' };
+  const env = { ...process.env, PPDESK_SERVER: SERVER, PPDESK_USER_DATA: path.join(DATA, 'ud'), PPDESK_E2E_DIR: E2E, PPDESK_LOG_STDERR: '1', ...(args.relay ? { PPDESK_RELAY_ONLY: '1' } : {}) };
   proc = spawn(EXE, ['--hidden'], { env, stdio: ['ignore', 'ignore', fs.openSync(path.join(DATA, 'ctl.log'), 'w')] });
   await waitFor(() => { if (proc.exitCode !== null) throw new Error('控制端进程已退出'); try { const s = JSON.parse(fs.readFileSync(path.join(E2E, 'state.json'), 'utf8')); return s.online && s.deviceId; } catch (_) { return null; } }, '控制端上线', 30000);
   log('控制端已上线，连接', TARGET.id);
