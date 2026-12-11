@@ -33,6 +33,17 @@ test('clientIp：只信任来自私网代理的 X-Forwarded-For，且取最后�
   assert.equal(clientIp(req('127.0.0.1', { 'x-real-ip': '5.5.5.5' }), true), '5.5.5.5');
 });
 
+test('clientIp：国内入口带对共享密钥时取 X-P2A-Real-IP', () => {
+  const req = (remote, headers) => ({ socket: { remoteAddress: remote }, headers: headers || {} });
+  const K = 'k'.repeat(32);
+  const h = (key, ip) => ({ 'x-forwarded-for': '124.156.182.38', 'x-p2a-relay-key': key, 'x-p2a-real-ip': ip });
+  assert.equal(clientIp(req('127.0.0.1', h(K, '1.2.3.4')), true, K), '1.2.3.4');
+  assert.equal(clientIp(req('127.0.0.1', h('x'.repeat(32), '1.2.3.4')), true, K), '124.156.182.38', '密钥不对回落到 XFF');
+  assert.equal(clientIp(req('127.0.0.1', h(K, 'not-an-ip')), true, K), '124.156.182.38', '不是合法 IP');
+  assert.equal(clientIp(req('127.0.0.1', h(K, '1.2.3.4')), true, ''), '124.156.182.38', '没配 RELAY_KEY 不认');
+  assert.equal(clientIp(req('8.8.8.8', h(K, '1.2.3.4')), true, K), '8.8.8.8', '不是经本机反代来的不认');
+});
+
 test('每 IP 每小时新设备 ID 有上限；带正确 id/key 的老设备不受影响', async () => {
   await withServer({ newIdPerIpPerHour: 2 }, async (srv, mk) => {
     const a = await mk();

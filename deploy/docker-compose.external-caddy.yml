@@ -22,6 +22,7 @@ services:
       TURN_HOST: ${DOMAIN:?请在 .env 里设置 DOMAIN}
       TURN_URL: ${TURN_URL:-}         # 多台中转：逗号分隔的 turn:/turns: 地址，填了就不用 TURN_HOST 自动生成
       TURN_POOL: ${TURN_POOL:-}       # 多台中转按名额分配，例 p2app.cn:4,desk.prompt2app.dev（见 .env.example）
+      RELAY_KEY: ${RELAY_KEY:-}       # 国内入口（北京→香港→这里）转发真实 IP 用的共享密钥，香港 Caddy 加 X-P2A-Relay-Key 头
       TURN_PORT: ${TURN_PORT:-3478}
       TURNS_PORT: ${TURNS_PORT:-5349}
       TURN_SECRET: ${TURN_SECRET:?请在 .env 里设置 TURN_SECRET（openssl rand -hex 32）}

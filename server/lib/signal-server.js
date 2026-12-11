@@ -1,6 +1,8 @@
 'use strict';
 
 const http = require('node:http');
+const crypto = require('node:crypto');
+const net = require('node:net');
 const { WebSocketServer, WebSocket } = require('ws');
 const { DeviceStore } = require('./device-store');
 const { SlidingWindowLimiter } = require('./rate-limit');
@@ -39,9 +41,13 @@ function isPrivateAddr(addr) {
  * 取客户端真实 IP。只有直连方是回环/私网地址（即我们自己的反向代理）时才读 X-Forwarded-For，
  * 并取最后一个地址（最近一跳代理追加的那个）；第一个值是客户端自己填的，可以伪造。
  */
-function clientIp(req, trustProxy) {
+function clientIp(req, trustProxy, relayKey = '') {
   const remote = (req.socket && req.socket.remoteAddress) || 'unknown';
   if (!trustProxy || !isPrivateAddr(remote)) return remote;
+  // 国内入口（ppdesk.prompt2app.cn：北京 Nginx → 香港 → 这里）：XFF 最后一跳是香港中转机，
+  // 用户真实 IP 在 X-P2A-Real-IP，凭香港加的共享密钥 X-P2A-Relay-Key（环境变量 RELAY_KEY）才相信
+  const relayed = relayKey ? relayRealIp(req, relayKey) : null;
+  if (relayed) return relayed;
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
     const parts = xff.split(',').map((x) => x.trim()).filter(Boolean);
@@ -52,6 +58,17 @@ function clientIp(req, trustProxy) {
   return remote;
 }
 
+/** 国内入口转发来的真实 IP：密钥对上、且是合法 IP 才返回 */
+function relayRealIp(req, relayKey) {
+  const key = req.headers['x-p2a-relay-key'];
+  if (typeof key !== 'string' || !key) return null;
+  const a = Buffer.from(key);
+  const b = Buffer.from(relayKey);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  const ip = String(req.headers['x-p2a-real-ip'] || '').trim();
+  return net.isIP(ip) ? ip : null;
+}
+
 function cleanStr(v, max, def = '') {
   if (typeof v !== 'string') return def;
   const s = v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
@@ -60,7 +77,7 @@ function cleanStr(v, max, def = '') {
 
 /**
  * 创建信令服务器。
- * opts: { port, host, dataFile, iceServers, turn, trustProxy, pingIntervalMs, pingTimeoutMs, log }
+ * opts: { port, host, dataFile, iceServers, turn, trustProxy, relayKey, pingIntervalMs, pingTimeoutMs, log }
  *   turn: null | { urls, secret, ttl } —— 设置后注册时按设备签发 TURN 临时凭证（coturn use-auth-secret）
  * 返回 { start(): Promise<{port}>, close(): Promise<void>, stats(), httpServer, wss }
  */
@@ -72,6 +89,7 @@ function createSignalServer(opts = {}) {
   const pingIntervalMs = opts.pingIntervalMs || 30000;
   const pingTimeoutMs = opts.pingTimeoutMs || 60000;
   const trustProxy = !!opts.trustProxy;
+  const relayKey = typeof opts.relayKey === 'string' ? opts.relayKey : '';
   const limits = {
     newIdPerIpPerHour: opts.newIdPerIpPerHour ?? NEW_ID_PER_IP_PER_HOUR,
     maxConnPerIp: opts.maxConnPerIp ?? MAX_CONN_PER_IP,
@@ -466,7 +484,7 @@ function createSignalServer(opts = {}) {
 
   // ---------- 连接 ----------
   wss.on('connection', (ws, req) => {
-    const ip = clientIp(req, trustProxy);
+    const ip = clientIp(req, trustProxy, relayKey);
     const ipCount = connPerIp.get(ip) || 0;
     if (allClients.size >= limits.maxConnections || ipCount >= limits.maxConnPerIp) {
       try { ws.close(1013, 'too many connections'); } catch { ws.terminate(); }

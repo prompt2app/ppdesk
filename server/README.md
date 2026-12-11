@@ -36,6 +36,7 @@ npm test             # node --test，测试在 8877 端口起真实服务器（�
 | `TURN_SECRET` / `TURN_TTL` | 空 / `86400` | coturn `use-auth-secret` 方式：注册时为每台设备签发临时凭证（`username=过期时间戳:deviceId`，`credential=base64(HMAC-SHA1(secret, username))`），`registered` 带 `iceTtl`；客户端可发 `ice-refresh` 续期（每分钟 1 次） |
 | `TURN_USER` / `TURN_PASS` | 空 | 静态凭证（兼容旧配置；设了 TURN_SECRET 时忽略） |
 | `TRUST_PROXY` | 空 | 设为 `1` 时，若直连方是回环/内网地址（反代），用 `X-Forwarded-For` 最后一个地址作客户端 IP |
+| `RELAY_KEY` | 空 | 多一层中转（如国内入口 北京 → 香港 → 本机）时用：请求带 `X-P2A-Relay-Key: 这个值` 才把 `X-P2A-Real-IP` 当客户端 IP（需同时开 `TRUST_PROXY`） |
 
 ## 规则摘要
 

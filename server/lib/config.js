@@ -166,6 +166,7 @@ function loadConfig(env = process.env, log = console) {
     iceServers: ice.iceServers,
     turn: ice.turn,
     trustProxy: env.TRUST_PROXY === '1',
+    relayKey: (env.RELAY_KEY || '').trim(),
     newIdPerIpPerHour: intEnv(env.NEW_ID_PER_IP_PER_HOUR, 20),
     maxConnPerIp: intEnv(env.MAX_CONN_PER_IP, 200),
     maxConnections: intEnv(env.MAX_CONNECTIONS, 20000),
