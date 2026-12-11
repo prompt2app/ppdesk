@@ -4,6 +4,7 @@
 
 mod autostart;
 mod brand;
+mod clip_media;
 mod commands;
 mod devflags;
 mod e2e;

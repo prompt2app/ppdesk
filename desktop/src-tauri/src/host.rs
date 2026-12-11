@@ -32,6 +32,18 @@ impl HostEnv for Env {
         crate::commands::write_clipboard(text);
     }
 
+    fn clip_probe(&self) -> (u64, ppdesk_host::clip::ClipKind) {
+        crate::clip_media::probe()
+    }
+
+    fn read_clip_media(&self, kind: ppdesk_host::clip::ClipKind) -> Result<ppdesk_host::clip::ClipMedia, String> {
+        crate::clip_media::read_media(kind)
+    }
+
+    fn write_clip_media(&self, m: ppdesk_host::clip::ClipMedia) -> Result<u64, String> {
+        crate::clip_media::write_media(m)
+    }
+
     fn download_dir(&self) -> std::path::PathBuf {
         crate::devflags::download_dir()
             .or_else(dirs::download_dir)

@@ -295,6 +295,14 @@ struct Cur {
 pub struct FileRx {
     writer: mpsc::Sender<WriteOp>,
     dir: PathBuf,
+    /// 剪贴板同步文件的暂存根目录（`<用户数据>/clip-staging`）
+    clip_root: PathBuf,
+    /// 最近一批剪贴板同步的 bid（换批时清理旧批次）
+    clip_bid: Option<String>,
+    /// 正在接收的剪贴板文件：文件 id → 元信息
+    clip_ids: HashMap<String, crate::clip::Meta>,
+    /// 剪贴板同步文件的结果（会话里取走，攒齐一批后放进剪贴板）
+    pub clip_done: Vec<(crate::clip::Meta, Result<PathBuf, String>)>,
     cur: Option<Cur>,
     /// 已交给 FileRx、还没落盘的字节（攒批中 + 写盘线程队列里）
     inflight: usize,
@@ -308,7 +316,27 @@ pub struct FileRx {
 
 impl FileRx {
     pub fn new(writer: mpsc::Sender<WriteOp>, dir: PathBuf) -> FileRx {
-        FileRx { writer, dir, cur: None, inflight: 0, queued: Arc::default(), paused: false, peak: 0, out: vec![] }
+        let clip_root = dir.join(crate::clip::STAGING_DIR);
+        FileRx {
+            writer,
+            dir,
+            clip_root,
+            clip_bid: None,
+            clip_ids: HashMap::new(),
+            clip_done: vec![],
+            cur: None,
+            inflight: 0,
+            queued: Arc::default(),
+            paused: false,
+            peak: 0,
+            out: vec![],
+        }
+    }
+
+    /// 剪贴板同步文件的暂存根目录（默认 `<下载>/clip-staging`；会话里改成用户数据目录下的）
+    pub fn with_clip_root(mut self, root: PathBuf) -> FileRx {
+        self.clip_root = root;
+        self
     }
 
     /// 收包任务用的计数器：收到 file 通道二进制消息时加上长度，会话处理时减掉
@@ -357,12 +385,27 @@ impl FileRx {
                     self.abort();
                 }
                 let size = size.floor() as u64;
-                log::info!("[host] 开始接收文件 {name} {size} 字节");
+                // 剪贴板同步的文件带 clip 字段：字段不合法就拒收，绝不能当普通文件存进「下载」
+                let clip_raw = msg.get("clip");
+                let clip = clip_raw.and_then(crate::clip::parse_meta);
+                let bad_clip = clip_raw.is_some() && clip.is_none();
+                log::info!("[host] 开始接收文件 {name} {size} 字节{}", if clip.is_some() { "（剪贴板）" } else { "" });
                 let mut cur = Cur { id: id.into(), name: name.into(), size, received: 0, failed: None, batch: vec![] };
-                if size > MAX_FILE_SIZE {
+                if size > MAX_FILE_SIZE || bad_clip {
                     cur.failed = Some(ERR_CREATE.into());
                 } else {
-                    self.send(WriteOp::Start { id: id.into(), name: name.into(), dir: self.dir.clone() });
+                    let dir = match &clip {
+                        Some(m) => {
+                            if self.clip_bid.as_deref() != Some(m.bid.as_str()) {
+                                crate::clip::clean_stale(&self.clip_root, &m.bid);
+                                self.clip_bid = Some(m.bid.clone());
+                            }
+                            self.clip_ids.insert(id.into(), m.clone());
+                            crate::clip::stage_dir(&self.clip_root, &m.bid)
+                        }
+                        None => self.dir.clone(),
+                    };
+                    self.send(WriteOp::Start { id: id.into(), name: name.into(), dir });
                 }
                 self.cur = Some(cur);
             }
@@ -378,6 +421,9 @@ impl FileRx {
                     Some(e) => {
                         self.send(WriteOp::Abort { id: c.id.clone() });
                         log::info!("[host] 文件接收失败 {} {e}", c.name);
+                        if let Some(m) = self.clip_ids.remove(&c.id) {
+                            self.clip_done.push((m, Err(e.clone())));
+                        }
                         self.out.push(json!({"t": "file-done", "id": c.id, "path": "", "error": e}));
                     }
                     // 写盘线程按顺序处理，End 的结果里带着创建 / 写入失败
@@ -432,10 +478,15 @@ impl FileRx {
                 self.inflight = self.inflight.saturating_sub(n);
                 self.check_pressure();
             }
-            WriteResult::Done { id, result } => match result {
-                Ok(path) => self.out.push(json!({"t": "file-done", "id": id, "path": path})),
-                Err(e) => self.out.push(json!({"t": "file-done", "id": id, "path": "", "error": e})),
-            },
+            WriteResult::Done { id, result } => {
+                if let Some(m) = self.clip_ids.remove(&id) {
+                    self.clip_done.push((m, result.clone().map(PathBuf::from)));
+                }
+                match result {
+                    Ok(path) => self.out.push(json!({"t": "file-done", "id": id, "path": path})),
+                    Err(e) => self.out.push(json!({"t": "file-done", "id": id, "path": "", "error": e})),
+                }
+            }
         }
     }
 
@@ -443,6 +494,10 @@ impl FileRx {
     pub fn abort(&mut self) {
         let Some(c) = self.cur.take() else { return };
         log::info!("[host] {ERR_ABORTED} {}", c.name);
+        if let Some(m) = self.clip_ids.remove(&c.id) {
+            // 剪贴板的一批因此不完整：告诉会话（不然会一直等下去）
+            self.clip_done.push((m, Err(ERR_ABORTED.into())));
+        }
         self.inflight = self.inflight.saturating_sub(c.batch.len());
         self.check_pressure();
         self.send(WriteOp::Abort { id: c.id });
@@ -515,6 +570,44 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// 剪贴板同步的文件（带 clip）存到暂存目录、不进普通目录；换批时删掉旧批次；字段不合法的拒收
+    #[test]
+    fn clip_files_go_to_staging() {
+        let d = tmpdir("clip");
+        let root = d.join("staging");
+        let dl = d.join("downloads");
+        let results: Arc<Mutex<Vec<WriteResult>>> = Arc::default();
+        let r2 = results.clone();
+        let w = spawn_writer("c".into(), false, move |r| r2.lock().unwrap().push(r));
+        let mut rx = FileRx::new(w, dl.clone()).with_clip_root(root.clone());
+        let clip = |bid: &str, index: usize| json!({"bid": bid, "kind": "files", "index": index, "count": 2});
+
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        rx.on_text(&json!({"t":"file-start","id":"c1","name":"a.txt","size":3,"clip":clip("new1", 0)}));
+        rx.on_binary(b"abc");
+        rx.on_text(&json!({"t":"file-end","id":"c1"}));
+        rx.on_text(&json!({"t":"file-start","id":"c2","name":"b.txt","size":2,"clip":clip("new1", 1)}));
+        rx.on_binary(b"xy");
+        rx.on_text(&json!({"t":"file-end","id":"c2"}));
+        // 字段不合法（序号越界）：拒收，不能存到下载目录
+        rx.on_text(&json!({"t":"file-start","id":"c3","name":"c.txt","size":1,"clip":{"bid":"new1","kind":"files","index":5,"count":2}}));
+        rx.on_binary(b"z");
+        rx.on_text(&json!({"t":"file-end","id":"c3"}));
+        run(&mut rx, &results, 3);
+
+        assert_eq!(std::fs::read(root.join("new1").join("a.txt")).unwrap(), b"abc");
+        assert_eq!(std::fs::read(root.join("new1").join("b.txt")).unwrap(), b"xy");
+        assert!(!root.join("old").exists(), "换批时删掉旧批次");
+        assert!(!dl.exists() || std::fs::read_dir(&dl).unwrap().next().is_none(), "剪贴板文件不进下载目录");
+        // 拒收的那个没有可用的批次信息，只回报 file-done 失败，不进 clip_done
+        let done = std::mem::take(&mut rx.clip_done);
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0].0.index, 0);
+        assert_eq!(done[0].1.as_ref().unwrap(), &root.join("new1").join("a.txt"));
+        assert_eq!(done[1].1.as_ref().unwrap(), &root.join("new1").join("b.txt"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
