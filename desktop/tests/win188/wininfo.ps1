@@ -17,6 +17,36 @@ public static class W {
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
 }
 '@
+if ($Action -eq 'ov') {
+  # 找被控端悬浮条窗口（小标签约 96×22，展开后约 500×42）：返回 rect 和可见性
+  [W]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
+  $pids = @((Get-Process PPDeskRS,ppdesk -EA SilentlyContinue).Id)
+  $o = @{ found = $false }
+  $cb = [W+EnumProc]{ param($h, $l)
+    $p = 0; [W]::GetWindowThreadProcessId($h, [ref]$p) | Out-Null
+    if ($pids -contains $p) { $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null
+      $c = New-Object Text.StringBuilder 256; [W]::GetClassName($h, $c, 256) | Out-Null
+      $t = New-Object Text.StringBuilder 256; [W]::GetWindowText($h, $t, 256) | Out-Null
+      $w = $r.R - $r.L; $h2 = $r.B - $r.T
+      if ($c.ToString() -eq 'Tauri Window' -and $t.ToString() -like 'PP*Rust' -and $w -lt 900 -and $h2 -lt 90 -and $w -gt 40) { $script:o = @{ found = $true; rect = @($r.L, $r.T, $r.R, $r.B); visible = -not [W]::IsIconic($h) } } }
+    return $true }
+  [W]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+  $o | ConvertTo-Json -Compress | Out-File C:\Users\Administrator\Downloads\wininfo.json -Encoding ascii
+  exit
+}
+if ($Action -eq 'shot') {
+  # 截整个桌面（含悬浮条、任务栏）到 Downloads\wininfo.png，远程看被控端真实画面用
+  Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+  $g = [Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+  $g.Dispose()
+  $bmp.Save('C:\Users\Administrator\Downloads\wininfo.png', [Drawing.Imaging.ImageFormat]::Png)
+  $bmp.Dispose()
+  Set-Content C:\Users\Administrator\Downloads\wininfo.json -Encoding ascii -Value '{"shot":true}'
+  exit
+}
 if ($Action -like 'clip-*') {
   # 剪贴板测试：clip-info 读当前剪贴板；clip-setimg 放一张 320x200 的图；clip-setfiles 放两个测试文件
   Add-Type -AssemblyName System.Windows.Forms, System.Drawing
