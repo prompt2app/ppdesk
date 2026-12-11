@@ -1243,6 +1243,11 @@
     var sum = R.summarizeIce(report);
     var key = R.selectedKey(sum);
     if (force || (key && key !== state.iceKey)) {
+      if (key && key !== state.relayKey) {
+        // 告诉服务器这次是否走中转（服务器只统计走中转的会话）
+        state.relayKey = key;
+        try { ED.sendSignal({ kind: 'relay', on: R.usesRelay(sum) }); } catch (e) { /* ignore */ }
+      }
       state.iceKey = key || state.iceKey;
       log('[ICE]', tag, since(), R.formatIceSummary(sum));
     }

@@ -471,3 +471,16 @@ test('ABR：已在下限、丢包高、RTT 没涨 → 判为随机丢包并回�
   assert.equal(r.action, 'hold');
   assert.ok(!r.state.random);
 });
+
+test('withoutTurn 去掉中转服务器只留 STUN；usesRelay 判断选中的候选对是否经过中转', () => {
+  const list = [
+    { urls: 'stun:a.example:3478' },
+    { urls: ['turn:a.example:3478?transport=udp', 'turns:a.example:5349'], username: 'u', credential: 'p' },
+    { urls: ['stun:b.example', 'turn:b.example'], username: 'u', credential: 'p' },
+  ];
+  const want = [{ urls: 'stun:a.example:3478' }, { urls: ['stun:b.example'] }];
+  assert.deepEqual(R.withoutTurn(list), want);
+  assert.equal(R.usesRelay({ selected: { local: { type: 'host' }, remote: { type: 'srflx' } } }), false);
+  assert.equal(R.usesRelay({ selected: { local: { type: 'host' }, remote: { type: 'relay' } } }), true);
+  assert.equal(R.usesRelay({ selected: null }), false);
+});

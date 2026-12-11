@@ -188,6 +188,7 @@
       insecure: ['连接存在安全风险，已中止', '对方的身份或加密指纹校验失败，可能有人在中间拦截或篡改连接。\n请确认网络和信令服务器可信后再试。'],
       'host-disabled': ['对方已关闭远程协助', '对方关闭了「允许他人远程协助」，本次远程控制已结束。'],
       'too-many-sessions': ['同时控制的设备过多', '请先断开一些正在进行的远程控制后再试。'],
+      'relay-full': ['免费服务器使用人数已满', '双方网络无法直接连通，需要经服务器中转，而官方免费服务器的中转名额已满，请稍后再试。\n也可以自己搭建服务器（免费开源，一条命令部署），搭好后在主界面「设置 → 信令服务器地址」里填入自己的地址。'],
       'server-full': ['免费服务器使用人数已满', '官方免费服务器同时使用的人数已达上限，请稍后再试。\n也可以自己搭建服务器（免费开源，一条命令部署），搭好后在主界面「设置 → 信令服务器地址」里填入自己的地址。'],
       busy: ['对方正忙', '对方同时被远程控制的会话已达上限，请稍后再试。'],
       'host-disconnected': ['对方已结束远程控制', '对方在悬浮条上点击了「断开」。'],
@@ -213,6 +214,8 @@
   function end(reason, opts) {
     opts = opts || {};
     if (st.phase === 'ended') return;
+    // 服务器中转已满、这次只试了直连：直连失败时说明是人数已满，而不是笼统的「无法建立点对点连接」
+    if (st.relayFull && /^ice-(failed|timeout)$/.test(String(reason))) reason = 'relay-full';
     var wasStreaming = st.phase === 'streaming';
     if (!opts.fromPeer) {
       // 本地判定的结束（ICE 失败、超时等）：告知对方，并让主进程结束会话（发 bye，释放双方名额）
@@ -229,7 +232,7 @@
     $('ended-icon').innerHTML = normalEnd ? ICONS.info : ICONS.error;
     $('ended-icon').classList.toggle('info', normalEnd);
     $('btn-reconnect').style.display = info.retry ? '' : 'none';
-    $('btn-selfhost').style.display = reason === 'server-full' && ED.openSelfHostGuide ? '' : 'none';
+    $('btn-selfhost').style.display = (reason === 'server-full' || reason === 'relay-full') && ED.openSelfHostGuide ? '' : 'none';
     updateTitle(wasStreaming ? '已断开' : info.title);
     if (st.fullscreen) setFullScreen(false);
   }
@@ -446,6 +449,8 @@
     var session = await st.sessionPromise;
     if (st.phase === 'ended') return;
     var iceServers = session && Array.isArray(session.iceServers) ? session.iceServers : [];
+    if (session && session.relayFull) st.relayFull = true;
+    if (st.relayFull) iceServers = R.withoutTurn(iceServers);
     vlog('收到 offer，开始建立连接；ICE 服务器', iceServersText(iceServers));
     // max-bundle：只收集一套候选（与被控端一致，TURN 中转分配不翻倍）
     var pc = new RTCPeerConnection({ iceServers: iceServers, bundlePolicy: 'max-bundle' });
@@ -968,6 +973,8 @@
     if (key && key !== iceDiag.key) {
       vlog('[ICE]', iceDiag.key ? '候选对变化' : '已连接', since(), R.formatIceSummary(s.ice));
       iceDiag.key = key;
+      // 告诉服务器这次是否走中转（服务器只统计走中转的会话，满了以后新连接只试直连）
+      try { ED.sendSignal({ kind: 'relay', on: R.usesRelay(s.ice) }); } catch (e) { /* ignore */ }
     }
     if (!iceDiag.firstFrame && s.frames > 0) {
       iceDiag.firstFrame = true;
@@ -1895,6 +1902,10 @@
         break;
       case 'ice':
         onRemoteIce(data.candidate);
+        break;
+      case 'relay-full':
+        st.relayFull = true;
+        vlog('服务器中转名额已满，本次只试直连');
         break;
       case 'connect-error':
         end(data.reason || 'offline', { fromPeer: true, detail: typeof data.message === 'string' ? data.message.slice(0, 300) : '' });

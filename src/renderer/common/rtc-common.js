@@ -1244,6 +1244,26 @@
   }
 
   /** 选中候选对的指纹（变化时重新记日志） */
+  /** 去掉 TURN（中转）服务器只留 STUN：服务器中转会话已满（relay-full）时这次连接只试直连 */
+  function withoutTurn(list) {
+    if (!Array.isArray(list)) return list;
+    var isTurn = function (u) { return typeof u === 'string' && /^turns?:/i.test(u); };
+    var out = [];
+    list.forEach(function (s) {
+      if (!s || typeof s !== 'object') return;
+      var urls = Array.isArray(s.urls) ? s.urls.filter(function (u) { return !isTurn(u); }) : isTurn(s.urls) ? [] : s.urls;
+      if (Array.isArray(urls) ? urls.length : urls) out.push({ urls: urls });
+    });
+    return out;
+  }
+
+  /** 选中的候选对是否经过中转（任一端是 relay 候选） */
+  function usesRelay(sum) {
+    var sel = sum && sum.selected;
+    if (!sel) return false;
+    return !!((sel.local && sel.local.type === 'relay') || (sel.remote && sel.remote.type === 'relay'));
+  }
+
   function selectedKey(sum) {
     if (!sum || !sum.selected) return '';
     return candText(sum.selected.local) + '|' + candText(sum.selected.remote);
@@ -1830,6 +1850,8 @@
     summarizeIce: summarizeIce,
     formatIceSummary: formatIceSummary,
     selectedKey: selectedKey,
+    withoutTurn: withoutTurn,
+    usesRelay: usesRelay,
     lanHintDetail: lanHintDetail,
     lanHintShort: lanHintShort,
     ABR: ABR,

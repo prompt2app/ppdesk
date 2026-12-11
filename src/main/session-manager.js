@@ -11,6 +11,8 @@ const input = require('./input');
 const auth = require('./auth');
 const devflags = require('./devflags');
 const { sanitizeFileName } = require('./filename');
+// 去掉 TURN 只留 STUN（服务器中转已满时这次只试直连），与页面共用
+const { withoutTurn } = require('../renderer/common/rtc-common');
 const { createPowerBlock } = require('./power-block');
 const { HostOverlay } = require('./overlay-window');
 
@@ -50,6 +52,7 @@ const RESERVED_KINDS = new Set(['challenge', 'auth', 'auth-result']);
 // 渲染进程允许发出的 signal 类型
 const VIEWER_KINDS = new Set(['answer', 'ice', 'hangup']);
 const HOST_KINDS = new Set(['offer', 'ice', 'hangup']);
+
 
 // 被控端悬浮条的形态、位置见 overlay-logic.js / overlay-window.js
 
@@ -209,6 +212,16 @@ class SessionManager extends EventEmitter {
       case 'connect-error':
         this._onConnectError(msg);
         break;
+      case 'relay-full': {
+        // 中转会话已满：这次连接只试直连（新建 PeerConnection 前生效；页面据此在直连失败时提示人数已满）
+        const c = typeof msg.connId === 'string' ? this.controllers.get(msg.connId) : null;
+        if (c && !c.relayFull) {
+          c.relayFull = true;
+          this.log('服务器中转已满，本次只试直连', c.connId);
+          this._deliverViewer(c, { kind: 'relay-full' });
+        }
+        break;
+      }
       case 'signal':
         this._onSignal(msg);
         break;
@@ -575,7 +588,8 @@ class SessionManager extends EventEmitter {
       peerId: c.peerId,
       peerName: c.peerName,
       peerPlatform: c.peerPlatform,
-      iceServers: this.signaling.iceServers,
+      iceServers: c.relayFull ? withoutTurn(this.signaling.iceServers) : this.signaling.iceServers,
+      relayFull: !!c.relayFull,
       defaultQuality: this.store.get('defaultQuality'),
     };
   }
@@ -628,6 +642,11 @@ class SessionManager extends EventEmitter {
 
   viewerSendSignal(c, data) {
     if (c.state === 'ended') return;
+    // 连上后报告是否走中转：不发给对方，转告服务器（统计中转会话数，满了以后新连接只试直连）
+    if (data && data.kind === 'relay') {
+      if (c.state === 'active') this.signaling.send({ type: 'session-relay', connId: c.connId, on: data.on === true });
+      return;
+    }
     if (!this._validOutgoing(data, VIEWER_KINDS)) return;
     if (data.kind === 'answer') {
       if (c.state !== 'active' || !c.key) return;
@@ -743,6 +762,7 @@ class SessionManager extends EventEmitter {
       peerId: from,
       peerName: strOr(msg.fromName, 64),
       peerPlatform: validPeerPlatform(msg.fromPlatform),
+      relayFull: msg.relayFull === true, // 服务器中转已满：这次只试直连
       state: 'challenge',
       nonce: null,
       pake: null, // SPAKE2 本地秘密（每个 challenge 一份）
@@ -1116,7 +1136,7 @@ class SessionManager extends EventEmitter {
       peerId: h.peerId,
       peerName: h.peerName,
       peerPlatform: h.peerPlatform,
-      iceServers: this.signaling.iceServers,
+      iceServers: h.relayFull ? withoutTurn(this.signaling.iceServers) : this.signaling.iceServers,
       quality: this.store.get('defaultQuality'),
     };
   }
@@ -1130,6 +1150,11 @@ class SessionManager extends EventEmitter {
 
   hostSendSignal(h, data) {
     if (h.state !== 'active') return;
+    // 连上后报告是否走中转：转告服务器，不发给对方（对方是旧版控制端时也能统计到）
+    if (data && data.kind === 'relay') {
+      this.signaling.send({ type: 'session-relay', connId: h.connId, on: data.on === true });
+      return;
+    }
     if (!this._validOutgoing(data, HOST_KINDS)) return;
     if (data.kind === 'offer') {
       // 用会话密钥给本端 DTLS 指纹做 MAC，控制端校验后才会接受这个 offer
