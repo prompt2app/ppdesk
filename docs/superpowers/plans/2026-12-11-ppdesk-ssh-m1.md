@@ -19,7 +19,8 @@
   - 关闭 TCP 转发（`direct-tcpip` 直接拒绝）、SFTP 子系统、agent 转发
   - 认证失败 5 次/分钟封禁来源 IP 10 分钟
   - 撤销信任：新连接拒绝 + 该密钥已有会话立刻断开
-  - 空 trust 列表时服务照常监听但任何登录都失败
+  - **信任列表为空时不监听端口**（有信任才开始监听，删光即停止），端口号保持不变
+  - 配对请求到来前先把主窗口带到前台
 - 文件都在 `<userData>/ssh/`：`config.json`（`{enabled, port}`）、`host_ed25519`、`trust.json`、`audit.jsonl`；支持端另用 `support_ed25519`、`known_hosts`
 - 密钥/信任/审计文件权限 0600（Unix），所有写入用 tmp + rename 原子写
 - 日志只记指纹尾号（如 `SHA256:…abcd`），绝不写完整公钥/私钥
@@ -246,7 +247,7 @@ git commit -m "feat(sshd): 固定端口选择（41000-41999 持久化）与局�
 
 - [ ] **Step 1: 写失败的集成测试**
 ```rust
-// tests/server_auth.rs（用 tokio::test）
+// tests/server_auth.rs（用 tokio::test；start 绑定 127.0.0.1:0 随机端口，避免影响局域网/CI）
 #[tokio::test] async fn authorized_key_can_exec_echo_and_get_output_and_exit_zero();
 #[tokio::test] async fn unknown_key_is_rejected();
 #[tokio::test] async fn wrong_username_is_rejected_even_with_authorized_key();
@@ -375,6 +376,7 @@ git commit -m "feat(sshd): 认证限速封禁 + 撤销信任立即断开现有�
 - Test: `desktop/crates/ppdesk-host/tests/`（用现有 loopback 测试的 HEnv 验证无 UI 时回 `ok:false`）
 
 **Interfaces:**
+- Produces（生命周期规则）：服务只在「`enabled == true` 且 trust 列表非空」时监听；添加第一条信任 → 开始监听；删光信任或关闭开关 → 停止监听并断开全部会话；端口保持不变
 - Produces（commands，角色 `App`，除 `viewer_ssh_key` 为 `Viewer`）：
   - `app_ssh_info` → `{ enabled, running, port, addrs: [string], fingerprint, publicKey, trust: [{name, fingerprint, publicKey, addedAt, lastUsedAt, expiresAt}], error?: string }`
   - `app_ssh_set_enabled { v: bool }`（写 `config.json`；开→启动服务，关→停止并断开全部会话）
@@ -384,7 +386,7 @@ git commit -m "feat(sshd): 认证限速封禁 + 撤销信任立即断开现有�
   - `app_ssh_audit { limit }` → `[{ts, event, name, fingerprint, remote, command?, durationMs?}]`
   - `app_ssh_pair_result { id, decision }`（`"deny" | "temp" | "always"`）
   - `app_ssh_fix_firewall`（Windows：提权加规则；非 Windows 返回 `"不需要"`）
-  - `viewer_ssh_key` → `{ publicKey, keyPath, name }`（支持端固定密钥对：`<userData>/ssh/support_ed25519`，首次生成；name 用设备名）
+  - `viewer_ssh_key` → `{ publicKey, keyPath, name, localAddrs }`（支持端固定密钥对：`<userData>/ssh/support_ed25519`，首次生成；name 用设备名；`localAddrs` 是本机 IPv4 列表，用于同网段优先）
   - `viewer_ssh_pin { addrs: [string], port: u16, hostPublic: string }`（把返回的端点写入支持端 `<userData>/ssh/known_hosts`，供 ssh 校验主机密钥）
 - `HostEnv` 新方法（带默认实现，测试环境不特判）：
   - `fn ask_ssh_pair(&self, conn_id: &str, name: &str, public_key: &str) -> Option<tokio::sync::oneshot::Receiver<SshPairAnswer>>`（默认 `None`）
@@ -402,7 +404,7 @@ Expected: 新增测试 FAIL（无 ssh-pair 处理）
 
 - [ ] **Step 3: 实现 `ssh.rs` 管理器与启动**
 
-`SshManager { inner: Mutex<Inner> }`，Inner 持有 `ServerHandle`、`SshConfig`、`pending: HashMap<String, oneshot::Sender<SshPairAnswer>>`；启动时读 `config.json`（默认开），`pick_port` 后 `tauri::async_runtime::spawn(ppdesk_sshd::start(("0.0.0.0", port), paths))`；`main.rs` 在 `core_setup.start(...)` 后调用 `ssh::start_at_boot(&handle)`。
+`SshManager { inner: Mutex<Inner> }`，Inner 持有 `ServerHandle`、`SshConfig`、`pending: HashMap<String, oneshot::Sender<SshPairAnswer>>`；启动时读 `config.json`（默认开），**只在 trust 非空时** `pick_port` 后 `tauri::async_runtime::spawn(ppdesk_sshd::start(("0.0.0.0", port), paths))`；`add_trust` / `pair_result(允许)` 后按需启动监听；`remove_trust` 删光或 `set_enabled(false)` 时 `handle.shutdown()` 并断开会话，端口不变；`main.rs` 在 `core_setup.start(...)` 后调用 `ssh::start_at_boot(&handle)`。
 
 - [ ] **Step 4: 实现命令**
 
@@ -410,7 +412,7 @@ Expected: 新增测试 FAIL（无 ssh-pair 处理）
 
 - [ ] **Step 5: 实现会话内配对**
 
-`HostEnv::ask_ssh_pair` 默认返回 `None`；Tauri `Env` 实现：生成 `id`，`emit_to(MAIN, "ssh:pair-request", {id,name,fingerprint})`，把 sender 存进 pending，返回 receiver。`ppdesk-host` 的 `on_ctrl_message` 处理 `"ssh-pair"`：`env.ask_ssh_pair(...)`，`tokio::time::timeout(60s, rx)`，回 `ssh-pair-result`（含端点/主机公钥，见 Interfaces）。
+`HostEnv::ask_ssh_pair` 默认返回 `None`；Tauri `Env` 实现：**先 `crate::ui::show_main(app)` 把主窗口带到前台**，生成 `id`，`emit_to(MAIN, "ssh:pair-request", {id,name,fingerprint,peerId})`（`peerId` 取会话的 `peer_id`），把 sender 存进 pending，返回 receiver。`ppdesk-host` 的 `on_ctrl_message` 处理 `"ssh-pair"`：`env.ask_ssh_pair(...)`，`tokio::time::timeout(60s, rx)`，超时或未实现时回 `{"t":"ssh-pair-result","ok":false,"reason":"timeout"|"unsupported"}`，成功回端点/主机公钥（见 Interfaces）。
 
 - [ ] **Step 6: 跑测试确认通过**
 
@@ -442,7 +444,8 @@ git commit -m "feat(ssh): Tauri 集成——服务生命周期、信任命令、
   - 支持端菜单项 `data-action="ssh"`；`ssh-pair-result` 成功后弹窗显示完整命令：
     `ssh -i "<keyPath>" -p <port> -o UserKnownHostsFile="<known_hosts>" -o StrictHostKeyChecking=yes ppdesk@<ip>`
     （渲染端把返回的每个 addr 写入 `<userData>/ssh/known_hosts` 对应条目——通过 command `viewer_ssh_pin { addrs, port, hostPublic }`）
-  - 被控端配对弹窗：标题「SSH 配对请求」，正文「<name> 请求通过 SSH 连接这台电脑」，显示指纹，按钮「拒绝 / 仅本次（24 小时）/ 始终允许」
+  - 被控端配对弹窗：标题「SSH 配对请求」，正文「<name>（设备 <peerId>）请求通过 SSH 连接这台电脑」，加粗写明「**允许后，对方可以随时通过 SSH 登录这台电脑，不再需要验证码**」，显示指纹；按钮「拒绝 / 仅本次（24 小时）/ 始终允许」；默认拒绝，60 秒自动关闭
+  - 支持端失败提示：`ok:false` 且 `reason` 为 `timeout`/`unsupported` 时显示「对方版本过旧，请先升级 PP远程」；其它 reason 显示对应原因
 
 - [ ] **Step 1: 写失败的 UI 检查**
 
@@ -463,7 +466,7 @@ Expected: FAIL（元素不存在）
 
 - [ ] **Step 5: 加支持端菜单与结果弹窗**
 
-`viewer.html` menu-more 加「SSH 支持」；`viewer.js` 的 `bindCtrl` 加 `case 'ssh-pair-result'`：成功时先调 `sshPin` 写 known_hosts，再弹窗显示完整 ssh 命令（含 `-i`、`-p`、`UserKnownHostsFile`、`StrictHostKeyChecking=yes`）与复制按钮；失败提示原因。
+`viewer.html` menu-more 加「SSH 支持」；`viewer.js` 的 `bindCtrl` 加 `case 'ssh-pair-result'`：成功时先调 `sshPin` 写 known_hosts；**选地址**：返回的 addrs 里优先用与本机 `localAddrs` 前 3 段相同（同网段）的那条，没有就用第一条；再弹窗显示完整 ssh 命令（含 `-i`、`-p`、`UserKnownHostsFile`、`StrictHostKeyChecking=yes`）与复制按钮；失败提示原因（timeout/unsupported → 「对方版本过旧，请先升级 PP远程」）。
 
 - [ ] **Step 6: 跑检查确认通过**
 
@@ -505,6 +508,9 @@ PowerShell `Start-Process -Verb RunAs netsh -ArgumentList ...`；失败返回可
   - [ ] 在 Mac 终端执行命令 → 进入 PowerShell → 跑 `$PSVersionTable` 正常
   - [ ] win188 设置页信任列表显示「临时·剩余 24 小时」；Mac 再连一次直接成功（免配对）
   - [ ] 在 win188 删除信任 → 新连接立刻失败；已开的终端被断开
+  - [ ] 信任列表删光 → 端口不再监听（新连接被拒）；重新添加后恢复监听
+  - [ ] 关掉开关或退出 App → SSH 断开；重新打开恢复
+  - [ ] 配对请求到来时主窗口自动到前台（先最小化 win188 的窗口再试）
   - [ ] 换一台 Mac（不同密钥）尝试连接 → 拒绝
   - [ ] 审计列表能看到 open/close/exec 记录
   - [ ] 反向：win188 作为支持端连 Mac，进 zsh 跑 `sw_vers` 正常
