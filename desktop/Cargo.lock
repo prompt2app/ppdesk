@@ -4090,8 +4090,6 @@ dependencies = [
 [[package]]
 name = "rtc"
 version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0296e7f06d2f7152153448b0c1834ad80cf2fb107ffd81bdc74c45c5634c047"
 dependencies = [
  "bytes",
  "hex",
@@ -4261,8 +4259,6 @@ dependencies = [
 [[package]]
 name = "rtc-sctp"
 version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "352a1b2c60d17d5f51a25533850278eca71277b67e4cd6b03ef256dc4649e761"
 dependencies = [
  "bytes",
  "crc32c",
@@ -6172,8 +6168,6 @@ dependencies = [
 [[package]]
 name = "webrtc"
 version = "0.21.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfaa0dbffad326ea458bf767f4e9c33381c669b2e8ebeda5b03fd1e9e7eb22b1"
 dependencies = [
  "async-broadcast",
  "async-channel",

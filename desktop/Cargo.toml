@@ -12,6 +12,8 @@ members = [
   "crates/ppdesk-viewer",
   "src-tauri",
 ]
+# vendor/ 下是打了补丁的第三方 crate，不是工作区成员
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.2.13"
@@ -52,6 +54,15 @@ rtc = { version = "=0.21.2", default-features = false, features = ["crypto-ring"
 bytes = "1.12"
 png = "0.18.1"
 async-trait = "0.1.89"
+
+# rtc-sctp 0.21.2 打补丁（vendor/rtc-sctp/PPDESK-PATCH.md）：DATA 重传 5 次后不再重传、有序通道永久卡死，
+# 断网超过十几秒再由 ICE 重启连回来时控制通道收发不了；改为无限重传、RTO 上限 3 秒
+[patch.crates-io]
+rtc-sctp = { path = "vendor/rtc-sctp" }
+# webrtc / rtc 0.21.2 打补丁（vendor/webrtc/PPDESK-PATCH.md）：ICE 重启时是否重新绑定 UDP 套接字可在运行时切换，
+# 本机切换网络后的重启换到新地址，探测直连的重启不动正在用的通路
+webrtc = { path = "vendor/webrtc" }
+rtc = { path = "vendor/rtc" }
 
 # 大数运算在 debug/test 下也要快（SPAKE2 2048 位 modpow），否则单测很慢
 [profile.dev.package.num-bigint]
