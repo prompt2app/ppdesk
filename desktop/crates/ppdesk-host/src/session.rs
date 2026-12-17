@@ -31,8 +31,27 @@ use webrtc::peer_connection::{PeerConnection, RTCIceCandidateInit, RTCPeerConnec
 
 /// 迟迟连不上（ICE 失败）时放弃
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
-/// disconnected 持续多久算断开
-pub const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
+/// 连上后网络中断，最多等多久恢复（期间 ICE 重启重连，直连不通时 ICE 会选中转），超时才结束会话
+pub const RECONNECT_WINDOW: Duration = Duration::from_secs(180);
+/// disconnected 持续多久后主动 ICE 重启（短暂抖动 ICE 自己会恢复，不必重启）
+const RESTART_AFTER_DISCONNECT: Duration = Duration::from_secs(3);
+/// 重启后迟迟没恢复：按这些间隔再重启（用完后一直用最后一个）
+const RESTART_RETRY: [Duration; 3] = [Duration::from_secs(8), Duration::from_secs(12), Duration::from_secs(15)];
+/// 重启的 answer 迟迟不来（信令也断了）多久后不再等它、直接再发 offer
+const ANSWER_WAIT: Duration = Duration::from_secs(15);
+/// 控制端连着报网络变化（地址先消失再出现）时，两次重启至少隔这么久
+const RENEGOTIATE_GAP: Duration = Duration::from_secs(1);
+/// 走中转后隔多久试一次切回直连（每次翻倍），一段中转期间最多试几次。
+/// ICE 重启会丢掉当前候选对，直连不通时要等中转候选重新连上，画面会停几秒，所以不能试得太勤
+const DIRECT_PROBE_FIRST: Duration = Duration::from_secs(30);
+const DIRECT_PROBE_MAX: Duration = Duration::from_secs(600);
+const DIRECT_PROBE_LIMIT: u32 = 6;
+/// 连上后隔多久查一次选中的候选对（统计刚连上时可能还没更新）
+const PATH_CHECK_DELAY: Duration = Duration::from_secs(2);
+/// 首次连上就走中转：先用这个码率起步（首个关键帧小，过中转不容易丢、第一帧出得快），
+/// 过 [`RELAY_WARMUP`] 再恢复到画质档位的上限（自适应码率这期间降过就不动）
+const RELAY_START_BITRATE: u32 = 1_500_000;
+const RELAY_WARMUP: Duration = Duration::from_secs(4);
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_ICE_QUEUE: usize = 100;
 
@@ -199,7 +218,7 @@ struct Session {
     /// 本机 IPv4 host 候选（IP, 端口），UPnP 按通往路由器的网卡挑端口
     host_v4: Arc<std::sync::Mutex<Vec<(std::net::Ipv4Addr, u16)>>>,
     connect_deadline: Option<Instant>,
-    disconnect_deadline: Option<Instant>,
+    net: NetRecovery,
     ctrl_open: bool,
     /// 本机 NAT 探测结果（ctrl 通道开了就发给控制端）
     nat: Option<Value>,
@@ -211,10 +230,44 @@ struct Session {
     next_abr: Option<Instant>,
     /// 每 [`VSTAT_INTERVAL`] 记一行被控端视频统计（抓屏路径、抓屏 / 编码帧率），并经 ctrl 的 host-stats 发给控制端
     next_vstat: Option<Instant>,
+    /// 中转起步低码率的结束时间（见 [`RELAY_START_BITRATE`]）
+    warmup_until: Option<Instant>,
     vstat_prev: Option<(Instant, u64, u64, u64)>,
     pli_task: bool,
     got_pong: bool,
     started: Instant,
+}
+
+/// 连上后的断网重连 / 中转切回直连状态
+#[derive(Default)]
+struct NetRecovery {
+    /// 控制端报了 net-caps.iceRestart：能处理重启 offer（旧版本只能等 ICE 自己恢复）
+    peer_restart: bool,
+    /// 控制端只走中转（测试开关），不试切回直连
+    peer_relay_only: bool,
+    /// 已发重启 offer，等 answer（时间为发出时刻）
+    answer_pending: Option<Instant>,
+    /// 网络从什么时候开始中断（None = 正常）
+    lost_since: Option<Instant>,
+    next_restart: Option<Instant>,
+    /// 本次中断已重启几次
+    restarts: usize,
+    /// 当前选中的候选对经过中转
+    on_relay: bool,
+    next_direct_probe: Option<Instant>,
+    probe_backoff: Duration,
+    probes: u32,
+    /// 正在试切回直连（不算网络中断，失败了 ICE 会重新选中转）
+    probing: bool,
+    next_path_check: Option<Instant>,
+    /// 本机候选的 sdpMid / sdpMLineIndex（重启后重发 UPnP 候选用）
+    cand_meta: Option<(Value, Value)>,
+    /// 控制端报了本机网络变化：在这之前发的重启 offer 都让控制端重新绑定套接字
+    peer_rebind_until: Option<Instant>,
+    /// 最近一次 RTCP 测得的往返延迟（ms）
+    last_rtt: Option<u64>,
+    /// 线路刚切换（直连 ↔ 中转）：记下切换前是否中转和当时的延迟，等新线路测出延迟后打一条对比日志
+    rtt_cmp: Option<(bool, u64)>,
 }
 
 pub(crate) async fn run(cfg: HostConfig, env: Arc<dyn HostEnv>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
@@ -413,7 +466,7 @@ impl Session {
             upnp: Arc::default(),
             host_v4: Arc::default(),
             connect_deadline: Some(Instant::now() + CONNECT_TIMEOUT),
-            disconnect_deadline: None,
+            net: NetRecovery::default(),
             ctrl_open: false,
             nat: None,
             ssh_pair_pending: false,
@@ -422,6 +475,7 @@ impl Session {
             next_ping: None,
             next_abr: None,
             next_vstat: None,
+            warmup_until: None,
             vstat_prev: None,
             pli_task: false,
             got_pong: false,
@@ -472,7 +526,8 @@ impl Session {
     async fn on_signal(&mut self, data: Value) {
         match data.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
             "answer" => {
-                if self.remote_set {
+                let restart = self.net.answer_pending.is_some();
+                if self.remote_set && !restart {
                     return;
                 }
                 let sdp = match data.get("sdp") {
@@ -483,6 +538,7 @@ impl Session {
                 let fec = sdp.to_ascii_lowercase().contains("flexfec-03/");
                 let desc = match RTCSessionDescription::answer(sdp) {
                     Ok(d) => d,
+                    Err(e) if restart => return log::warn!("[host] 重启的 answer 无效 {e}"),
                     Err(e) => {
                         log::warn!("[host] answer 无效 {e}");
                         return self.close("host-error");
@@ -494,18 +550,28 @@ impl Session {
                     return self.close("insecure");
                 }
                 if let Err(e) = self.pc.set_remote_description(desc).await {
+                    // 重启的 answer 设置失败（例如和更早一次重启的 answer 错位）：不结束会话，等下一次重启
+                    if restart {
+                        return log::warn!("[host] 设置重启的 answer 失败 {e} {}", self.cfg.conn_id);
+                    }
                     log::warn!("[host] setRemoteDescription 失败 {e}");
                     return self.close("host-error");
                 }
                 self.remote_set = true;
+                self.net.answer_pending = None;
                 for c in std::mem::take(&mut self.ice_queue) {
                     self.add_ice(&c).await;
                 }
-                log::info!("[host] 已设置 answer {}（FlexFEC {}）", self.cfg.conn_id, if fec { "开" } else { "关" });
+                if restart {
+                    log::info!("[host] 已设置重启的 answer {}", self.cfg.conn_id);
+                } else {
+                    log::info!("[host] 已设置 answer {}（FlexFEC {}）", self.cfg.conn_id, if fec { "开" } else { "关" });
+                }
             }
             "ice" => {
                 let Some(c) = data.get("candidate").filter(|c| c.is_object()).cloned() else { return };
-                if self.remote_set {
+                // 重启期间 answer 还没到：候选属于新的 ICE 会话，先排队
+                if self.remote_set && self.net.answer_pending.is_none() {
                     self.add_ice(&c).await;
                 } else if self.ice_queue.len() < MAX_ICE_QUEUE {
                     self.ice_queue.push(c);
@@ -530,9 +596,34 @@ impl Session {
                 self.close(&r);
             }
             "bye" => self.closing = true,
+            // 控制端本机网络变了（换 Wi-Fi / 断网又恢复）：立刻发重启 offer，让它在新地址上重新绑定套接字，
+            // 不等 ICE 自己发现断了（要好几秒）。本机网络没变，不重新绑定（免得丢掉中转分配）
+            "renegotiate" => {
+                if !self.connected || !self.net.peer_restart {
+                    return;
+                }
+                let now = Instant::now();
+                self.net.peer_rebind_until = Some(now + RECONNECT_WINDOW);
+                if self.net.answer_pending.is_some_and(|a| now < a + RENEGOTIATE_GAP) {
+                    return;
+                }
+                let why = data.get("reason").and_then(|r| r.as_str()).unwrap_or("").to_string();
+                self.net.probing = false;
+                self.net.next_path_check = Some(now + RESTART_RETRY[0]);
+                if why == "video-stalled" {
+                    // 控制端视频看门狗：连接还通（数据通道正常）但视频 RTP 断了，多半是切网后 ICE 重启视频没跟上新路径。
+                    // 两端都重新绑定套接字再走一遍 ICE 重启，并补一个关键帧
+                    log::warn!("[host] 控制端收不到视频，ICE 重启并重新绑定 {}", self.cfg.conn_id);
+                    self.restart_ice("控制端收不到视频", true).await;
+                    self.video.request_idr_throttled();
+                } else {
+                    log::info!("[host] 控制端网络变化（{why}），ICE 重启 {}", self.cfg.conn_id);
+                    self.restart_ice("控制端网络变化", false).await;
+                }
+            }
             // 控制端在对称型 NAT 后：从 ICE 套接字往它各公网出口的端口附近发包，给本机 NAT 开口子（见 ppdesk_rtc::portpredict）
             "punch" => {
-                if self.connected {
+                if self.connected && self.net.lost_since.is_none() && !self.net.probing {
                     return;
                 }
                 let round = data.get("round").and_then(|r| r.as_u64()).unwrap_or(0);
@@ -576,7 +667,13 @@ impl Session {
             PcEvent::Candidate(c) => {
                 let line = c.get("candidate").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(hp) = ipv4_host_candidate(line) {
-                    self.host_v4.lock().unwrap_or_else(|e| e.into_inner()).push(hp);
+                    let mut hosts = self.host_v4.lock().unwrap_or_else(|e| e.into_inner());
+                    if !hosts.contains(&hp) {
+                        hosts.push(hp);
+                    }
+                }
+                if self.net.cand_meta.is_none() {
+                    self.net.cand_meta = Some((c.get("sdpMid").cloned().unwrap_or(Value::Null), c.get("sdpMLineIndex").cloned().unwrap_or(Value::Null)));
                 }
                 if self.ice_port.is_none() {
                     self.ice_port = ipv4_candidate_port(line);
@@ -593,25 +690,176 @@ impl Session {
                         self.connected = true;
                         self.send.connected.store(true, Ordering::SeqCst);
                         self.connect_deadline = None;
-                        self.disconnect_deadline = None;
+                        let net = &mut self.net;
+                        if let Some(t) = net.lost_since.take() {
+                            log::info!(
+                                "[host] 网络已恢复，中断 {:.1}s，ICE 重启 {} 次 {}",
+                                t.elapsed().as_secs_f64(),
+                                net.restarts,
+                                self.cfg.conn_id
+                            );
+                        }
+                        net.next_restart = None;
+                        net.restarts = 0;
+                        net.probing = false;
+                        net.peer_rebind_until = None;
+                        net.next_path_check = Some(Instant::now() + PATH_CHECK_DELAY);
+                        if !self.pli_task {
+                            self.relay_warmup().await;
+                        }
                         self.video.request_idr();
                         if !self.pli_task {
                             self.pli_task = true;
                             self.spawn_keyframe_listener();
                         }
                     }
-                    RTCPeerConnectionState::Disconnected => {
-                        self.disconnect_deadline = Some(Instant::now() + DISCONNECT_GRACE);
-                    }
-                    RTCPeerConnectionState::Failed => {
-                        let r = if self.connected { "network-lost" } else { "ice-failed" };
-                        self.close(r);
-                    }
+                    RTCPeerConnectionState::Disconnected if self.connected => self.on_net_lost(false),
+                    RTCPeerConnectionState::Failed if self.connected => self.on_net_lost(true),
+                    RTCPeerConnectionState::Failed => self.close("ice-failed"),
                     RTCPeerConnectionState::Closed => self.close("peer-closed"),
                     _ => {}
                 }
             }
         }
+    }
+
+    /// 连上后网络中断（disconnected / failed）：开始计时；控制端支持就安排 ICE 重启
+    fn on_net_lost(&mut self, failed: bool) {
+        let now = Instant::now();
+        let net = &mut self.net;
+        // 试切回直连时 ICE 重启本身就会让状态掉下去，失败了 ICE 会重新选中转，不算中断；
+        // 但超过重连窗口还没恢复就按中断处理
+        if net.probing {
+            if net.lost_since.is_none() {
+                net.lost_since = Some(now);
+                net.next_restart = Some(now + RESTART_RETRY[0]);
+            }
+            return;
+        }
+        if net.lost_since.is_none() {
+            net.lost_since = Some(now);
+            log::info!("[host] 网络中断（{}），{}s 内尝试重连 {}", if failed { "failed" } else { "disconnected" }, RECONNECT_WINDOW.as_secs(), self.cfg.conn_id);
+        }
+        if !net.peer_restart {
+            // 旧版控制端不会处理重启 offer：failed 后 ICE 不会再自己恢复
+            if failed {
+                self.close("network-lost");
+            }
+            return;
+        }
+        let at = if failed { now } else { now + RESTART_AFTER_DISCONNECT };
+        if net.next_restart.is_none_or(|t| at < t) {
+            net.next_restart = Some(at);
+        }
+    }
+
+    /// ICE 重启：换新的 ufrag/pwd 发 offer，两端重新连通性检查（DTLS / SCTP / 数据通道都保留）。
+    /// 直连不通时 ICE 会选中转候选；网络恢复后同样的方法能切回直连
+    /// `rebind`：重新绑定 UDP 套接字（本机网络变了，旧套接字还绑在旧地址上）；探测直连时为 false，不动正在用的通路
+    async fn restart_ice(&mut self, why: &str, rebind: bool) {
+        let now = Instant::now();
+        let n = self.net.restarts;
+        self.net.restarts += 1;
+        self.net.next_restart = self.net.lost_since.map(|_| now + RESTART_RETRY[n.min(RESTART_RETRY.len() - 1)]);
+        let r = async {
+            self.pc.set_rebind_on_ice_restart(rebind).await;
+            self.pc.restart_ice().await?;
+            let offer = self.pc.create_offer(None).await?;
+            self.pc.set_local_description(offer).await?;
+            Ok::<_, webrtc::error::Error>(self.pc.local_description().await.map(|d| d.sdp).unwrap_or_default())
+        }
+        .await;
+        let sdp = match r {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return log::warn!("[host] ICE 重启（{why}）没拿到 offer {}", self.cfg.conn_id),
+            Err(e) => return log::warn!("[host] ICE 重启（{why}）失败 {e} {}", self.cfg.conn_id),
+        };
+        log::info!("[host] ICE 重启（{why}）第 {} 次 {} {}", n + 1, rtc_conn::sdp_summary(&sdp), self.cfg.conn_id);
+        self.net.answer_pending = Some(now);
+        self.ice_queue.clear();
+        let ufrag = sdp_ufrag(&sdp);
+        let peer_rebind = rebind || self.net.peer_rebind_until.is_some_and(|t| now < t);
+        self.env.send_signal(&self.cfg.conn_id, json!({"kind": "offer", "sdp": sdp, "rebind": peer_rebind}));
+        // UPnP 候选不是 ICE 收集的，重启后对方清空了远端候选，要带新的 ufrag 重发
+        let upnp = self.upnp.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let (Some(m), Some((mid, mline))) = (upnp, self.net.cand_meta.clone()) {
+            let c = json!({"candidate": m.candidate(), "sdpMid": mid, "sdpMLineIndex": mline, "usernameFragment": ufrag});
+            self.env.send_signal(&self.cfg.conn_id, json!({"kind": "ice", "candidate": c}));
+        }
+    }
+
+    async fn selected_pair(&self) -> Option<rtc::peer_connection::transport::RTCIceCandidatePair> {
+        let sctp = self.pc.sctp().await?;
+        sctp.transport().ice_transport().get_selected_candidate_pair().await.ok().flatten()
+    }
+
+    /// 首次连上：走中转就先压低码率起步（见 [`RELAY_START_BITRATE`]），在请求首个关键帧之前调用
+    async fn relay_warmup(&mut self) {
+        use rtc::peer_connection::transport::RTCIceCandidateType as T;
+        let Some(pair) = self.selected_pair().await else { return };
+        if pair.local().typ != T::Relay && pair.remote().typ != T::Relay {
+            return;
+        }
+        let start = RELAY_START_BITRATE.min(self.abr.ceiling);
+        if start >= self.abr.bitrate {
+            return;
+        }
+        self.abr.bitrate = start;
+        self.apply_rate();
+        self.warmup_until = Some(Instant::now() + RELAY_WARMUP);
+        log::info!("[host] 首次连接走中转，码率先用 {} 起步 {}", abr::format_bitrate(start), self.cfg.conn_id);
+    }
+
+    /// 中转起步期结束：码率还停在起步值（自适应码率没降过）就恢复到上限
+    async fn end_warmup(&mut self) {
+        self.warmup_until = None;
+        let start = RELAY_START_BITRATE.min(self.abr.ceiling);
+        if self.abr.bitrate != start || start >= self.abr.ceiling {
+            return;
+        }
+        self.abr.bitrate = self.abr.ceiling;
+        self.apply_rate();
+        log::info!("[host] 中转起步结束，码率恢复到 {} {}", abr::format_bitrate(self.abr.bitrate), self.cfg.conn_id);
+        self.send_abr(None, self.net.last_rtt).await;
+    }
+
+    /// 查当前选中的候选对是否经过中转：走中转就安排稍后试切回直连
+    async fn check_path(&mut self) {
+        let pair = self.selected_pair().await;
+        let Some(pair) = pair else {
+            // 还没选出来：稍后再查
+            self.net.next_path_check = Some(Instant::now() + PATH_CHECK_DELAY);
+            return;
+        };
+        self.net.probing = false;
+        use rtc::peer_connection::transport::RTCIceCandidateType as T;
+        let (l, r) = (pair.local(), pair.remote());
+        let relay = l.typ == T::Relay || r.typ == T::Relay;
+        log::info!(
+            "[host] 当前路径：{} 本机 {} {}:{} ↔ 对方 {} {}:{} {}",
+            if relay { "中转" } else { "直连" },
+            l.typ,
+            l.address,
+            l.port,
+            r.typ,
+            r.address,
+            r.port,
+            self.cfg.conn_id
+        );
+        let net = &mut self.net;
+        if relay != net.on_relay {
+            net.rtt_cmp = net.last_rtt.map(|ms| (net.on_relay, ms));
+        }
+        if relay && !net.on_relay {
+            net.probe_backoff = DIRECT_PROBE_FIRST;
+            net.probes = 0;
+        }
+        net.on_relay = relay;
+        net.next_direct_probe = if relay && net.peer_restart && !net.peer_relay_only && net.probes < DIRECT_PROBE_LIMIT {
+            Some(Instant::now() + net.probe_backoff)
+        } else {
+            None
+        };
     }
 
     /// UPnP：让路由器把 ICE 端口映射到外网，成功后把外网地址作为 srflx 候选发给控制端（见 ppdesk_rtc::upnp），
@@ -676,8 +924,30 @@ impl Session {
         if self.connect_deadline.is_some_and(|d| now >= d) && !self.connected {
             return self.close("ice-timeout");
         }
-        if self.disconnect_deadline.is_some_and(|d| now >= d) {
-            return self.close("network-lost");
+        if let Some(t) = self.net.lost_since {
+            if now >= t + RECONNECT_WINDOW {
+                log::info!("[host] 网络中断 {}s 仍未恢复 {}", RECONNECT_WINDOW.as_secs(), self.cfg.conn_id);
+                return self.close("network-lost");
+            }
+            // 上一次重启的 answer 还在路上就先等（信令也断了的话最多等 ANSWER_WAIT），免得 answer 和 offer 错位
+            let waiting = self.net.answer_pending.is_some_and(|a| now < a + ANSWER_WAIT);
+            if self.net.next_restart.is_some_and(|d| now >= d) && !waiting {
+                self.restart_ice("网络中断", true).await;
+            }
+        } else if self.net.next_direct_probe.is_some_and(|d| now >= d) {
+            let net = &mut self.net;
+            net.next_direct_probe = None;
+            net.probes += 1;
+            net.probe_backoff = (net.probe_backoff * 2).min(DIRECT_PROBE_MAX);
+            net.probing = true;
+            net.restarts = 0;
+            // 重启后连接状态不一定会掉（换候选对时 connectionState 可能一直是 connected），到时主动查路径
+            net.next_path_check = Some(now + RESTART_RETRY[0]);
+            self.restart_ice("当前走中转，尝试切回直连", false).await;
+        }
+        if self.net.next_path_check.is_some_and(|d| now >= d) {
+            self.net.next_path_check = None;
+            self.check_path().await;
         }
         if self.next_ping.is_some_and(|t| now >= t) {
             self.next_ping = Some(now + PING_INTERVAL);
@@ -691,6 +961,9 @@ impl Session {
         if self.next_abr.is_some_and(|t| now >= t) {
             self.next_abr = Some(now + Duration::from_millis(abr::INTERVAL_MS));
             self.abr_tick().await;
+        }
+        if self.warmup_until.is_some_and(|t| now >= t) {
+            self.end_warmup().await;
         }
         if self.next_vstat.is_some_and(|t| now >= t) {
             self.next_vstat = Some(now + VSTAT_INTERVAL);
@@ -748,13 +1021,17 @@ impl Session {
         let Some(prev) = self.vstat_prev.replace(cur) else { return };
         let st = self.video.stats();
         let r = vstat_rates(prev, cur);
+        // 发送延迟 = 抓屏 → 最后一个包写进轨道（编码 + 排队 + 限速），不含网络
+        let lat = self.send.take_latency();
         log::info!(
-            "[host] 视频 抓屏 {} {:.1}fps 编码 {:.1}fps（含静止补帧）发送 {:.1}fps 目标码率 {} 编码器 {} {}",
+            "[host] 视频 抓屏 {} {:.1}fps 编码 {:.1}fps（含静止补帧）发送 {:.1}fps 目标码率 {} 限速 {} 发送延迟 {} 编码器 {} {}",
             st.capture_path,
             r.0,
             r.1,
             r.2,
             abr::format_bitrate(self.abr.bitrate),
+            abr::format_bitrate(self.send.pace_bps.load(Ordering::Relaxed)),
+            lat.map(|(a, m)| format!("平均 {a}ms 最大 {m}ms")).unwrap_or("-".into()),
             st.encoder,
             self.cfg.conn_id
         );
@@ -764,6 +1041,8 @@ impl Session {
             "capFps": (r.0 * 10.0).round() / 10.0,
             "encFps": (r.1 * 10.0).round() / 10.0,
             "encoder": st.encoder,
+            "latAvg": lat.map(|l| l.0),
+            "latMax": lat.map(|l| l.1),
         }))
         .await;
     }
@@ -807,12 +1086,26 @@ impl Session {
                 _ => {}
             }
         }
+        if let Some(ms) = rtt {
+            self.net.last_rtt = Some(ms);
+            // 线路切换后的第一次测量：打一条两条线路的延迟对比（只记日志，不据此切线路）
+            if let Some((was_relay, before)) = self.net.rtt_cmp.take() {
+                let name = |r: bool| if r { "中转" } else { "直连" };
+                log::info!(
+                    "[host] 线路延迟对比：{} {before} ms → {} {ms} ms {}",
+                    name(was_relay),
+                    name(self.net.on_relay),
+                    self.cfg.conn_id
+                );
+            }
+        }
         let (Some(sent), Some(lost)) = (sent, lost) else { return };
         let cur = (sent, lost);
         let loss = abr::compute_loss_rate(self.abr_prev, cur);
         self.abr_prev = Some(cur);
         // 发送限速的链路估计：没有丢包就放宽，有丢包退回保守值（video::next_pace）
-        let pace = crate::video::next_pace(self.send.pace_bps.load(Ordering::Relaxed), self.abr.bitrate, loss);
+        let queued = self.abr.queued(rtt);
+        let pace = crate::video::next_pace(self.send.pace_bps.load(Ordering::Relaxed), self.abr.bitrate, loss, queued);
         if self.send.pace_bps.swap(pace, Ordering::Relaxed) != pace {
             log::debug!("[host] 发送限速 {}", abr::format_bitrate(pace));
         }
@@ -1404,6 +1697,15 @@ impl Session {
                     self.write_clip(t);
                 }
             }
+            // 控制端能处理 ICE 重启（断网重连、中转切回直连）
+            "net-caps" => {
+                let restart = msg.get("iceRestart").and_then(|v| v.as_bool()).unwrap_or(false);
+                if restart && !self.net.peer_restart {
+                    log::info!("[host] 控制端支持 ICE 重启 {}", self.cfg.conn_id);
+                }
+                self.net.peer_restart = restart;
+                self.net.peer_relay_only = msg.get("relayOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+            }
             "clip-caps" => {
                 if !self.clip.peer_caps {
                     log::info!("[host] 控制端支持剪贴板图片 / 文件 {}", self.cfg.conn_id);
@@ -1583,6 +1885,11 @@ fn rand_u32() -> u32 {
 }
 
 /// 本机候选里 ICE IPv4 套接字的端口：srflx 取 rport，IPv4 host 候选取端口本身
+/// SDP 里的 a=ice-ufrag（ICE 重启后会换新的）
+fn sdp_ufrag(sdp: &str) -> Option<String> {
+    sdp.lines().find_map(|l| l.trim().strip_prefix("a=ice-ufrag:")).map(|u| u.trim().to_string())
+}
+
 fn ipv4_candidate_port(cand: &str) -> Option<u16> {
     let f: Vec<&str> = cand.split_whitespace().collect();
     let typ = f.iter().position(|x| *x == "typ").and_then(|i| f.get(i + 1)).copied()?;

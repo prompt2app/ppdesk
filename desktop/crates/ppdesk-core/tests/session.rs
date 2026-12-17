@@ -649,6 +649,64 @@ fn native_viewer_falls_back_before_answer() {
     assert!(b.sm.take_effects().iter().all(|e| !matches!(e, Effect::ViewerSignal { .. })));
 }
 
+/// 被控端 ICE 重启（断网重连 / 中转切回直连）：重复的 offer 按原生会话的状态转交
+#[test]
+fn host_restart_offer_routes_by_native_state() {
+    const SDP_RESTART: &str = "v=0\r\na=fingerprint:sha-256 AA:BB:CC\r\na=ice-ufrag:new\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n";
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    // 原生会话已建好：重启 offer 交给 Rust
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let (label, conn) = native_setup(&mut srv, &mut a, &mut b);
+    b.sm.native_send_signal(&label, &conn, &json!({"kind": "answer", "sdp": SDP_VIEWER}));
+    b.sm.native_result(&label, &conn, true, "");
+    let fx = b.sm.take_effects();
+    b.fx.extend(fx);
+    b.fx.clear();
+    a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_RESTART}));
+    srv.pump(&mut [&mut a, &mut b]);
+    let fx = native_fx(&b);
+    assert!(
+        matches!(&fx[..], [Effect::NativeSignal { label: l, data }] if l == &label && data == &json!({"kind": "offer", "sdp": SDP_RESTART})),
+        "{fx:?}"
+    );
+    assert!(!viewer_msgs(&b, &label).iter().any(|m| m["kind"] == "offer"));
+    // Rust 回的第二个 answer 照常附 fmac 发出，被控端校验通过
+    b.sm.native_send_signal(&label, &conn, &json!({"kind": "answer", "sdp": SDP_VIEWER}));
+    srv.pump(&mut [&mut a, &mut b]);
+    assert_eq!(srv.sent_by("222222222", |m| m["data"]["kind"] == "answer").len(), 2);
+    assert!(srv.sent_by("111111111", |m| m["type"] == "bye").is_empty(), "重启的 answer 不能被当成攻击");
+
+    // 原生会话还在建：换成新 offer、丢掉旧 ice，回退到页面时用新 offer
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let (label, conn) = native_setup(&mut srv, &mut a, &mut b);
+    a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_RESTART}));
+    srv.pump(&mut [&mut a, &mut b]);
+    b.sm.native_result(&label, &conn, false, "没有 Metal 设备");
+    let fx = b.sm.take_effects();
+    b.fx.extend(fx);
+    let msgs: Vec<Value> = viewer_msgs(&b, &label).into_iter().filter(|m| m["kind"] == "offer" || m["kind"] == "ice").collect();
+    assert_eq!(msgs, vec![json!({"kind": "offer", "sdp": SDP_RESTART})]);
+
+    // 页面（WebView）播放：重启 offer 交给页面
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let label = open(&mut srv, &mut a, &mut b);
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", false);
+    srv.pump(&mut [&mut a, &mut b]);
+    let conn = host_started(&a)[0].clone();
+    a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_HOST}));
+    a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_RESTART}));
+    srv.pump(&mut [&mut a, &mut b]);
+    let offers: Vec<Value> = viewer_msgs(&b, &label).into_iter().filter(|m| m["kind"] == "offer").collect();
+    assert_eq!(offers, vec![json!({"kind": "offer", "sdp": SDP_HOST}), json!({"kind": "offer", "sdp": SDP_RESTART})]);
+    assert!(native_fx(&b).is_empty());
+}
+
 /// 审查问题：旧连接的原生结果晚到时，不能把新连接 Pending 状态里的 offer / ice 丢掉；NativeStop 只停旧连接
 #[test]
 fn stale_native_result_keeps_current_pending() {
@@ -925,4 +983,60 @@ fn relay_not_full_keeps_turn() {
     let vs = b.sm.viewer_get_session(&label).unwrap();
     assert_eq!(vs["relayFull"], false);
     assert_eq!(vs["iceServers"].as_array().unwrap().len(), 2);
+}
+
+/// 信令离线期间（如切换网络）发的 signal 先暂存，上线后补发；过期的丢弃
+#[test]
+fn offline_signals_flushed_on_online() {
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let label = open(&mut srv, &mut a, &mut b);
+    b.sm.viewer_submit_code(&label, "LR7BWUPQ", false);
+    srv.pump(&mut [&mut a, &mut b]);
+    let conn = host_started(&a)[0].clone();
+    a.tr.online.store(false, Ordering::SeqCst);
+    a.sm.on_signaling_offline();
+    a.sm.host_send_signal(&conn, &json!({"kind": "ice", "candidate": "old"}));
+    clock.0.fetch_add(25_000, Ordering::SeqCst);
+    a.sm.host_send_signal(&conn, &json!({"kind": "ice", "candidate": "new"}));
+    assert_eq!(a.sm.pending_signals(), 2);
+    a.tr.online.store(true, Ordering::SeqCst);
+    a.sm.on_signaling_online();
+    srv.pump(&mut [&mut a, &mut b]);
+    assert_eq!(a.sm.pending_signals(), 0);
+    let ice: Vec<Value> = viewer_msgs(&b, &label).into_iter().filter(|m| m["kind"] == "ice").collect();
+    assert_eq!(ice, vec![json!({"kind": "ice", "candidate": "new"})]);
+}
+
+/// 被控端判断是网络中断时，重启 offer 带 rebind:true，要原样转给原生控制端（让它重新绑定网卡）；为假时不带这个字段
+#[test]
+fn host_restart_offer_keeps_rebind() {
+    const SDP_RESTART: &str = "v=0\r\na=fingerprint:sha-256 AA:BB:CC\r\na=ice-ufrag:new\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n";
+    let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+    let mut a = node("111111111", "主机A", &clock);
+    let mut b = node("222222222", "主机B", &clock);
+    let mut srv = Server::default();
+    let (label, conn) = native_setup(&mut srv, &mut a, &mut b);
+    b.sm.native_send_signal(&label, &conn, &json!({"kind": "answer", "sdp": SDP_VIEWER}));
+    b.sm.native_result(&label, &conn, true, "");
+    let fx = b.sm.take_effects();
+    b.fx.extend(fx);
+    b.fx.clear();
+    a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_RESTART, "rebind": true}));
+    srv.pump(&mut [&mut a, &mut b]);
+    let fx = native_fx(&b);
+    assert!(
+        matches!(&fx[..], [Effect::NativeSignal { label: l, data }] if l == &label && data == &json!({"kind": "offer", "sdp": SDP_RESTART, "rebind": true})),
+        "{fx:?}"
+    );
+    b.fx.clear();
+    a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_RESTART, "rebind": false}));
+    srv.pump(&mut [&mut a, &mut b]);
+    let fx = native_fx(&b);
+    assert!(
+        matches!(&fx[..], [Effect::NativeSignal { data, .. }] if data == &json!({"kind": "offer", "sdp": SDP_RESTART})),
+        "{fx:?}"
+    );
 }

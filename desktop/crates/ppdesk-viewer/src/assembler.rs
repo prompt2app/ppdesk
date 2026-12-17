@@ -3,8 +3,8 @@
 //! 规则（参考 Parsec 公开资料：不为平滑设延迟缓冲）：
 //! - 一帧 = 同一 RTP 时间戳、从帧头到 marker 的连续序号；**完整且前一帧已交给解码器就立即输出**，不看时间戳排期；
 //! - 关键帧总是可解码，并清掉它之前所有等待中的帧；非关键帧只在前一帧已输出（参考链连续）时输出；
-//! - 发现序号缺口**立即 NACK**，距上次 NACK ≥ 1.25×RTT + 10ms 仍缺就重发，最多 3 次；单个缺口超过 256 包直接放弃；
-//! - **只有确实缺包才算卡住**：最早的缺包自发现起过了 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`，或缺的包 3 次 NACK 都没补回
+//! - 发现序号缺口**立即 NACK**，距上次 NACK ≥ 1.25×RTT + 10ms 仍缺就重发，最多 5 次；单个缺口超过 256 包直接放弃；
+//! - **只有确实缺包才算卡住**：最早的缺包自发现起过了 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`，或缺的包 5 次 NACK 都没补回
 //!   → 放弃这条参考链，请求关键帧（PLI），画面冻结在最后一帧直到关键帧；PLI 发出后 `max(2×RTT + 200ms, 500ms)` 内没等到关键帧就再发。
 //!   大帧按发送限速陆续到达、没有缺口时不计时（不然慢网下每个大帧、大 IDR 都会被当成卡住，形成 PLI → IDR → PLI 循环）；
 //!   没有已知缺口却组不成帧（尾包丢了、之后没有新包）时，按「最后一个包之后多久没有进展」计，同样的期限；
@@ -20,8 +20,9 @@ pub const WINDOW: u64 = 2048;
 /// 单个缺口超过这么多包就不 NACK 了（重传比关键帧还慢）
 pub const MAX_GAP: u64 = 256;
 /// 同一个包最多 NACK 几次。随机丢包 10%+ 的线路上重传包本身也会丢，3 次不够（真机 12% 丢包每 10 秒放弃 2–4 次，
-/// 每次都是 PLI + 大关键帧 + 冻结）；参照 Chrome 的 NackRequester（最多 10 次、基本不因丢包请求关键帧）
-pub const MAX_NACK_TRIES: u32 = 10;
+/// 每次都是 PLI + 大关键帧 + 冻结）；但 10 次又太多：北京↔长沙直连实测补回次数分布 [20021, 6896, 126, 4, 1]，
+/// 第 3 次以后几乎补不回，补不回的包 10 次也补不回，白等约 700ms 才放弃，拖窗口时每 10 秒冻结 2~3 秒。取 5 次
+pub const MAX_NACK_TRIES: u32 = 5;
 /// 待解码积压上限（字节）
 pub const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const START_PLI_AFTER: Duration = Duration::from_millis(300);
@@ -190,7 +191,7 @@ impl Assembler {
         self.rtt.mul_f64(1.25) + Duration::from_millis(10)
     }
 
-    /// 放弃期限。有已知缺包时耐心等 NACK 补回：`clamp(12×RTT + 100ms, 500ms, 1500ms)`（够 RTT 100ms 内重发约 10 次；
+    /// 放弃期限。有已知缺包时等 NACK 补回：`clamp(8×RTT + 100ms, 400ms, 1500ms)`（够重发 5 次；通常 5 次 NACK 用完先放弃；
     /// 等的这段时间后面的帧照常缓冲，补回后一起出，比放弃 → PLI → 大关键帧 → 拥塞再丢包快得多）。
     /// 没有已知缺包（尾包丢了、之后没新包，NACK 无从发起）时仍按短期限 `clamp(2.5×RTT + 30ms, 80ms, 700ms)`
     pub fn giveup_after(&self) -> Duration {
@@ -200,7 +201,7 @@ impl Assembler {
         if self.missing.is_empty() {
             return (self.rtt.mul_f64(2.5) + Duration::from_millis(30)).clamp(Duration::from_millis(80), Duration::from_millis(700));
         }
-        (self.rtt * 12 + Duration::from_millis(100)).clamp(Duration::from_millis(500), Duration::from_millis(1500))
+        (self.rtt * 8 + Duration::from_millis(100)).clamp(Duration::from_millis(400), Duration::from_millis(1500))
     }
 
     pub fn pli_interval(&self) -> Duration {
@@ -723,7 +724,7 @@ mod tests {
         let f1 = g.frame(false, 2500);
         let o = feed(&mut a, &[f1[0].clone(), f1[2].clone()], at(t0, 16));
         assert_eq!(o.nack.len(), 1);
-        assert_eq!(a.giveup_after(), Duration::from_millis(1500), "有缺包：12×200+100 封顶 1500ms");
+        assert_eq!(a.giveup_after(), Duration::from_millis(1500), "有缺包：8×200+100 封顶 1500ms");
         // 之后的帧照常到达，但都卡在 f1 后面
         for i in 0..10 {
             let o = feed(&mut a, &g.frame(false, 300), at(t0, 32 + i * 16));
@@ -745,7 +746,7 @@ mod tests {
     fn nack_tries_exhausted_then_give_up() {
         let mut g = Gen::new(10);
         let t0 = g.t0;
-        // 重发间隔 1.25×5+10 = 16.25ms，有缺包时放弃期限 500ms
+        // 重发间隔 1.25×5+10 = 16.25ms，有缺包时放弃期限 400ms
         let mut a2 = Assembler::new(Codec::H264);
         a2.set_rtt(Duration::from_millis(5));
         feed(&mut a2, &g.frame(true, 1000), at(t0, 0));
@@ -762,7 +763,7 @@ mod tests {
             }
         }
         assert_eq!(nacks, MAX_NACK_TRIES as usize);
-        assert!(pli_at.unwrap() < 500, "{MAX_NACK_TRIES} 次 NACK 都没补回就放弃（早于 500ms 期限）：{pli_at:?}");
+        assert!(pli_at.unwrap() < 400, "{MAX_NACK_TRIES} 次 NACK 都没补回就放弃（早于 400ms 期限）：{pli_at:?}");
     }
 
     #[test]

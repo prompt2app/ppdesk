@@ -246,9 +246,10 @@ pub async fn build(ice: &Value, net_loss: f64, events: mpsc::UnboundedSender<PcE
     // SCTP 单条消息上限与 Chrome 相同（256KB），剪贴板消息最大 200KB；webrtc-rs 默认只有 64KB
     let se = SettingEngineBuilder::new()
         .with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MAX_MESSAGE_SIZE))
-        // 中转候选晚 4 秒再接受：给端口预测打洞留时间（ppdesk_rtc::portpredict），否则中转先通就直接选中了。
-        // 直连（IPv6 / 普通打洞）通了会立刻选中，不受影响
-        .with_relay_acceptance_min_wait(Some(std::time::Duration::from_secs(4)))
+        // 中转候选晚 1.5 秒再接受：给端口预测打洞留时间（ppdesk_rtc::portpredict，控制端发完 answer 立刻发第一轮、
+        // 0.5 秒后第二轮），否则中转先通就直接选中了。直连（IPv6 / 普通打洞）通了会立刻选中，不受影响。
+        // 等太久只能走中转时启动就慢（原来 3 秒）；中转连上后还会定时试切回直连
+        .with_relay_acceptance_min_wait(Some(std::time::Duration::from_millis(1500)))
         .with_ice_connection_attempts(None, Some(40))
         .build();
     let pc = PeerConnectionBuilder::new()

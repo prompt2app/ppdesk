@@ -462,6 +462,8 @@ fn reason_arg(v: Option<Value>) -> String {
 fn viewer_close(w: WebviewWindow, app: AppHandle, core: State<Core>, v: Option<Value>) -> R<()> {
     need(&w, Role::Viewer)?;
     let r = reason_arg(v);
+    // 原因码写进日志：排查「对方已结束」到底是对方关的、网络断了还是本机关的
+    log::info!("[viewer] 查看窗口关闭 {} 原因 {r}", w.label());
     let who = core.with(|a| {
         a.sm.controller_by_label(w.label()).map(|c| {
             let id = ppdesk_core::session::fmt_id(&c.peer_id);

@@ -11,7 +11,7 @@
 //!   不用 TrackLocalStaticSample（它的时间戳按样本时长累加，和抓屏时刻对不上）。
 //! - 发送按包限速（[`Pacer`]），在单独的发送任务里做，不阻塞会话 actor（键鼠、ctrl 消息不会排在视频后面）。
 //!   速率 = max(链路估计, 2.5×目标码率, 2Mbps)，允许 10ms 的突发。链路估计（[`next_pace`]，会话每 2 秒按 RTCP RR 的丢包更新）
-//!   从 2.5×目标码率起步，没有丢包就每次 ×1.5 直到 [`PACE_MAX_BPS`]，一有丢包（≥ 1%）退回 2.5×目标码率：
+//!   从 2.5×目标码率起步，没有丢包就每次 ×1.5 直到 [`PACE_MAX_BPS`]，一有丢包（≥ 1%）或 RTT 明显上涨（排队）退回 2.5×目标码率：
 //!   弱网下一个上百 KB 的 IDR 不会一次性灌进瓶颈链路造成成片丢包；带宽充足（局域网）时大帧不再被人为拉长（审查问题：
 //!   5Mbps 档下 100KB 的帧要 64ms 才发完、后续帧排队）。
 //! - 编码线程、抓屏回调出错（panic）只让本会话以 `host-crashed` 结束（[`VideoPipeline::error`]）。
@@ -324,10 +324,14 @@ pub fn base_pace(bitrate: u32) -> u32 {
     ((bitrate as f64 * PACE_FACTOR) as u32).max(PACE_MIN_BPS)
 }
 
-/// 下一次的链路估计（bps）：`loss` 是最近 2 秒 RTCP RR 的丢包率（None = 没有数据，保持）
-pub fn next_pace(cur: u32, bitrate: u32, loss: Option<f64>) -> u32 {
+/// 下一次的链路估计（bps）：`loss` 是最近 2 秒 RTCP RR 的丢包率（None = 没有数据，保持）；
+/// `queued` = RTT 明显高于基准（瓶颈在排队，没丢包也说明发得比链路快），同样退回保守值
+pub fn next_pace(cur: u32, bitrate: u32, loss: Option<f64>, queued: bool) -> u32 {
     let base = base_pace(bitrate);
     let cur = cur.max(base);
+    if queued {
+        return base;
+    }
     match loss {
         Some(l) if l >= crate::abr::LOSS_LOW => base,
         Some(_) => ((cur as f64 * PACE_GROW) as u32).clamp(base, PACE_MAX_BPS.max(base)),
@@ -373,6 +377,27 @@ pub struct SendState {
     /// 测试丢包比例（千分比）
     pub fake_loss_permille: AtomicU32,
     pub sent_frames: AtomicU64,
+    /// 发送延迟统计（抓屏 → 最后一个包写进轨道，含编码、排队、限速），由会话定期取走：(累计 µs, 帧数, 最大 µs)
+    pub lat_sum_us: AtomicU64,
+    pub lat_n: AtomicU64,
+    pub lat_max_us: AtomicU64,
+}
+
+impl SendState {
+    fn note_latency(&self, d: Duration) {
+        let us = d.as_micros().min(u64::MAX as u128) as u64;
+        self.lat_sum_us.fetch_add(us, Ordering::Relaxed);
+        self.lat_n.fetch_add(1, Ordering::Relaxed);
+        self.lat_max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// 取走并清零发送延迟统计：(平均 ms, 最大 ms)，这段时间没发帧返回 None
+    pub fn take_latency(&self) -> Option<(u64, u64)> {
+        let n = self.lat_n.swap(0, Ordering::Relaxed);
+        let sum = self.lat_sum_us.swap(0, Ordering::Relaxed);
+        let max = self.lat_max_us.swap(0, Ordering::Relaxed);
+        (n > 0).then(|| ((sum / n + 500) / 1000, (max + 500) / 1000))
+    }
 }
 
 /// 视频发送任务：编码输出 → RTP 打包 → 限速 → 写进轨道（webrtc-rs 负责加密发送和 NACK 重传缓冲）
@@ -414,6 +439,7 @@ pub async fn send_loop(
                 break;
             }
         }
+        st.note_latency(f.ts.elapsed());
         if st.sent_frames.fetch_add(1, Ordering::Relaxed) == 0 {
             log::info!("[host] 开始发送画面 {}x{} {conn_id}", f.width, f.height);
         }
@@ -550,17 +576,28 @@ mod tests {
         let mut p = 0;
         let mut steps = 0;
         while p < PACE_MAX_BPS {
-            p = next_pace(p, b, Some(0.0));
+            p = next_pace(p, b, Some(0.0), false);
             steps += 1;
         }
         assert_eq!(p, PACE_MAX_BPS);
         assert!(steps <= 5, "约 10 秒内放到上限：{steps} 次");
-        assert_eq!(next_pace(p, b, None), p, "没有数据保持");
-        assert_eq!(next_pace(p, b, Some(0.005)), PACE_MAX_BPS, "丢包 < 1% 不退");
-        assert_eq!(next_pace(p, b, Some(0.02)), base_pace(b), "丢包就退回保守值");
+        assert_eq!(next_pace(p, b, None, false), p, "没有数据保持");
+        assert_eq!(next_pace(p, b, Some(0.005), false), PACE_MAX_BPS, "丢包 < 1% 不退");
+        assert_eq!(next_pace(p, b, Some(0.02), false), base_pace(b), "丢包就退回保守值");
         // hd 档 12Mbps：保守值 30Mbps，放宽到 50Mbps
-        assert_eq!(next_pace(0, 12_000_000, Some(0.0)), 45_000_000);
-        assert_eq!(next_pace(45_000_000, 12_000_000, Some(0.0)), PACE_MAX_BPS);
+        assert_eq!(next_pace(0, 12_000_000, Some(0.0), false), 45_000_000);
+        assert_eq!(next_pace(45_000_000, 12_000_000, Some(0.0), false), PACE_MAX_BPS);
+        assert_eq!(next_pace(PACE_MAX_BPS, b, Some(0.0), true), base_pace(b), "RTT 在涨（排队）也退回保守值");
+    }
+
+    #[test]
+    fn send_latency_stats() {
+        let st = SendState::default();
+        assert_eq!(st.take_latency(), None);
+        st.note_latency(Duration::from_millis(20));
+        st.note_latency(Duration::from_millis(60));
+        assert_eq!(st.take_latency(), Some((40, 60)));
+        assert_eq!(st.take_latency(), None, "取走后清零");
     }
 
     #[test]

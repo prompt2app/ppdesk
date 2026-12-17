@@ -20,6 +20,9 @@ pub const MAX_HOST_PENDING: usize = 10;
 pub const MAX_PENDING_PER_PEER: usize = 2;
 pub const MAX_CONTROLLER_PENDING: usize = 5;
 pub const MAX_ATTEMPTS_PER_CONN: u32 = 5;
+/// 信令离线时最多暂存多少条 signal、多久之内的才补发（服务器对断线会话只保留 30 秒）
+const PENDING_SIGNAL_MAX: usize = 200;
+const PENDING_SIGNAL_TTL_MS: u64 = 20_000;
 pub const FAIL_WINDOW_MS: u64 = 10 * 60 * 1000;
 pub const FAIL_LIMIT: usize = 10;
 pub const LOCK_MS: u64 = 10 * 60 * 1000;
@@ -34,7 +37,7 @@ pub const MAX_SIGNAL_BYTES: usize = 60 * 1024;
 
 const RESERVED_KINDS: [&str; 3] = ["challenge", "auth", "auth-result"];
 /// punch：端口预测打洞的目标（控制端公网出口），见 ppdesk-rtc 的 portpredict
-pub const VIEWER_KINDS: [&str; 4] = ["answer", "ice", "hangup", "punch"];
+pub const VIEWER_KINDS: [&str; 5] = ["answer", "ice", "hangup", "punch", "renegotiate"];
 pub const HOST_KINDS: [&str; 3] = ["offer", "ice", "hangup"];
 /// 原生控制端出错结束时交给页面的原因（页面没有对应的代码，按「原因：…」原样显示）
 pub fn native_failed_reason() -> &'static str {
@@ -262,6 +265,8 @@ pub struct SessionManager {
     global_failures: Vec<u64>,
     pub global_lock_until: u64,
     pending_byes: Vec<Value>,
+    /// 信令离线期间发不出去的 signal（发出时刻 ms, 消息）：重新上线后补发还没过期的
+    pending_signals: std::sync::Mutex<Vec<(u64, Value)>>,
     presence: HashMap<String, bool>,
     effects: Vec<Effect>,
     /// 是否尝试原生控制端（外层按平台能力和 PPDESK_VIEWER 设置）
@@ -338,6 +343,7 @@ impl SessionManager {
             global_failures: vec![],
             global_lock_until: 0,
             pending_byes: vec![],
+            pending_signals: Default::default(),
             presence: HashMap::new(),
             effects: vec![],
             native_viewer: false,
@@ -408,7 +414,20 @@ impl SessionManager {
     }
 
     fn send_signal(&self, conn_id: &str, data: Value) -> bool {
-        self.transport.send(&json!({"type": "signal", "connId": conn_id, "data": data}))
+        let msg = json!({"type": "signal", "connId": conn_id, "data": data});
+        if self.transport.send(&msg) {
+            return true;
+        }
+        // 信令正在重连（如切换网络）：先存着，上线后补发；服务器对已建立的会话保留 30 秒
+        let mut q = self.pending_signals.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < PENDING_SIGNAL_MAX {
+            q.push((self.now(), msg));
+        }
+        false
+    }
+
+    pub fn pending_signals(&self) -> usize {
+        self.pending_signals.lock().map(|q| q.len()).unwrap_or(0)
     }
 
     fn send_bye(&mut self, conn_id: &str, reason: &str) -> bool {
@@ -485,6 +504,13 @@ impl SessionManager {
         let byes = std::mem::take(&mut self.pending_byes);
         for m in byes {
             self.transport.send(&m);
+        }
+        let sigs = std::mem::take(&mut *self.pending_signals.lock().unwrap_or_else(|e| e.into_inner()));
+        let now = self.now();
+        for (t, m) in sigs {
+            if now.saturating_sub(t) <= PENDING_SIGNAL_TTL_MS {
+                self.transport.send(&m);
+            }
         }
         for h in self.hosts.iter().filter(|h| h.state == HState::Active) {
             self.transport.send(&json!({"type": "session-active", "connId": h.conn_id}));
@@ -798,6 +824,12 @@ impl SessionManager {
                     return;
                 }
                 let sdp = data.get("sdp").cloned().unwrap_or(Value::Null);
+                // rebind：被控端判断是网络中断，要求控制端 ICE 重启时重新绑定网卡（切网后旧网卡的套接字已失效）；
+                // 只在为真时带上，老格式不变
+                let mut msg = json!({"kind": "offer", "sdp": sdp.clone()});
+                if data.get("rebind").and_then(|v| v.as_bool()) == Some(true) {
+                    msg["rebind"] = json!(true);
+                }
                 let c = &mut self.controllers[i];
                 if self.native_viewer && !c.no_native && c.native == NativeState::Off {
                     c.native = NativeState::Pending { offer: sdp.clone(), ice: vec![] };
@@ -807,7 +839,23 @@ impl SessionManager {
                     self.fx(Effect::NativeOffer { label, conn_id, sdp: sdp_text(Some(&sdp)).to_string(), ice_servers });
                     return;
                 }
-                self.deliver_viewer(&conn_id, json!({"kind": "offer", "sdp": sdp}));
+                // 连接中途被控端重启 ICE（网络断了重连、从中转切回直连）会再发 offer：原生控制端在跑就交给它回 answer；
+                // 还在等原生结果时换掉存着的 offer（之前的候选属于旧的 ICE 凭据，一并丢掉）
+                match &mut c.native {
+                    NativeState::Active => {
+                        let label = c.label.clone();
+                        log::info!("[session] 被控端重新协商网络（ICE 重启） {conn_id}");
+                        self.fx(Effect::NativeSignal { label, data: msg });
+                        return;
+                    }
+                    NativeState::Pending { offer, ice } => {
+                        *offer = sdp;
+                        ice.clear();
+                        return;
+                    }
+                    NativeState::Off => {}
+                }
+                self.deliver_viewer(&conn_id, msg);
             }
             _ => {
                 // 其余消息（ice / hangup / toast 等）只在认证通过后转给 viewer
@@ -1577,7 +1625,12 @@ impl SessionManager {
                 self.end_host(conn_id, "insecure", true);
                 return;
             };
-            json!({"kind": "offer", "sdp": data.get("sdp").cloned().unwrap_or(Value::Null), "fmac": fmac})
+            let mut out = json!({"kind": "offer", "sdp": data.get("sdp").cloned().unwrap_or(Value::Null), "fmac": fmac});
+            // ICE 重启时要求控制端重新绑定网卡（见 ppdesk-host 的 restart_ice）
+            if data.get("rebind") == Some(&Value::Bool(true)) {
+                out["rebind"] = json!(true);
+            }
+            out
         } else {
             data.clone()
         };

@@ -87,6 +87,25 @@ pub trait Decoder: Send {
     fn name(&self) -> String;
 }
 
+/// 外部 H.264 解码器工厂（移动端用）：mac / Windows 之外的平台由宿主注册，如 iOS VideoToolbox、Android MediaCodec、openh264
+pub type H264Factory = fn() -> Result<Box<dyn Decoder>, String>;
+
+#[cfg(not(any(target_os = "macos", windows)))]
+static H264_FACTORY: std::sync::OnceLock<H264Factory> = std::sync::OnceLock::new();
+
+/// 注册外部 H.264 解码器（只能注册一次；mac / Windows 用内置解码器，调用无效、返回 false）
+pub fn set_h264_decoder(f: H264Factory) -> bool {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        H264_FACTORY.set(f).is_ok()
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let _ = f;
+        false
+    }
+}
+
 /// 本构建能解的编码（按偏好顺序之外的能力判断；answer 按 offer 的顺序选第一个能解的）
 pub fn supported(c: Codec) -> bool {
     // 测试开关：模拟 Windows N（没有 H.264 解码器）
@@ -100,7 +119,7 @@ pub fn supported(c: Codec) -> bool {
         #[cfg(windows)]
         Codec::H264 => crate::win::h264_available(),
         #[cfg(not(any(target_os = "macos", windows)))]
-        Codec::H264 => false,
+        Codec::H264 => H264_FACTORY.get().is_some(),
         Codec::Vp8 => crate::vpx::available(),
     }
 }
@@ -116,7 +135,10 @@ pub fn create(c: Codec) -> Result<Box<dyn Decoder>, String> {
         #[cfg(windows)]
         Codec::H264 => crate::win::mf::MfDecoder::new().map(|d| Box::new(d) as Box<dyn Decoder>),
         #[cfg(not(any(target_os = "macos", windows)))]
-        Codec::H264 => Err("本平台没有原生 H.264 解码".into()),
+        Codec::H264 => match H264_FACTORY.get() {
+            Some(f) => f(),
+            None => Err("本平台没有原生 H.264 解码".into()),
+        },
         Codec::Vp8 => crate::vpx::VpxDecoder::new().map(|d| Box::new(d) as Box<dyn Decoder>),
     }
 }

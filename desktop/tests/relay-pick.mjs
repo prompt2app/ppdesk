@@ -3,7 +3,7 @@
 // 线上：node desktop/tests/relay-pick.mjs --prod --hold 15（不需要 TURN_SECRET）；--server wss://ppdesk.prompt2app.cn 测国内入口（同时加 --prod）
 // 运行：TURN_SECRET=… RELAY_POOL=主机:名额,主机（或 RELAY_URLS=turn:…,turn:…）node desktop/tests/relay-pick.mjs --server-dir <server 目录>
 // 下面是从 relay-full.mjs 复制的测试框架。原说明：中转名额已满（MAX_RELAY_SESSIONS）的端到端测试：本地信令服务器（中转上限 1）+ Rust 被控端（测试画面）+ Rust 控制端（只走中转）。
-//   1. 中转没满：控制端只走中转、本地没有 TURN → 连不上，提示「无法建立点对点连接」（对照）
+//   1. 中转没满：控制端只走中转、本地没有 TURN → 连不上，提示「无法建立连接」（对照）
 //   2. 先用两个 WebSocket 假设备占住唯一的中转名额（session-relay on:true）→ 控制端收到 relay-full，
 //      连不上时提示「免费服务器使用人数已满」
 // 运行：node desktop/tests/relay-full.mjs --server-dir <含 MAX_RELAY_SESSIONS 的 server 目录>

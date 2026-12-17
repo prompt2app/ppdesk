@@ -1,5 +1,5 @@
 // 中转名额已满（MAX_RELAY_SESSIONS）的端到端测试：本地信令服务器（中转上限 1）+ Rust 被控端（测试画面）+ Rust 控制端（只走中转）。
-//   1. 中转没满：控制端只走中转、本地没有 TURN → 连不上，提示「无法建立点对点连接」（对照）
+//   1. 中转没满：控制端只走中转、本地没有 TURN → 连不上，提示「无法建立连接」（对照）
 //   2. 先用两个 WebSocket 假设备占住唯一的中转名额（session-relay on:true）→ 控制端收到 relay-full，
 //      连不上时提示「免费服务器使用人数已满」
 // 运行：node desktop/tests/relay-full.mjs --server-dir <含 MAX_RELAY_SESSIONS 的 server 目录>
@@ -120,7 +120,7 @@ async function main() {
 
   // 1. 中转没满（对照）
   let r = await connectOnce(ctl, host);
-  check('中转没满、只走中转又没有 TURN：提示无法建立点对点连接', /无法建立点对点连接/.test(r.title), r.title);
+  check('中转没满、只走中转又没有 TURN：提示无法建立连接', /无法建立连接/.test(r.title), r.title);
 
   // 2. 占满中转名额
   const fa = await fakeDevice();

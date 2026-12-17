@@ -183,14 +183,16 @@ impl AbrState {
     }
 
     /// RTT 是否明显高于最小值（在排队 = 拥塞）
-    fn queued(&self, rtt: Option<u64>) -> bool {
+    pub fn queued(&self, rtt: Option<u64>) -> bool {
         match (self.rtt_base, rtt) {
             (Some(b), Some(r)) => (r as f64) > b as f64 + QUEUE_MS.max(b as f64 * QUEUE_RATIO),
             _ => false,
         }
     }
 
-    /// 与 rtc-common.js abrStep 相同（含随机丢包判断，有 RTT 时才判断）
+    /// 与 rtc-common.js abrStep 相同（含随机丢包判断，有 RTT 时才判断），只多一条：
+    /// RTT 明显上涨（排队）时即使没丢包也降一档。IPv6 直连等缓冲大的链路发超了往往不丢包，只是排队越来越长
+    /// （实测拖窗口时延迟 50ms → 1s），只看丢包永远不降。Electron 版有浏览器自带的拥塞控制，不需要这条。
     pub fn step_rtt(&self, loss: Option<f64>, rtt: Option<u64>, now: u64) -> (AbrState, bool, Action) {
         let mut next = *self;
         let Some(loss) = loss.filter(|l| l.is_finite()) else { return (next, false, Action::Hold) };
@@ -242,6 +244,12 @@ impl AbrState {
                 }
                 next.probe = Some((from, loss));
             }
+            let changed = next.bitrate != self.bitrate;
+            return (next, changed, if changed { Action::Down } else { Action::Hold });
+        }
+        if queued {
+            next.bitrate = floor_of(next.ceiling).max(js_round(next.bitrate as f64 * DOWN_FACTOR) as u32);
+            next.good_since = None;
             let changed = next.bitrate != self.bitrate;
             return (next, changed, if changed { Action::Down } else { Action::Hold });
         }
@@ -392,6 +400,24 @@ mod tests {
         assert!(!q.random);
         let (_, _, a) = s.step_rtt(Some(0.4), Some(45), 62_000);
         assert_eq!(a, Action::Down, "丢包 > 25% 一律当拥塞");
+    }
+
+    #[test]
+    fn queueing_without_loss_steps_down() {
+        let mut s = AbrState::new(5_000_000);
+        for t in 0..5 {
+            s = s.step_rtt(Some(0.0), Some(20), t * 2000).0;
+        }
+        let (h, ch, _) = s.step_rtt(Some(0.0), Some(45), 10_000);
+        assert!(!ch && h.bitrate == 5_000_000, "涨了 25ms 不到阈值（30ms）");
+        let (d, ch, a) = h.step_rtt(Some(0.0), Some(180), 12_000);
+        assert!(ch && a == Action::Down && d.bitrate == 3_500_000, "没丢包但 RTT 涨到 180ms：降");
+        let (d2, _, a) = d.step_rtt(Some(0.0), Some(120), 14_000);
+        assert_eq!((a, d2.bitrate), (Action::Down, 2_450_000), "还在排队：继续降");
+        let (r, ch, _) = d2.step_rtt(Some(0.0), Some(22), 16_000);
+        assert!(!ch && r.good_since == Some(16_000), "排队消了：开始计时回升");
+        let (_, _, a) = AbrState::new(5_000_000).step_rtt(Some(0.0), Some(500), 0);
+        assert_eq!(a, Action::Hold, "第一次测量就是基准，不算排队");
     }
 
     #[test]

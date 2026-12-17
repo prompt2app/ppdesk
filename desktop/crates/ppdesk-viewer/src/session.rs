@@ -15,10 +15,11 @@ use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtcp::transport_feedbacks::transport_layer_nack::{nack_pairs_from_sequence_numbers, TransportLayerNack};
 use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+use rtc::peer_connection::transport::RTCIceCandidate;
 use rtc::statistics::report::RTCStatsReportEntry;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -33,6 +34,14 @@ use webrtc::peer_connection::{
 /// 页面接上之前最多排队的事件数（超过后丢最早的 dc 消息之外的事件也没有意义：直接结束排队）
 const MAX_PAGE_QUEUE: usize = 4000;
 /// 页面一次发来的二进制数据按这个大小切成 DataChannel 消息（与 rtc-common.js 的文件分片相同）
+/// 视频看门狗：连接已通、但连续这么久一个视频 RTP 包都没收到，就认为视频断了。
+/// 被控端画面静止时也按 IDLE_FPS（5fps）补帧，正常情况下不会有这么长的空档
+const VIDEO_STALL_MS: u64 = 5_000;
+/// 连接刚恢复（connected）后先等这么久，给 ICE 重启后的视频留出恢复时间，再判断是否断流
+const VIDEO_STALL_GRACE_MS: u64 = 3_000;
+/// 看门狗第 n 次请求恢复后，至少隔多久才能发下一次（最后一档一直重复）
+const VIDEO_STALL_BACKOFF_MS: [u64; 3] = [10_000, 20_000, 30_000];
+
 pub const BIN_CHUNK: usize = 16 * 1024;
 
 pub struct ViewerConfig {
@@ -178,9 +187,14 @@ struct Shared {
     rtt_src: AtomicU32,
     /// 对方视频流的 SSRC（NACK / PLI 的 media_ssrc）
     ssrc: AtomicU32,
+    /// 最近一次收到视频 RTP 包的时间（now_ms，0 = 还没收到过），视频看门狗用
+    last_rtp_ms: AtomicU64,
     conn_id: String,
     /// answer 里协商了 FlexFEC（统计 ppdeskNative.flexfec）
     fec: bool,
+    /// ICE 服务器与是否只走中转：被控端重启 ICE 后再做一次端口预测打洞要用
+    ice_servers: Value,
+    relay_only: bool,
 }
 
 impl Shared {
@@ -324,9 +338,12 @@ impl ViewerSession {
             closed: AtomicBool::new(false),
             rtt_ms: AtomicU32::new(0),
             rtt_src: AtomicU32::new(0),
+            last_rtp_ms: AtomicU64::new(0),
             ssrc: AtomicU32::new(0),
             conn_id: cfg.conn_id.clone(),
             fec: fec_on,
+            ice_servers: cfg.ice_servers.clone(),
+            relay_only: cfg.relay_only,
         });
         env.send_signal(json!({"kind": "answer", "sdp": sdp}));
         log::info!(
@@ -341,7 +358,7 @@ impl ViewerSession {
         let sh = shared.clone();
         let tx_out = tx.clone();
         let task = tokio::spawn(async move {
-            let mut actor = Actor { sh, tx: tx.clone(), track: None, tasks: vec![], rtt: RttTrack::default() };
+            let mut actor = Actor { sh, tx: tx.clone(), track: None, tasks: vec![], rtt: RttTrack::default(), local_ips: ppdesk_rtc::ifbind::local_ips(), connected_at: None, stall: VideoStall::default() };
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -362,7 +379,7 @@ impl ViewerSession {
         self.shared.codec
     }
 
-    /// 对方发来的信令（ice）
+    /// 对方发来的信令（ice；被控端重启 ICE 时还有 offer）
     pub fn signal(&self, data: Value) {
         let _ = self.tx.send(Ev::Signal(data));
     }
@@ -463,6 +480,24 @@ struct Actor {
     track: Option<Arc<dyn TrackRemote>>,
     tasks: Vec<JoinHandle<()>>,
     rtt: RttTrack,
+    /// 本机可用地址（每秒查一次网卡）：变了说明换了网络（换 Wi-Fi、手机热点），旧套接字已失效，要请被控端马上重新协商
+    local_ips: Option<Vec<std::net::IpAddr>>,
+    /// 连接进入 connected 的时间（now_ms）；不是 connected 时为 None
+    connected_at: Option<u64>,
+    stall: VideoStall,
+}
+
+/// 视频看门狗状态：连接通着（数据通道、光标都正常）但视频 RTP 断了——
+/// 切网后 ICE 重启，数据通道跟着恢复了，视频却没恢复，画面冻住只剩光标在动。
+/// 这时请被控端带重新绑定做一次 ICE 重启，并按退避间隔重试，直到视频恢复
+#[derive(Default)]
+struct VideoStall {
+    /// 本次断流已请求恢复的次数（视频恢复后清零）
+    kicks: u32,
+    /// 下一次允许请求恢复的时间（now_ms）
+    next_at: u64,
+    /// 本次断流已经记过日志
+    logged: bool,
 }
 
 /// RTT 来源（SPEC-RS §18.6）：ICE 候选对的 currentRoundTripTime（webrtc-rs 目前常报 0）与页面 ctrl ping/pong 的往返时间，
@@ -507,23 +542,59 @@ impl RttTrack {
 }
 
 impl Actor {
+    /// 被控端重启 ICE（网络断了重连、从中转切回直连）发来的新 offer：只换 ICE 凭据和候选，
+    /// DTLS / 数据通道 / 视频轨都不变，所以照常回 answer 即可（指纹在 core 已核对过 fmac，这里再核对一遍与 SDP 一致）
+    async fn on_restart_offer(&mut self, data: &Value) {
+        let Some(sdp) = data.get("sdp").and_then(Value::as_str) else { return };
+        // 被控端判断是否要重新绑定套接字（网络中断 / 控制端换了网络），探测直连的重启不动正在用的通路
+        let rebind = data.get("rebind").and_then(Value::as_bool).unwrap_or(false);
+        self.sh.pc.set_rebind_on_ice_restart(rebind).await;
+        let res = async {
+            let desc = RTCSessionDescription::offer(sdp.to_string()).map_err(|e| format!("offer 无效：{e}"))?;
+            ppdesk_rtc::check_fingerprints(&desc)?;
+            self.sh.pc.set_remote_description(desc).await.map_err(|e| format!("setRemoteDescription 失败：{e}"))?;
+            let answer = self.sh.pc.create_answer(None).await.map_err(|e| format!("createAnswer 失败：{e}"))?;
+            self.sh.pc.set_local_description(answer).await.map_err(|e| format!("setLocalDescription 失败：{e}"))?;
+            self.sh.pc.local_description().await.map(|d| d.sdp).ok_or_else(|| "没有本地描述".to_string())
+        }
+        .await;
+        match res {
+            Ok(sdp) => {
+                self.sh.env.send_signal(json!({"kind": "answer", "sdp": sdp}));
+                log::info!("[viewer] 被控端重启 ICE，已回 answer {}", self.sh.conn_id);
+                if !self.sh.relay_only {
+                    spawn_punch(Arc::downgrade(&self.sh), self.sh.ice_servers.clone());
+                }
+            }
+            // 回不了 answer 被控端会一直等，到重连时限后结束会话；这里只记日志
+            Err(e) => log::warn!("[viewer] 处理 ICE 重启的 offer 失败 {}：{e}", self.sh.conn_id),
+        }
+    }
+
     async fn on_event(&mut self, ev: Ev) {
         match ev {
             Ev::State(s) => {
+                if s == RTCPeerConnectionState::Connected {
+                    self.connected_at.get_or_insert_with(now_ms);
+                } else {
+                    self.connected_at = None;
+                }
                 log::info!("[viewer] 原生连接状态 {s} {}", self.sh.conn_id);
                 self.sh.page("native:state", json!({"connectionState": s.to_string()}));
             }
             Ev::Ice(s) => self.sh.page("native:ice", json!({"iceConnectionState": s.to_string()})),
             Ev::Candidate(c) => self.sh.env.send_signal(json!({"kind": "ice", "candidate": c})),
-            Ev::Signal(data) => {
-                if data.get("kind").and_then(Value::as_str) == Some("ice") {
+            Ev::Signal(data) => match data.get("kind").and_then(Value::as_str) {
+                Some("ice") => {
                     if let Some(init) = data.get("candidate").and_then(ppdesk_rtc::candidate_init) {
                         if let Err(e) = self.sh.pc.add_ice_candidate(init).await {
                             log::debug!("[viewer] addIceCandidate 失败 {e}");
                         }
                     }
                 }
-            }
+                Some("offer") => self.on_restart_offer(&data).await,
+                _ => {}
+            },
             Ev::Dc(dc) => self.on_dc(dc).await,
             Ev::DcEvent(label, e) => match e {
                 DataChannelEvent::OnMessage(m) => {
@@ -582,6 +653,7 @@ impl Actor {
             while let Some(ev) = t.poll().await {
                 if let TrackRemoteEvent::OnRtpPacket(p) = ev {
                     sh.ssrc.store(p.header.ssrc, Ordering::Relaxed);
+                    sh.last_rtp_ms.store(now_ms(), Ordering::Relaxed);
                     let pkt = RtpIn {
                         seq: p.header.sequence_number,
                         ts: p.header.timestamp,
@@ -632,22 +704,62 @@ impl Actor {
     }
 
     async fn on_tick(&mut self) {
+        self.check_local_net();
+        self.check_video_stall(now_ms());
         let report = self.sh.pc.get_stats(Instant::now(), StatsSelector::None).await;
-        let mut selected = String::new();
-        for e in report.iter() {
-            if let RTCStatsReportEntry::Transport(t) = e {
-                selected = t.selected_candidate_pair_id.clone();
-            }
-        }
+        let Some(selected) = selected_pair_id(&self.sh).await else { return self.apply_rtt() };
         for e in report.iter() {
             if let RTCStatsReportEntry::IceCandidatePair(p) = e {
-                let sel = if selected.is_empty() { p.nominated } else { p.stats.id == selected };
-                if sel && p.current_round_trip_time > 0.0 {
+                if p.stats.id == selected && p.current_round_trip_time > 0.0 {
                     self.rtt.ice_ms = Some((p.current_round_trip_time * 1000.0).round().max(1.0) as u32);
                 }
             }
         }
         self.apply_rtt();
+    }
+
+    /// 本机地址变了：请被控端立即重启 ICE 并重新绑定套接字（被控端始终是 offer 方），页面显示「本机网络已切换」
+    fn check_local_net(&mut self) {
+        let Some(now) = ppdesk_rtc::ifbind::local_ips() else { return };
+        let Some(prev) = self.local_ips.replace(now.clone()) else { return };
+        if prev == now {
+            return;
+        }
+        let fmt = |v: &[std::net::IpAddr]| v.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        log::info!("[viewer] 本机网络变化：[{}] → [{}]，请被控端重新协商 {}", fmt(&prev), fmt(&now), self.sh.conn_id);
+        // 地址只少不多（网线拔了、Wi-Fi 断了还没连上新的）时也发：被控端会等新 answer，新地址出现时会再发一次
+        self.sh.env.send_signal(json!({"kind": "renegotiate", "reason": "local-network-changed"}));
+        self.sh.page("native:net-changed", json!({"online": !now.is_empty()}));
+    }
+
+    /// 视频看门狗（见 [`VideoStall`]）：连接已通满 VIDEO_STALL_GRACE_MS、收到过视频、但已 VIDEO_STALL_MS 没收到 RTP 时，
+    /// 请被控端重新协商（reason = video-stalled，被控端会两端都重新绑定套接字并发关键帧）
+    fn check_video_stall(&mut self, now: u64) {
+        let last = self.sh.last_rtp_ms.load(Ordering::Relaxed);
+        let gap = now.saturating_sub(last);
+        if last == 0 || gap < VIDEO_STALL_MS {
+            if self.stall.kicks > 0 || self.stall.logged {
+                log::info!("[viewer] 视频已恢复（看门狗请求过 {} 次） {}", self.stall.kicks, self.sh.conn_id);
+            }
+            self.stall = VideoStall::default();
+            return;
+        }
+        // 连接没通由被控端的 ICE 重启负责；刚通时给视频一点恢复时间
+        let Some(since) = self.connected_at else { return };
+        if now.saturating_sub(since) < VIDEO_STALL_GRACE_MS || now < self.stall.next_at {
+            return;
+        }
+        let n = self.stall.kicks as usize;
+        self.stall.kicks += 1;
+        self.stall.logged = true;
+        self.stall.next_at = now + VIDEO_STALL_BACKOFF_MS[n.min(VIDEO_STALL_BACKOFF_MS.len() - 1)];
+        log::warn!(
+            "[viewer] 连接正常但已 {:.1} 秒没收到视频，请被控端重新协商（第 {} 次） {}",
+            gap as f64 / 1000.0,
+            self.stall.kicks,
+            self.sh.conn_id
+        );
+        self.sh.env.send_signal(json!({"kind": "renegotiate", "reason": "video-stalled"}));
     }
 
     fn apply_rtt(&mut self) {
@@ -678,11 +790,12 @@ impl Actor {
     }
 }
 
-/// 端口预测打洞（见 ppdesk_rtc::portpredict）：查本机各公网出口当前的端口，分两轮发给被控端。
+/// 端口预测打洞（见 ppdesk_rtc::portpredict）：查本机各公网出口当前的端口，分两轮发给被控端
+/// （发完 answer 立刻一轮、0.5 秒后再一轮：被控端只等 1.5 秒就接受中转，见 ppdesk-host rtc_conn）。
 /// 被控端已经直连（IPv6 / 普通打洞成功）时会忽略；会话结束了就不再发
 fn spawn_punch(sh: std::sync::Weak<Shared>, ice: Value) {
     tokio::spawn(async move {
-        for (round, wait_ms) in [(1u32, 400u64), (2, 1500)] {
+        for (round, wait_ms) in [(1u32, 0u64), (2, 500)] {
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             let ice2 = ice.clone();
             let Ok(exits) = tokio::task::spawn_blocking(move || ppdesk_rtc::portpredict::probe_exits(&ice2)).await else { return };
@@ -716,8 +829,71 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
+/// ICE 当前真正在用的候选对在统计里的 id。webrtc-rs 的统计只增不删：ICE 重启（切网、探测直连）后，
+/// 旧网络的候选对和候选还留着、nominated 也还是 true，transport 的 selectedCandidatePairId 也可能停在旧的上，
+/// 页面会把已经不通的旧直连当成当前线路（实际走着中转却显示「直连 · IPv6」）。以 ICE agent 的选中对为准
+async fn selected_pair_id(sh: &Shared) -> Option<String> {
+    selected_pair(sh).await.map(|p| p.id)
+}
+
+/// ICE agent 当前真正在用的候选对（stats 里的 id 格式）及两端候选
+struct SelectedPair {
+    id: String,
+    local: Value,
+    remote: Value,
+}
+
+async fn selected_pair(sh: &Shared) -> Option<SelectedPair> {
+    let sctp = sh.pc.sctp().await?;
+    let pair = sctp.transport().ice_transport().get_selected_candidate_pair().await.ok().flatten()?;
+    let cand = |c: &RTCIceCandidate, typ: &str| {
+        json!({
+            "type": typ, "id": c.id, "address": c.address, "port": c.port,
+            "protocol": c.protocol.to_string(), "candidateType": c.typ.to_string(),
+        })
+    };
+    Some(SelectedPair {
+        id: format!("RTCIceCandidatePair_{}_{}", pair.local().id, pair.remote().id),
+        local: cand(pair.local(), "local-candidate"),
+        remote: cand(pair.remote(), "remote-candidate"),
+    })
+}
+
+/// 统计里只留当前选中的候选对（标 selected / nominated），transport 的 selectedCandidatePairId 指向它；
+/// ICE 还没选中（正在重启 / 重连）时去掉全部候选对，页面就不会显示旧线路。
+/// 候选本身全部保留（页面靠各 relay 候选的地址认出「经中转来的 prflx」）；选中对的某一端不在统计里
+/// （对方的检查先于它的候选到达、agent 临时建的 prflx，webrtc-rs 不登记进统计）就用 agent 给的补上
+fn keep_selected_pair(out: &mut Vec<Value>, sel: Option<&SelectedPair>) {
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let has = |out: &Vec<Value>, typ: &str, id: &str| out.iter().any(|v| s(v, "type").as_deref() == Some(typ) && s(v, "id").as_deref() == Some(id));
+    let pair_id = sel.filter(|p| has(out, "candidate-pair", &p.id)).map(|p| p.id.clone()).unwrap_or_default();
+    out.retain(|v| s(v, "type").as_deref() != Some("candidate-pair") || (!pair_id.is_empty() && s(v, "id").as_deref() == Some(pair_id.as_str())));
+    if let Some(p) = sel.filter(|_| !pair_id.is_empty()) {
+        for c in [&p.local, &p.remote] {
+            let (typ, id) = (s(c, "type").unwrap_or_default(), s(c, "id").unwrap_or_default());
+            if !has(out, &typ, &id) {
+                out.push(c.clone());
+            }
+        }
+    }
+    for v in out.iter_mut() {
+        let Some(o) = v.as_object_mut() else { continue };
+        match o.get("type").and_then(Value::as_str) {
+            Some("transport") => {
+                o.insert("selectedCandidatePairId".into(), json!(pair_id));
+            }
+            Some("candidate-pair") => {
+                o.insert("selected".into(), json!(true));
+                o.insert("nominated".into(), json!(true));
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn stats_json(sh: &Shared) -> Value {
     let report = sh.pc.get_stats(Instant::now(), StatsSelector::None).await;
+    let selected = selected_pair(sh).await;
     let ps = sh.pipeline.lock().ok().and_then(|p| p.as_ref().map(Pipeline::stats)).unwrap_or_default();
     let rtt_src = match sh.rtt_src.load(Ordering::Relaxed) {
         1 => "ice",
@@ -755,6 +931,7 @@ async fn stats_json(sh: &Shared) -> Value {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         out.push(merge_inbound(json!({"id": "IT-native", "type": "inbound-rtp", "timestamp": now}), &ps, sh.codec, rtt_src));
     }
+    keep_selected_pair(&mut out, selected.as_ref());
     Value::Array(out)
 }
 
@@ -846,6 +1023,53 @@ fn merge_inbound(mut v: Value, ps: &PipeStats, codec: Codec, rtt_src: &str) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stale_stats() -> Vec<Value> {
+        vec![
+            json!({"type": "transport", "id": "T", "selectedCandidatePairId": "RTCIceCandidatePair_v6_pv6"}),
+            json!({"type": "candidate-pair", "id": "RTCIceCandidatePair_v6_pv6", "localCandidateId": "v6", "remoteCandidateId": "pv6", "nominated": true}),
+            json!({"type": "candidate-pair", "id": "RTCIceCandidatePair_relay_srflx", "localCandidateId": "relay", "remoteCandidateId": "srflx", "nominated": true}),
+            json!({"type": "local-candidate", "id": "v6"}),
+            json!({"type": "local-candidate", "id": "relay"}),
+            json!({"type": "remote-candidate", "id": "pv6"}),
+            json!({"type": "remote-candidate", "id": "srflx"}),
+            json!({"type": "inbound-rtp", "id": "IT"}),
+        ]
+    }
+
+    fn sel(id: &str, local: Value, remote: Value) -> SelectedPair {
+        SelectedPair { id: id.into(), local, remote }
+    }
+
+    #[test]
+    fn stats_keep_only_agent_selected_pair() {
+        let mut out = stale_stats();
+        let p = sel("RTCIceCandidatePair_relay_srflx", json!({"type": "local-candidate", "id": "relay"}), json!({"type": "remote-candidate", "id": "srflx"}));
+        keep_selected_pair(&mut out, Some(&p));
+        let ids: Vec<&str> = out.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["T", "RTCIceCandidatePair_relay_srflx", "v6", "relay", "pv6", "srflx", "IT"]);
+        assert_eq!(out[0]["selectedCandidatePairId"], "RTCIceCandidatePair_relay_srflx");
+        assert_eq!(out[1]["selected"], true);
+
+        // ICE 还没选中（重启中）：旧候选对全部去掉，transport 不指向任何候选对
+        let mut out = stale_stats();
+        keep_selected_pair(&mut out, None);
+        let ids: Vec<&str> = out.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["T", "v6", "relay", "pv6", "srflx", "IT"]);
+        assert_eq!(out[0]["selectedCandidatePairId"], "");
+    }
+
+    #[test]
+    fn stats_fill_unregistered_prflx_end() {
+        let mut out = stale_stats();
+        out.push(json!({"type": "candidate-pair", "id": "RTCIceCandidatePair_relay_px", "localCandidateId": "relay", "remoteCandidateId": "px"}));
+        let remote = json!({"type": "remote-candidate", "id": "px", "address": "1.2.3.4", "candidateType": "prflx"});
+        let p = sel("RTCIceCandidatePair_relay_px", json!({"type": "local-candidate", "id": "relay"}), remote.clone());
+        keep_selected_pair(&mut out, Some(&p));
+        assert_eq!(out.iter().filter(|v| v["type"] == "candidate-pair").count(), 1);
+        assert_eq!(out.iter().filter(|v| v["id"] == "relay").count(), 1);
+        assert!(out.contains(&remote));
+    }
 
     const CHROME_OFFER: &str = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
 m=video 9 UDP/TLS/RTP/SAVPF 96 97 102 103 45\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n\

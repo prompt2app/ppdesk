@@ -96,7 +96,7 @@
     var mode = false;
     var current = null;
     var CHUNK_FLUSH = 256 * 1024;
-    var EVENTS = ['native:state', 'native:ice', 'native:dc-open', 'native:dc-msg', 'native:dc-close', 'native:video', 'native:first-frame'];
+    var EVENTS = ['native:state', 'native:ice', 'native:dc-open', 'native:dc-msg', 'native:dc-close', 'native:video', 'native:first-frame', 'native:net-changed'];
 
     var style = document.createElement('style');
     style.textContent =
@@ -312,6 +312,9 @@
           if (c2) { delete this._channels[d.label]; c2._closed(); }
         } else if (ev === 'native:video') {
           this._setVideoSize(d.width | 0, d.height | 0);
+        } else if (ev === 'native:net-changed') {
+          // 本机换了网络：原生侧已请被控端重新协商，页面据此显示「本机网络已切换，正在重新连接…」
+          window.dispatchEvent(new CustomEvent('ppdesk-net-changed', { detail: d }));
         }
       }
       _setVideoSize(w, h) {

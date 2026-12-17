@@ -157,6 +157,12 @@ body.state-ended #card-ended { display: block; }
 .ended-icon { width: 44px; height: 44px; margin: 0 auto; border-radius: 50%; background: #fff0ef; color: #e0352b; display: flex; align-items: center; justify-content: center; }
 .ended-icon svg { width: 24px; height: 24px; }
 .ended-icon.info { background: #e8f0ff; color: #1f6fff; }
+.ended-icon.mute { background: #f0f0f2; color: #6e6e73; }
+.ended-icon.warn { background: #fff4e5; color: #ff9f0a; }
+.ended-tips { margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: #f0f0f2; color: #3a3a3c; font-size: 12.5px; line-height: 1.7; text-align: left; }
+.ended-tips ul { margin: 0; padding-left: 18px; }
+.ended-tips ul.plain { list-style: none; padding-left: 0; text-align: center; }
+.ended-code { margin-top: 4px; color: #8e8e93; font-size: 12px; user-select: text; }
 
 /* ---------------------------------------------------------------- 工具栏 */
 #toolbar-wrap {
@@ -263,6 +269,23 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
 .tb-stats .path.relay { color: #ffd60a; }
 .tb-stats .abr { min-width: 0; color: #ff9f0a; }
 .tb-stats .abr[hidden] { display: none; }
+/* 悬停延迟处弹出线路详情（连接方式 / 延迟 / 本机 / 对方 / 码率 / 画面） */
+.tb-stats { position: relative; }
+.net-pop {
+  display: none; position: absolute; top: calc(100% + 8px); right: 0; z-index: 30;
+  min-width: 230px; padding: 8px 12px; border-radius: 10px;
+  background: rgba(36, 36, 40, .97); border: 1px solid rgba(255,255,255,.1);
+  box-shadow: 0 8px 24px rgba(0,0,0,.35); color: #e5e5ea;
+  font: 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.net-pop:empty { display: none !important; }
+.tb-stats:hover .net-pop { display: block; }
+.net-pop::before { content: ""; position: absolute; left: 0; right: 0; top: -8px; height: 8px; }
+.net-pop div { display: flex; justify-content: space-between; gap: 16px; line-height: 22px; }
+.net-pop span { text-align: left; }
+.net-pop span:first-child { color: #8e8e93; }
+.net-pop span:last-child { font-family: "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.net-pop hr { border: 0; border-top: 1px solid rgba(255,255,255,.1); margin: 5px 0; }
 /* 英文界面：状态区用「·」分隔连接方式和延迟（如 Relay · 395 ms ↓）；收起按钮只留图标，文字在 title 里 */
 .tb-stats .st-sep { display: none; }
 html[lang="en"] .tb-stats .st-sep { display: inline; }
@@ -371,6 +394,53 @@ html[lang="en"] #btn-collapse span { display: none; }
 body:has(.tb-item.open) #toasts { z-index: 29; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } }
 
+/* 重连中：画面停在最后一帧并压暗，输入暂停 */
+body.reconnecting #video { filter: brightness(.55) saturate(.6); transition: filter .3s; }
+.tb-stats .warn { color: #ff9f0a; }
+#reconnect-pill {
+  position: fixed;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 36;
+  display: none;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 32px);
+  padding: 7px 8px 7px 14px;
+  border-radius: 999px;
+  background: rgba(28,28,32,.94);
+  border: 1px solid rgba(255,159,10,.55);
+  color: #fff;
+  font-size: 13px;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0,0,0,.4);
+}
+#reconnect-pill.show { display: flex; }
+.rc-wait { color: #a1a1a6; }
+.rc-btn { height: 24px; padding: 0 12px; border-radius: 999px; border: 0; background: rgba(255,255,255,.14); color: #fff; font: inherit; cursor: pointer; }
+.rc-btn:hover { background: rgba(255,255,255,.24); }
+.rc-spin { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255,159,10,.3); border-top-color: #ff9f0a; animation: rc-spin .8s linear infinite; }
+@keyframes rc-spin { to { transform: rotate(360deg); } }
+/* 有重连胶囊时提示条往下让开 */
+body.reconnecting #toasts { top: 100px; }
+#netdown {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0,0,0,.35);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+#netdown.show { display: flex; }
+.netdown-card { width: 380px; max-width: calc(100vw - 32px); padding: 26px 26px 20px; border-radius: 12px; background: #fafafa; color: #1d1d1f; text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.45); }
+.netdown-card .card-title { margin-top: 12px; }
+.nd-strong { font-weight: 600; color: #1d1d1f; }
+.nd-wait { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 14px; color: #6e6e73; font-size: 12.5px; }
+
 /* ---------------------------------------------------------------- 文件传输 */
 .transfers {
   position: fixed;
@@ -439,6 +509,13 @@ body.dragging #drop-hint { display: flex; }
   .card .btn.ghost:hover { background: #38383e; }
   .ended-icon { background: #492626; }
   .ended-icon, .auth-error { color: #ff9991; }
+  .ended-icon.mute { background: #3a3a3e; color: #c7c7cc; }
+  .ended-icon.warn { background: #4a3618; color: #ff9f0a; }
+  .ended-tips { background: #1f1f22; color: #d1d1d6; }
+  .netdown-card { background: #262629; color: #f1f1f3; }
+  .netdown-card .card-sub, .nd-wait { color: #b8b8c0; }
+  .nd-strong { color: #f1f1f3; }
+  .netdown-card .btn.ghost { border-color: #515157; color: inherit; }
 }
 
 /* SSH 配对弹窗 */
