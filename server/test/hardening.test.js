@@ -152,6 +152,22 @@ test('已建立会话：掉线超过宽限期，对端收到 bye peer-offline；
   });
 });
 
+test('控制端掉线用更长的宽限：超过被控端宽限也不结束，超过控制端宽限才通知被控端', async () => {
+  await withServer({ offlineGraceMs: 200, controllerGraceMs: 600 }, async (srv, mk) => {
+    const ctrl = await mk();
+    const host = await mk();
+    ctrl.send({ type: 'connect', targetId: host.id, connId: 'c1' });
+    await host.next('incoming');
+    host.send({ type: 'session-active', connId: 'c1' });
+    await sleep(50);
+    ctrl.ws.terminate();
+    await host.none('bye', 350);
+    const bye = await host.next('bye', 1000);
+    assert.equal(bye.connId, 'c1');
+    assert.equal(bye.reason, 'peer-offline');
+  });
+});
+
 test('启动时清理超过 TTL 未上线的设备', async () => {
   const dataFile = tmpDataFile();
   fs.mkdirSync(path.dirname(dataFile), { recursive: true });

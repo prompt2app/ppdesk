@@ -19,7 +19,8 @@ const MSG_RATE_PER_SEC = 50; // 每连接消息令牌桶：每秒补充
 const MSG_BURST = 200; // 桶容量
 const MAX_CONN_PER_IP = 200;
 const MAX_CONNECTIONS = 20000;
-const OFFLINE_GRACE_MS = 30 * 1000; // 已建立会话的一端掉线后，等这么久没回来才通知另一端
+const OFFLINE_GRACE_MS = 30 * 1000; // 已建立会话的被控端掉线后，等这么久没回来才通知控制端（控制端据此提示对方离线）
+const CONTROLLER_GRACE_MS = 180 * 1000; // 控制端掉线（多半是本机断网 / 切网）等得更久：控制端会等网络恢复最多 3 分钟
 const DEVICE_TTL_DAYS = 180; // 超过这么久没上线的设备记录会被清理
 const MAX_PRESENCE_IDS = 200;
 const ID_RE = /^[1-9]\d{8}$/;
@@ -79,6 +80,7 @@ function createSignalServer(opts = {}) {
     msgRate: opts.msgRatePerSec ?? MSG_RATE_PER_SEC,
     msgBurst: opts.msgBurst ?? MSG_BURST,
     offlineGraceMs: opts.offlineGraceMs ?? OFFLINE_GRACE_MS,
+    controllerGraceMs: opts.controllerGraceMs ?? opts.offlineGraceMs ?? CONTROLLER_GRACE_MS,
     deviceTtlDays: opts.deviceTtlDays ?? DEVICE_TTL_DAYS,
   };
   const store = new DeviceStore(opts.dataFile || './data/devices.json', log);
@@ -192,12 +194,14 @@ function createSignalServer(opts = {}) {
     for (const connId of [...set]) {
       const s = sessions.get(connId);
       if (!s) continue;
-      if (graceful && s.established && limits.offlineGraceMs > 0) {
+      // s.a 是发起连接的控制端
+      const grace = id === s.a ? limits.controllerGraceMs : limits.offlineGraceMs;
+      if (graceful && s.established && grace > 0) {
         if (s.graceTimer) continue;
         s.graceTimer = setTimeout(() => {
           s.graceTimer = null;
           if (sessions.get(connId) === s && !online.has(id)) endSession(s, id, reason);
-        }, limits.offlineGraceMs);
+        }, grace);
         if (s.graceTimer.unref) s.graceTimer.unref();
         continue;
       }
