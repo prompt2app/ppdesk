@@ -49,7 +49,7 @@
     '收起': 'Hide',
     '文件传输': 'File transfers',
     '清除已完成': 'Clear completed',
-    '松开鼠标，把文件发送到对方电脑的「下载」目录': 'Release the mouse to send the file to the Downloads folder on the remote computer',
+    '松开鼠标，把文件发送到对方电脑松开处的文件夹（不在文件夹上时存到「下载」）': 'Release the mouse to send the file to the folder under the pointer on the remote computer (Downloads if there is none)',
 
     // ---- 连接结束原因（viewer.js reasonInfo）----
     '对方设备不在线': 'Partner device is offline',
@@ -239,6 +239,7 @@
     '失败：{error}': 'Failed: {error}',
     '暂不支持发送文件夹，请压缩后再发送': 'Sending folders isn’t supported yet. Please compress the folder and try again.',
     '文件通道尚未就绪，请稍后再试': 'The file channel isn’t ready yet. Please try again later.',
+    '没有拿到拖入的文件，请从访达拖入，或点工具栏的「发送文件」': 'Couldn’t get the dropped file. Drag it from Finder, or use “Send Files” in the toolbar.',
 
     // ---- 统计 / 连接方式 ----
     '延迟：{v}': 'Latency: {v}',

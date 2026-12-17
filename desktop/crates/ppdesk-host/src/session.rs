@@ -1278,7 +1278,8 @@ impl Session {
                                 Some("file-resume") => self.clip.paused.store(false, Ordering::SeqCst),
                                 _ => {}
                             }
-                            self.files.on_text(&v);
+                            let drop_dir = self.drop_dir(&v).await;
+                            self.files.on_text_in(&v, drop_dir);
                         }
                     } else {
                         let n = m.data.len();
@@ -1801,6 +1802,22 @@ impl Session {
             }
         }
         self.input.handle(evt, &from, &self.target());
+    }
+
+    /// 拖进远程画面的文件（file-start 带 drop:{x,y}，当前显示器上 0..1 的落点）：查落点处的文件夹；
+    /// 剪贴板同步的文件、没有落点、查不到时返回 None（存默认的「下载」）
+    async fn drop_dir(&self, msg: &Value) -> Option<std::path::PathBuf> {
+        if msg.get("t").and_then(|t| t.as_str()) != Some("file-start") || msg.get("clip").is_some() {
+            return None;
+        }
+        let d = msg.get("drop")?;
+        let (x, y) = (d.get("x")?.as_f64()?, d.get("y")?.as_f64()?);
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+            return None;
+        }
+        let (px, py) = ppdesk_input::map_point(&self.target().bounds, x, y);
+        // Windows 上要走 COM 查资源管理器窗口，放到阻塞线程里
+        tokio::task::spawn_blocking(move || crate::drop_dir::folder_at(px as i32, py as i32)).await.ok().flatten()
     }
 
     /// 输入注入的目标：当前显示器

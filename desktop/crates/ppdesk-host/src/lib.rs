@@ -10,6 +10,7 @@
 pub mod abr;
 pub mod clip;
 pub mod cursor;
+pub mod drop_dir;
 pub mod files;
 pub mod resolution;
 pub mod rtc_conn;

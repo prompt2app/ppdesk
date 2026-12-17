@@ -2136,6 +2136,7 @@
       if (msg.t !== 'file-done') return;
       var tf = transfers.find(function (x) { return x.id === msg.id; });
       if (!tf) return;
+      vlog('file-done', tf.name, msg.path ? 'ok' : 'fail ' + (msg.code || msg.error || '')); // i18n-ignore
       if (msg.path) {
         tf.status = 'done';
         tf.path = msg.path;
@@ -2149,12 +2150,14 @@
     ch.onclose = function () { failPendingTransfers(t('连接已断开')); };
   }
 
-  function enqueueFiles(fileList) {
-    if (st.phase !== 'streaming') return;
+  /** drop：拖进远程画面时松开的位置（当前显示器上 0..1），被控端按它找落点处的文件夹；点「发送文件」选的没有 */
+  function enqueueFiles(fileList, drop) {
     var files = Array.prototype.slice.call(fileList || []);
+    vlog('file-enqueue n=' + files.length, 'phase=' + st.phase, 'ch=' + (st.file ? st.file.readyState : '-')); // i18n-ignore
+    if (st.phase !== 'streaming') return;
     if (!files.length) return;
     files.forEach(function (f) {
-      var tf = { id: R.uuid(), file: f, name: f.name, size: f.size, sent: 0, status: 'queued', path: '', error: '', el: null };
+      var tf = { id: R.uuid(), file: f, name: f.name, size: f.size, sent: 0, status: 'queued', path: '', error: '', el: null, drop: drop || null };
       transfers.push(tf);
       renderTransfer(tf);
     });
@@ -2301,19 +2304,24 @@
         if (!ch || ch.readyState !== 'open') break;
         tf.status = 'sending';
         renderTransfer(tf);
+        vlog('file-send', tf.name, tf.size); // i18n-ignore
         try {
           await R.sendFile(ch, tf.file, {
             id: tf.id,
+            // 老版被控端不认 drop，照旧存「下载」
+            extra: tf.drop ? { drop: tf.drop } : null,
             onProgress: function (sent) { tf.sent = sent; renderTransfer(tf); }
           });
           if (tf.status === 'sending') {
             tf.status = 'waiting';
             renderTransfer(tf);
           }
+          vlog('file-sent', tf.name); // i18n-ignore
         } catch (e) {
           tf.status = 'failed';
           tf.error = (e && e.message) || t('发送失败');
           renderTransfer(tf);
+          vlog('file-send-failed', tf.name, (e && e.message) || e); // i18n-ignore
         }
         tf.file = null;
       }
@@ -2381,9 +2389,15 @@
 
   // 拖拽发送
   var dragDepth = 0;
+  var dragIdle = null;
   function hasFiles(e) {
     var types = e.dataTransfer && e.dataTransfer.types;
     return !!types && Array.prototype.indexOf.call(types, 'Files') >= 0;
+  }
+  function dragOff() {
+    dragDepth = 0;
+    clearTimeout(dragIdle);
+    document.body.classList.remove('dragging');
   }
   window.addEventListener('dragenter', function (e) {
     e.preventDefault();
@@ -2394,29 +2408,52 @@
   window.addEventListener('dragover', function (e) {
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = st.phase === 'streaming' ? 'copy' : 'none';
+    // 拖动中 dragover 会不停地来；一段时间没来了（拖拽被取消、拖到窗口外但没收到 dragleave）就收起提示，免得一直挡着画面
+    clearTimeout(dragIdle);
+    dragIdle = setTimeout(dragOff, 1000);
   });
   window.addEventListener('dragleave', function (e) {
     e.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
-    if (!dragDepth) document.body.classList.remove('dragging');
+    if (!dragDepth) dragOff();
   });
   window.addEventListener('drop', function (e) {
     e.preventDefault();
-    dragDepth = 0;
-    document.body.classList.remove('dragging');
-    if (st.phase !== 'streaming' || !e.dataTransfer) return;
+    dragOff();
+    var dt = e.dataTransfer;
+    vlog('drop phase=' + st.phase, 'ch=' + (st.file ? st.file.readyState : '-'), // i18n-ignore
+      'types=' + (dt ? Array.prototype.join.call(dt.types || [], ',') : '-'), // i18n-ignore
+      'files=' + (dt && dt.files ? dt.files.length : '-'), 'items=' + (dt && dt.items ? dt.items.length : '-')); // i18n-ignore
+    if (st.phase !== 'streaming' || !dt) return;
     var files = [];
     var skippedDir = false;
-    var items = e.dataTransfer.items;
-    var list = e.dataTransfer.files;
+    var items = dt.items;
+    var list = dt.files;
     for (var i = 0; i < list.length; i++) {
       var entry = items && items[i] && items[i].webkitGetAsEntry ? items[i].webkitGetAsEntry() : null;
       if (entry && entry.isDirectory) { skippedDir = true; continue; }
       files.push(list[i]);
     }
+    // 有的来源 files 是空的、文件只在 items 里
+    if (!files.length && !skippedDir && items) {
+      for (var j = 0; j < items.length; j++) {
+        if (items[j].kind !== 'file') continue;
+        var f = items[j].getAsFile && items[j].getAsFile();
+        if (f) files.push(f);
+      }
+    }
     if (skippedDir) toast(t('暂不支持发送文件夹，请压缩后再发送'));
+    if (!files.length) {
+      if (!skippedDir) toast(t('没有拿到拖入的文件，请从访达拖入，或点工具栏的「发送文件」'), 4000);
+      return;
+    }
     if (!st.file || st.file.readyState !== 'open') { toast(t('文件通道尚未就绪，请稍后再试')); return; }
-    enqueueFiles(files);
+    // 松开的位置在远程画面上：对方把文件存到那里的文件夹（资源管理器窗口 / 桌面），鼠标也移过去
+    var p = mapPoint(e.clientX, e.clientY);
+    var drop = p && p.inside ? { x: clamp01(p.x), y: clamp01(p.y) } : null;
+    if (drop) sendMove(drop, true);
+    vlog('drop-at', drop ? drop.x.toFixed(3) + ',' + drop.y.toFixed(3) : '-'); // i18n-ignore
+    enqueueFiles(files, drop);
   });
 
   // ================================================================ 信令

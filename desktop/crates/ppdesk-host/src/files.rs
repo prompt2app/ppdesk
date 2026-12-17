@@ -175,7 +175,8 @@ pub fn format_bytes(n: u64) -> String {
 // ------------------------------------------------------------------ 写盘线程
 
 pub enum WriteOp {
-    Start { id: String, name: String, dir: PathBuf },
+    /// `fallback`：在 `dir` 建不了文件时改存这里（拖到对方某个文件夹，但那里没有写权限时退回「下载」）
+    Start { id: String, name: String, dir: PathBuf, fallback: Option<PathBuf> },
     Chunk { id: String, data: Vec<u8> },
     End { id: String },
     Abort { id: String },
@@ -211,9 +212,16 @@ pub fn spawn_writer(conn_id: String, fake_panic: bool, done: impl Fn(WriteResult
             };
             let is_end = matches!(op, WriteOp::End { .. });
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
-                WriteOp::Start { id, name, dir } => {
+                WriteOp::Start { id, name, dir, fallback } => {
                     let safe = sanitize_file_name(&name);
-                    let o = match create_unique(&dir, &safe) {
+                    let created = match (create_unique(&dir, &safe), fallback) {
+                        (Err(e), Some(fb)) => {
+                            log::warn!("[host] 拖放目录建不了文件 {} {e}，改存 {}", dir.display(), fb.display());
+                            create_unique(&fb, &safe)
+                        }
+                        (r, _) => r,
+                    };
+                    let o = match created {
                         Ok((f, p)) => {
                             log::info!("[host] 开始接收文件 {} {conn_id}", p.display());
                             Open { file: Some(f), path: Some(p), failed: None }
@@ -397,6 +405,12 @@ impl FileRx {
 
     /// file 通道的文本消息
     pub fn on_text(&mut self, msg: &Value) {
+        self.on_text_in(msg, None);
+    }
+
+    /// 同 [`FileRx::on_text`]；`drop_dir` 是控制端拖放落点处的文件夹（会话按 file-start 的 drop 坐标查出来的），
+    /// 普通文件存到那里，建不了文件时退回默认目录；剪贴板同步的文件不受影响
+    pub fn on_text_in(&mut self, msg: &Value, drop_dir: Option<PathBuf>) {
         match msg.get("t").and_then(|t| t.as_str()) {
             Some("file-start") => {
                 let (Some(id), Some(name), Some(size)) = (
@@ -422,6 +436,7 @@ impl FileRx {
                 if size > MAX_FILE_SIZE || bad_clip {
                     cur.failed = Some(ERR_CREATE.into());
                 } else {
+                    let mut fallback = None;
                     let dir = match &clip {
                         Some(m) => {
                             if self.clip_bid.as_deref() != Some(m.bid.as_str()) {
@@ -431,9 +446,16 @@ impl FileRx {
                             self.clip_ids.insert(id.into(), m.clone());
                             crate::clip::stage_dir(&self.clip_root, &m.bid)
                         }
-                        None => self.dir.clone(),
+                        None => match drop_dir {
+                            Some(d) => {
+                                log::info!("[host] 拖放到文件夹 {}", d.display());
+                                fallback = Some(self.dir.clone());
+                                d
+                            }
+                            None => self.dir.clone(),
+                        },
                     };
-                    self.send(WriteOp::Start { id: id.into(), name: name.into(), dir });
+                    self.send(WriteOp::Start { id: id.into(), name: name.into(), dir, fallback });
                 }
                 self.cur = Some(cur);
             }
@@ -648,6 +670,43 @@ mod tests {
         assert_eq!(done[0].0.index, 0);
         assert_eq!(done[0].1.as_ref().unwrap(), &root.join("new1").join("a.txt"));
         assert_eq!(done[1].1.as_ref().unwrap(), &root.join("new1").join("b.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 拖进远程画面的文件存到落点处的文件夹；那里建不了文件时回退到下载目录；剪贴板文件不受落点影响
+    #[test]
+    fn drop_dir_and_fallback() {
+        let d = tmpdir("drop");
+        let dl = d.join("downloads");
+        let abc = d.join("abc");
+        std::fs::create_dir_all(&abc).unwrap();
+        // 一个普通文件当目录用：在它下面建文件必然失败
+        let bad = d.join("not-a-dir");
+        std::fs::write(&bad, b"x").unwrap();
+        let results: Arc<Mutex<Vec<WriteResult>>> = Arc::default();
+        let r2 = results.clone();
+        let w = spawn_writer("c".into(), false, move |r| r2.lock().unwrap().push(r));
+        let mut rx = FileRx::new(w, dl.clone()).with_clip_root(d.join("staging"));
+
+        rx.on_text_in(&json!({"t":"file-start","id":"d1","name":"a.png","size":3}), Some(abc.clone()));
+        rx.on_binary(b"abc");
+        rx.on_text(&json!({"t":"file-end","id":"d1"}));
+        rx.on_text_in(&json!({"t":"file-start","id":"d2","name":"b.png","size":2}), Some(bad.clone()));
+        rx.on_binary(b"xy");
+        rx.on_text(&json!({"t":"file-end","id":"d2"}));
+        let clip = json!({"bid": "b1", "kind": "files", "index": 0, "count": 1});
+        rx.on_text_in(&json!({"t":"file-start","id":"d3","name":"c.txt","size":1,"clip":clip}), Some(abc.clone()));
+        rx.on_binary(b"z");
+        rx.on_text(&json!({"t":"file-end","id":"d3"}));
+        let out = run(&mut rx, &results, 3);
+
+        let path = |id: &str| PathBuf::from(out.iter().find(|m| m["t"] == "file-done" && m["id"] == id).unwrap()["path"].as_str().unwrap());
+        assert_eq!(path("d1"), abc.join("a.png"));
+        assert_eq!(std::fs::read(abc.join("a.png")).unwrap(), b"abc");
+        assert_eq!(path("d2"), dl.join("b.png"), "落点目录建不了文件时回退到下载目录");
+        assert_eq!(std::fs::read(dl.join("b.png")).unwrap(), b"xy");
+        assert_eq!(path("d3"), d.join("staging").join("b1").join("c.txt"), "剪贴板文件仍进暂存目录");
+        assert!(!abc.join("c.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
