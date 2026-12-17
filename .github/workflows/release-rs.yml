@@ -96,6 +96,11 @@ jobs:
       - name: libvpx 路径（Windows：vcpkg，静态库 + 动态 CRT）
         if: runner.os == 'Windows'
         run: |
+          # runner 镜像自带的 vcpkg 版本随镜像滚动更新而变（libvpx 有时 1.16.0、有时 1.17.0），
+          # 固定到 libvpx 1.17.0 的提交，与 mac 的 build-libvpx.sh、THIRD_PARTY_NOTICES.txt 登记的版本一致
+          VCPKG_PIN=d07e37a8b507a250a09696253b41e1a82df0240e
+          git -C "$VCPKG_INSTALLATION_ROOT" cat-file -e "$VCPKG_PIN^{commit}" 2>/dev/null || git -C "$VCPKG_INSTALLATION_ROOT" fetch --quiet origin "$VCPKG_PIN"
+          git -C "$VCPKG_INSTALLATION_ROOT" checkout --quiet "$VCPKG_PIN"
           echo "VCPKG_REV=$(git -C "$VCPKG_INSTALLATION_ROOT" rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "PPDESK_LIBVPX_DIR=$RUNNER_TEMP\vcpkg-installed\x64-windows-static-md" >> "$GITHUB_ENV"
       - name: libvpx 缓存（Windows）

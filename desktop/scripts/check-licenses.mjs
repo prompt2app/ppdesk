@@ -34,7 +34,7 @@ export const NATIVE = [
     name: 'libvpx',
     // mac：build-libvpx.sh 固定的版本；Windows：vcpkg 端口给的版本（端口没锁版本，CI 用 spdx 核对，变了要改这里）
     version: '1.17.0',
-    winVersion: '1.16.0',
+    winVersion: '1.17.0',
     license: 'BSD-3-Clause',
     use: 'VP8 解码（原生控制端看 Electron 被控端的画面），只编 VP8 解码器、静态链接',
     source: 'https://github.com/webmproject/libvpx（mac：scripts/build-libvpx.sh 固定版本 + sha256；Windows：vcpkg libvpx:x64-windows-static-md）',
