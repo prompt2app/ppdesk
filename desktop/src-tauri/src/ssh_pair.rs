@@ -79,22 +79,34 @@ pub fn sync(core: &Core, interactive: bool) -> Result<(), String> {
     authkeys::sync_file(&home.join(".ssh").join("authorized_keys"), &lines).map(|_| ())
 }
 
+/// 信任列表里显示的名字「设备名（ID）」：去掉控制字符，设备名过长时截断，总长不超过信任列表上限 64 字
+fn trust_name(name: &str, peer_id: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return format!("设备 {peer_id}");
+    }
+    let room = 64usize.saturating_sub(peer_id.chars().count() + 2);
+    let short: String = if clean.chars().count() > room { clean.chars().take(room.saturating_sub(1)).collect::<String>() + "…" } else { clean.to_string() };
+    format!("{}（{peer_id}）", short.trim_end())
+}
+
 /// 本机用户答复配对请求后：写信任 + 同步授权文件 + 读连接方式（阻塞）
 pub fn authorize(core: &Core, p: &Pending, always: bool) -> Value {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let expires = if always { 0 } else { now + TEMP_TRUST.as_millis() as u64 };
-    let name = if p.name.is_empty() { format!("设备 {}", p.peer_id) } else { format!("{}（{}）", p.name, p.peer_id) };
+    let name = trust_name(&p.name, &p.peer_id);
     let added = TrustStore::open(&trust_path(core)).and_then(|mut s| s.add(&name, &p.key, expires));
     // reason 发给控制端（旧版也显示它），固定用中文；英文版按 code 显示，detail 是本机的原因
     if let Err(e) = added {
-        return json!({"ok": false, "reason": "保存配对信息失败", "code": "ssh-trust-failed", "args": {"detail": e}});
+        return json!({"ok": false, "reason": format!("保存配对信息失败：{e}"), "code": "ssh-trust-failed", "args": {"detail": e}});
     }
     if let Err(e) = sync(core, true) {
         // 授权文件没写成：信任列表里也撤掉，免得显示「已授权」却登录不了
         if let Ok(mut s) = TrustStore::open(&trust_path(core)) {
             let _ = s.remove(&p.key);
         }
-        return json!({"ok": false, "reason": "写入 SSH 授权文件失败", "code": "ssh-auth-failed", "args": {"detail": e}});
+        return json!({"ok": false, "reason": format!("写入 SSH 授权文件失败：{e}"), "code": "ssh-auth-failed", "args": {"detail": e}});
     }
     let (running, rows) = connections();
     json!({"ok": true, "expiresAt": expires, "running": running, "rows": rows})
@@ -268,6 +280,14 @@ pub fn valid_line(l: &str) -> bool {
 mod tests {
     use super::*;
     const K: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+    #[test]
+    fn trust_name_fits_store_limit() {
+        assert_eq!(trust_name("", "123"), "设备 123");
+        assert_eq!(trust_name("老王\n的电脑", "123"), "老王的电脑（123）");
+        let long = trust_name(&"很".repeat(100), "1234567890123456");
+        assert_eq!(long.chars().count(), 64);
+        assert!(long.ends_with("…（1234567890123456）"));
+    }
     #[test]
     fn admin_lines_are_strict() {
         assert!(valid_line(&format!("{K} ppdesk-trust")));

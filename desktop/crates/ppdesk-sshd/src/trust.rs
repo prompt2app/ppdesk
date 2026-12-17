@@ -90,7 +90,10 @@ impl TrustStore {
     fn save(&mut self, mut next: Entries) -> Result<(), String> {
         let at = now()?;
         next.retain(|_, e| e.expires_at_ms == 0 || e.expires_at_ms > at);
-        let mut file = tempfile::NamedTempFile::new_in(self.path.parent().ok_or("无效路径")?).map_err(|e| e.to_string())?;
+        let dir = self.path.parent().ok_or("无效路径")?;
+        // 被控端第一次被配对时 ssh/ 目录可能还没有（只有当过协助方才会建）
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer(file.as_file_mut(), &next.values().collect::<Vec<_>>()).map_err(|e| e.to_string())?;
         file.as_file().sync_all().map_err(|e| e.to_string())?;
         file.persist(&self.path).map_err(|e| e.to_string())?;
@@ -162,6 +165,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = TrustStore::open(&dir.path().join("trust.json")).unwrap();
         (dir, store)
+    }
+    #[test]
+    fn add_creates_missing_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh/trust.json");
+        TrustStore::open(&path).unwrap().add("技术支持", RAW, 0).unwrap();
+        assert_eq!(TrustStore::open(&path).unwrap().list().len(), 1);
     }
     #[test]
     fn management_uses_fingerprint_without_exposing_key() {
