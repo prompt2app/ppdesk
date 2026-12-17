@@ -58,8 +58,10 @@
       <div class="ended-icon" id="ended-icon"></div>
       <div class="card-title" id="ended-title">连接已断开</div>
       <div class="card-sub" id="ended-reason"></div>
+      <div class="ended-tips" id="ended-tips" style="display:none"></div>
       <div class="card-actions">
         <button class="btn ghost" data-action="close">关闭窗口</button>
+        <button class="btn ghost" id="btn-diag" data-action="diag" style="display:none">复制诊断信息</button>
         <button class="btn primary" id="btn-reconnect" data-action="reconnect">重新连接</button>
       </div>
     </div>
@@ -146,13 +148,14 @@
 
       <span class="tb-sep"></span>
       <!-- 只显示 连接方式 + 延迟；码率、分辨率、帧率在悬停提示里 -->
-      <div class="tb-stats" id="tb-stats" title="延迟 · 连接方式">
+      <div class="tb-stats" id="tb-stats">
         <span id="st-path" class="path"></span><span class="st-sep" aria-hidden="true">·</span>
         <span id="st-rtt">-- ms</span>
         <span id="st-abr" class="abr" hidden>降码率</span>
         <span id="st-bitrate" hidden>--</span>
         <span id="st-res" hidden>--</span>
         <span id="st-fps" hidden>-- fps</span>
+        <div class="net-pop" id="net-pop" aria-hidden="true"></div>
       </div>
       <span class="tb-sep"></span>
 
@@ -172,6 +175,32 @@
 
   <!-- 网络提示条 -->
   <div id="banner" class="banner" role="status"></div>
+
+  <!-- 连上后断开、正在重连：顶部胶囊 -->
+  <div id="reconnect-pill" role="status">
+    <span class="rc-spin"></span>
+    <span id="rc-text">网络中断，正在重新连接…</span>
+    <span id="rc-wait" class="rc-wait"></span>
+    <button class="rc-btn" data-rc="disconnect">断开</button>
+  </div>
+
+  <!-- 本机断网超过 10 秒：居中卡片 -->
+  <div id="netdown" role="alertdialog">
+    <div class="netdown-card">
+      <div class="ended-icon warn"><svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M8.5 16.4a5 5 0 0 1 7 0"/><path d="M5 12.9a10 10 0 0 1 5.2-2.7"/><path d="M14.2 10.3A10 10 0 0 1 19 12.9"/><path d="M2 9.3a15 15 0 0 1 4.3-2.8"/><path d="M10.7 5.1A15 15 0 0 1 22 9.3"/><path d="M12 20h.01"/></svg></div>
+      <div class="card-title">本机网络已断开</div>
+      <div class="card-sub">对方电脑仍在线，网络恢复后会自动接回原会话</div>
+      <div class="ended-tips">
+        <div id="netdown-for" class="nd-strong"></div>
+        <div>直连、中转都需要网络，暂时都走不通</div>
+      </div>
+      <div class="nd-wait"><span class="rc-spin"></span>正在等待网络恢复…（最长等待 3 分钟）</div>
+      <div class="card-actions">
+        <button class="btn ghost" data-rc="close">关闭窗口</button>
+        <button class="btn primary" data-rc="retry">立即重试</button>
+      </div>
+    </div>
+  </div>
 
   <!-- 文件传输列表 -->
   <div id="transfers" class="transfers">

@@ -16,7 +16,16 @@
   var VERIFY_TIMEOUT = 45000;    // 提交验证码后迟迟没有结果（含对方确认 30s）
   var OFFER_TIMEOUT = 30000;     // 验证通过后迟迟收不到 offer
   var ICE_TIMEOUT = 15000;       // 15s 未建立点对点连接 → 提示 TURN
-  var DISCONNECT_GRACE = 10000;
+  // 连上以后网络中断：被控端会重启 ICE（先试直连、再走中转），这么久还没恢复才结束（与被控端 RECONNECT_WINDOW 一致）
+  var RECONNECT_GRACE = 180000;
+  var NETDOWN_CARD_MS = 10000;   // 本机断网超过这么久：顶部胶囊换成居中的「本机网络已断开」卡片
+  var PEER_SUSPECT_MS = 10000;   // 本机网络稳定、断开超过这么久仍没恢复：多半是对方的网络问题
+  var LOCAL_RECENT_MS = 15000;   // 断开前这么久内本机网络变过：算本机网络切换导致的
+  // 本机网络切换导致断开、有网后这么久（约两轮 ICE 重启）还没恢复：自动整条会话重连（新建连接、重新收集候选），
+  // 不再等被控端在旧连接上一轮轮重启 ICE（旧连接可能一直绑在已消失的网卡上）
+  var AUTO_RECONNECT_MS = 20000;
+  var AUTO_RECONNECT_MAX = 2;          // 这段时间内最多自动重连几次，免得来回循环
+  var AUTO_RECONNECT_WINDOW = 600000;
   var PING_INTERVAL = 2000;
   // 远端光标：本地鼠标刚动过（这么多毫秒内）时，对方光标的移动是我们自己造成的，不另画
   var CURSOR_OWN_MS = 500;
@@ -36,7 +45,10 @@
     win: '<svg viewBox="0 0 24 24"><path d="M3 5.5l7.5-1v7H3zM12.5 4.2L21 3v8.5h-8.5zM3 13h7.5v6.8L3 18.8zM12.5 13H21v8l-8.5-1.2z"/></svg>',
     other: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
     error: '<svg viewBox="0 0 24 24"><path d="M12 8v5M12 16.5v.01"/><circle cx="12" cy="12" r="9"/></svg>',
-    info: '<svg viewBox="0 0 24 24"><path d="M12 11v5M12 7.5v.01"/><circle cx="12" cy="12" r="9"/></svg>'
+    info: '<svg viewBox="0 0 24 24"><path d="M12 11v5M12 7.5v.01"/><circle cx="12" cy="12" r="9"/></svg>',
+    power: '<svg viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 7.5a8 8 0 1 0 11.4 0"/></svg>',
+    wifiOff: '<svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M8.5 16.4a5 5 0 0 1 7 0"/><path d="M5 12.9a10 10 0 0 1 5.2-2.7"/><path d="M14.2 10.3A10 10 0 0 1 19 12.9"/><path d="M2 9.3a15 15 0 0 1 4.3-2.8"/><path d="M10.7 5.1A15 15 0 0 1 22 9.3"/><path d="M12 20h.01"/></svg>',
+    peerOff: '<svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M7 4h12a2 2 0 0 1 2 2v9a2 2 0 0 1-1 1.7"/><path d="M15 17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 1-1.7"/><path d="M8 21h8M12 17v4"/></svg>'
   };
 
   var query = R.getQuery();
@@ -95,6 +107,9 @@
     res: { status: 'unknown', data: null, busy: false },
     clarity: 'auto'          // 传输清晰度（rtc-common CLARITY）
   };
+
+  // 连上后断开的重连状态：lostAt 断开时刻（0 = 没在重连）；online/offlineSince/changedAt 来自原生「本机网络变化」事件（只有 Rust 版有）
+  var rc = { lostAt: 0, online: true, offlineSince: 0, changedAt: 0 };
 
   // ================================================================ 工具
 
@@ -165,6 +180,8 @@
 
   /** 输入消息统一带 fromPlatform，主进程据此做 Meta/Control 跨平台映射 */
   function sendInput(obj) {
+    // 重连中暂停输入（release-all 除外：断开前按住的键要能松开）
+    if (rc.lostAt && obj.t !== 'release-all') return false;
     obj.fromPlatform = myPlatform;
     return sendCtrl(obj);
   }
@@ -183,10 +200,11 @@
       rejected: [t('对方拒绝了本次远程控制请求'), t('对方未在 30 秒内同意，或点击了拒绝。')],
       locked: [t('验证失败次数过多'), t('为保障安全，请 10 分钟后再试。')],
       'too-many': [t('验证码错误次数过多'), t('本次连接已结束，请向对方确认验证码后重新连接。')],
-      'ice-failed': [t('无法建立点对点连接'), t('无法建立点对点连接，可能需要配置 TURN 服务器。\n双方网络可能都处于严格的 NAT / 防火墙之后。')],
-      'ice-timeout': [t('无法建立点对点连接'), t('无法建立点对点连接，可能需要配置 TURN 服务器。')],
-      'network-lost': [t('网络连接已中断'), t('与对方的连接已断开，请检查网络后重新连接。')],
-      'peer-offline': [t('对方已离线'), t('对方设备与服务器的连接已断开。')],
+      'ice-failed': [t('无法建立连接'), t('已尝试所有连接方式，均未成功')],
+      'ice-timeout': [t('无法建立连接'), t('已尝试所有连接方式，均未成功')],
+      'network-lost': [t('网络连接已中断'), t('已等待 3 分钟仍未恢复连接')],
+      'local-network-lost': [t('本机网络中断，连接已断开'), t('已等待 3 分钟，本机仍无法连接服务器')],
+      'peer-offline': [t('对方网络中断或已离线'), t('对方电脑已 30 秒没有响应')],
       'peer-closed': [t('对方已结束远程控制'), ''],
       'host-closed': [t('对方已结束远程控制'), ''],
       'capture-failed': [t('对方无法共享屏幕'), t('Mac 需要授予「屏幕录制」权限；Windows 通过远程桌面登录时，断开或最小化远程桌面窗口后也无法抓屏。')],
@@ -218,7 +236,34 @@
       if (/user|disconnect|closed|hangup|bye/i.test(r)) hit = [t('对方已结束远程控制'), ''];
       else hit = [t('连接已断开'), r ? t('原因：{reason}', { reason: r }) : ''];
     }
-    return { title: hit[0], detail: extra || hit[1], retry: hit[2] !== 'noretry' };
+    var out = { title: hit[0], detail: extra || hit[1], retry: hit[2] !== 'noretry', icon: 'error', tone: '', tips: null, code: '', diag: false };
+    if (/^(peer-closed|host-closed|host-disconnected|closed)$/.test(r)) {
+      out.icon = 'power'; out.tone = 'mute';
+      if (!out.detail) out.detail = t('对方结束了本次会话');
+    } else if (r === 'local-network-lost') {
+      out.icon = 'wifiOff'; out.tone = 'warn';
+      out.tips = [t('检查 Wi‑Fi / 网线是否正常'), t('开了代理或 VPN 时，试试关掉后重连')];
+    } else if (r === 'network-lost') {
+      out.icon = 'wifiOff'; out.tone = 'warn';
+      out.tips = [t('检查本机和对方的网络是否正常'), t('开了代理或 VPN 时，试试关掉后重连')];
+    } else if (r === 'peer-offline') {
+      out.icon = 'peerOff';
+      out.tips = [t('对方可能断网、休眠或关机'), t('对方恢复后，可以重新发起连接')];
+    } else if (/^ice-(failed|timeout)$/.test(r)) {
+      out.tips = [t('双方网络可能都处于严格的 NAT / 防火墙之后'), t('开了代理或 VPN 时，试试关掉后重试')];
+      out.code = r.toUpperCase();
+      out.diag = true;
+    }
+    return out;
+  }
+
+  /** 本次远控时长（画面出来到现在），不足 1 分钟按 1 分钟 */
+  function durationText(ms) {
+    var m = Math.max(1, Math.round(ms / 60000));
+    var h = Math.floor(m / 60);
+    m = m % 60;
+    if (!h) return t('{m} 分钟', { m: m });
+    return m ? t('{h} 小时 {m} 分', { h: h, m: m }) : t('{h} 小时', { h: h });
   }
 
   /**
@@ -235,15 +280,36 @@
       try { ED.sendSignal({ kind: 'hangup', reason: String(reason || 'viewer-closed') }); } catch (e) { /* ignore */ }
       try { if (ED.ended) ED.ended(String(reason || 'viewer-closed')); } catch (e) { /* ignore */ }
     }
+    reconnectEnd(false);
     teardown();
     setPhase('ended');
     banner('');
     var info = reasonInfo(reason, opts.detail);
+    st.endReason = String(reason || '');
     $('ended-title').textContent = info.title;
     $('ended-reason').textContent = info.detail;
     var normalEnd = /^(peer-closed|host-closed|host-disconnected|closed)$/.test(String(reason));
-    $('ended-icon').innerHTML = normalEnd ? ICONS.info : ICONS.error;
-    $('ended-icon').classList.toggle('info', normalEnd);
+    $('ended-icon').innerHTML = ICONS[info.icon] || ICONS.error;
+    $('ended-icon').className = 'ended-icon' + (info.tone ? ' ' + info.tone : '');
+    var tips = info.tips ? info.tips.slice() : [];
+    if (normalEnd && wasStreaming && st.streamStartAt) tips = [t('本次时长 {d}', { d: durationText(Date.now() - st.streamStartAt) })];
+    var box = $('ended-tips');
+    box.innerHTML = '';
+    if (tips.length || info.code) {
+      var ul = document.createElement('ul');
+      if (normalEnd) ul.className = 'plain';
+      tips.forEach(function (x) { var li = document.createElement('li'); li.textContent = x; ul.appendChild(li); });
+      if (tips.length) box.appendChild(ul);
+      if (info.code) {
+        var c = document.createElement('div');
+        c.className = 'ended-code';
+        c.textContent = t('错误码 {code} · 可复制给客服', { code: info.code });
+        box.appendChild(c);
+      }
+    }
+    box.style.display = box.childNodes.length ? '' : 'none';
+    $('btn-diag').style.display = info.diag ? '' : 'none';
+    $('btn-reconnect').textContent = info.diag ? t('重试') : t('重新连接');
     $('btn-reconnect').style.display = info.retry ? '' : 'none';
     updateTitle(wasStreaming ? t('已断开') : info.title);
     if (st.fullscreen) setFullScreen(false);
@@ -457,7 +523,7 @@
 
   async function onOffer(data) {
     if (st.phase === 'ended') return;
-    if (st.pc) { console.warn('[viewer] 重复的 offer，忽略'); return; }
+    if (st.pc) { onRestartOffer(data); return; }
     clearTimer('offer');
     iceDiag.t0 = Date.now();
     var session = await st.sessionPromise;
@@ -467,7 +533,8 @@
     if (st.relayFull) iceServers = R.withoutTurn(iceServers);
     vlog('收到 offer，开始建立连接；ICE 服务器', iceServersText(iceServers)); // i18n-ignore
     var pcCfg = { iceServers: iceServers };
-    if (session && session.iceTransportPolicy === 'relay') pcCfg.iceTransportPolicy = 'relay'; // 测试开关 PPDESK_RELAY_ONLY
+    st.relayOnly = !!(session && session.iceTransportPolicy === 'relay');
+    if (st.relayOnly) pcCfg.iceTransportPolicy = 'relay'; // 测试开关 PPDESK_RELAY_ONLY
     var pc = new RTCPeerConnection(pcCfg);
     st.pc = pc;
     st.iceQueue = R.createIceQueue(pc);
@@ -525,6 +592,27 @@
     }
   }
 
+  /**
+   * 连上以后再来的 offer：被控端网络中断后重启 ICE，或走中转时试着切回直连。
+   * 原生控制端的重启 offer 由 Rust 处理，不会到页面；这里只处理 WebView 里的 RTCPeerConnection
+   */
+  async function onRestartOffer(data) {
+    var pc = st.pc;
+    if (data && data.native) { console.warn('[viewer] 重复的 offer，忽略'); return; }
+    try {
+      await pc.setRemoteDescription(R.toDescription('offer', data.sdp));
+      await st.iceQueue.flush();
+      var answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (st.pc !== pc || st.phase === 'ended') return;
+      ED.sendSignal({ kind: 'answer', sdp: pc.localDescription.sdp });
+      vlog('被控端重启 ICE，已回 answer', since()); // i18n-ignore
+    } catch (e) {
+      // 回不了 answer 被控端会接着重试，到重连时限后结束会话；这里只记日志
+      console.warn('[viewer] 处理 ICE 重启的 offer 失败', e && e.message ? e.message : e);
+    }
+  }
+
   function onRemoteIce(candidate) {
     if (!candidate) return;
     if (!st.iceQueue) { st.earlyIce.push(candidate); return; }
@@ -545,6 +633,7 @@
     vlog('connectionState', s, since());
     if (s === 'connected') {
       st.connected = true;
+      reconnectEnd(true);
       clearTimer('ice');
       clearTimer('disconnect');
       banner('');
@@ -554,23 +643,135 @@
         st.sampler = R.createStatsSampler(pc, 'inbound', onStats, 1000);
         st.sampler.start();
       }
-    } else if (s === 'disconnected') {
-      if (st.connected) {
-        banner(t('网络不稳定，正在尝试恢复连接…'));
-        document.querySelector('.tb-peer').classList.add('warn');
+    } else if (s === 'disconnected' || s === 'failed') {
+      if (s === 'failed') logIceNow(pc, '连接失败'); // i18n-ignore
+      if (!st.connected) { if (s === 'failed') end('ice-failed'); return; }
+      // 连上过：被控端会重启 ICE 重连（先直连、不行走中转），等它恢复；旧版被控端放弃时会发 bye 结束
+      reconnectStart();
+      if (!st.timers.disconnect) {
         setTimer('disconnect', function () {
-          if (st.pc && st.pc.connectionState !== 'connected') end('network-lost');
-        }, DISCONNECT_GRACE);
+          if (st.pc && st.pc.connectionState !== 'connected') end(rc.online ? 'network-lost' : 'local-network-lost');
+        }, RECONNECT_GRACE);
       }
-    } else if (s === 'failed') {
-      logIceNow(pc, '连接失败'); // i18n-ignore
-      end(st.connected ? 'network-lost' : 'ice-failed');
     }
   }
+
+  // ================================================================ 断线重连提示（顶部胶囊 / 本机断网卡片）
+
+  /** 断开原因：offline 本机没网 | local 本机网络刚切换 | peer 本机网络稳定、多半是对方 | net 不确定 */
+  function reconnectCause() {
+    if (!rc.online) return 'offline';
+    var localChanged = rc.changedAt && rc.changedAt >= rc.lostAt - LOCAL_RECENT_MS;
+    var stableFor = Date.now() - Math.max(rc.lostAt, localChanged ? rc.changedAt : 0);
+    if (stableFor >= PEER_SUSPECT_MS) return 'peer';
+    return localChanged ? 'local' : 'net';
+  }
+
+  function reconnectStart() {
+    if (rc.lostAt) return;
+    rc.lostAt = Date.now();
+    st.pathKind = null;
+    // 断开后选中的候选对已经过时（比如还显示「直连 · IPv6」），清掉；恢复后按新的候选对重新显示、重新上报是否走中转
+    iceDiag.key = '';
+    renderPath(null);
+    releaseAll();
+    document.body.classList.add('reconnecting');
+    document.querySelector('.tb-peer').classList.add('warn');
+    renderRtt();
+    renderReconnect();
+    clearTimer('rc-tick');
+    st.timers['rc-tick'] = setInterval(renderReconnect, 1000);
+  }
+
+  function renderReconnect() {
+    if (!rc.lostAt) return;
+    var now = Date.now();
+    var pill = $('reconnect-pill');
+    var card = $('netdown');
+    if (!rc.online && rc.offlineSince && now - rc.offlineSince >= NETDOWN_CARD_MS) {
+      pill.classList.remove('show');
+      card.classList.add('show');
+      $('netdown-for').textContent = t('本机没有可用网络（已断开 {n} 秒）', { n: Math.round((now - rc.offlineSince) / 1000) });
+      return;
+    }
+    card.classList.remove('show');
+    if (maybeAutoReconnect(now)) return;
+    var cause = reconnectCause();
+    $('rc-text').textContent = cause === 'local' ? t('本机网络已切换，正在重新连接…')
+      : cause === 'peer' ? t('对方网络不稳定，正在等待对方…')
+        : t('网络中断，正在重新连接…');
+    $('rc-wait').textContent = t('已等待 {n} 秒', { n: Math.round((now - rc.lostAt) / 1000) });
+    pill.classList.add('show');
+  }
+
+  /** 最近自动重连的时刻（存 sessionStorage，页面重新加载后还在） */
+  function autoReconnectLog(now) {
+    var list = [];
+    try { list = JSON.parse(sessionStorage.getItem('ppdesk-auto-reconnect') || '[]'); } catch (e) { /* ignore */ }
+    return (Array.isArray(list) ? list : []).filter(function (t0) { return typeof t0 === 'number' && now - t0 < AUTO_RECONNECT_WINDOW; });
+  }
+
+  /**
+   * 本机网络切换后 ICE 重启迟迟恢复不了：自动重连（同「重新连接」按钮，整条会话重建）。
+   * 只在本机网络确实变过、现在有网时做；对方的网络问题仍按原来的方式等被控端恢复。返回 true = 已开始重连
+   */
+  function maybeAutoReconnect(now) {
+    if (!rc.lostAt || !rc.online || !rc.changedAt || st.phase === 'ended') return false;
+    if (rc.changedAt < rc.lostAt - LOCAL_RECENT_MS) return false;
+    if (now - Math.max(rc.lostAt, rc.changedAt) < AUTO_RECONNECT_MS) return false;
+    var log = autoReconnectLog(now);
+    if (log.length >= AUTO_RECONNECT_MAX) return false;
+    log.push(now);
+    try { sessionStorage.setItem('ppdesk-auto-reconnect', JSON.stringify(log)); } catch (e) { /* ignore */ }
+    vlog('本机网络切换后迟迟没恢复，自动重新连接', since(), '第 ' + log.length + ' 次'); // i18n-ignore
+    $('rc-text').textContent = t('正在重新建立连接…');
+    clearTimer('rc-tick');
+    setTimeout(reconnect, 300);
+    return true;
+  }
+
+  /** 结束重连提示。ok=true：连接恢复，提示断开了多久 */
+  function reconnectEnd(ok) {
+    if (!rc.lostAt) return;
+    var secs = Math.max(1, Math.round((Date.now() - rc.lostAt) / 1000));
+    rc.lostAt = 0;
+    clearTimer('rc-tick');
+    document.body.classList.remove('reconnecting');
+    $('reconnect-pill').classList.remove('show');
+    $('netdown').classList.remove('show');
+    renderRtt();
+    if (ok) toast('✓ ' + t('已恢复连接 · 断开 {n} 秒', { n: secs }), 2000);
+  }
+
+  // 原生（Rust 版）报告本机网络变化：记下时刻和有没有网，重连中时刷新提示
+  window.addEventListener('ppdesk-net-changed', function (e) {
+    var d = e && e.detail;
+    var online = !(d && d.online === false);
+    rc.changedAt = Date.now();
+    if (!online && rc.online) rc.offlineSince = rc.changedAt;
+    if (online) rc.offlineSince = 0;
+    rc.online = online;
+    renderReconnect();
+  });
+
+  function onReconnectUi(e) {
+    var b = e.target.closest('[data-rc]');
+    if (!b) return;
+    var a = b.getAttribute('data-rc');
+    if (a === 'disconnect') disconnect();
+    else if (a === 'close') { releaseAll(); ED.close('user'); }
+    else if (a === 'retry') {
+      try { ED.sendSignal({ kind: 'renegotiate', reason: 'user-retry' }); } catch (err) { /* ignore */ }
+      toast(t('正在重试…'), 2000);
+    }
+  }
+  $('reconnect-pill').addEventListener('click', onReconnectUi);
+  $('netdown').addEventListener('click', onReconnectUi);
 
   function onVideoReady() {
     if (st.phase !== 'waiting') return;
     setPhase('streaming');
+    st.streamStartAt = Date.now();
     updateTitle('');
     applyScale();
     focusStage();
@@ -602,6 +803,8 @@
       }, RES_OLD_MS);
       // 剪贴板图片 / 文件能力（旧版被控端不认识，忽略）；被控端报了 clip-caps 才会发
       sendCtrl({ t: 'clip-caps', img: true, files: true });
+      // 网络中断后能处理被控端的 ICE 重启 offer（旧版被控端不认识，忽略；收不到这条的被控端不会重启 ICE）
+      sendCtrl({ t: 'net-caps', iceRestart: true, relayOnly: !!st.relayOnly });
       sendCtrl({ t: 'clip-sync', on: !!st.clipSync });
       syncClipboardToPeer();
       clearTimer('ping');
@@ -989,9 +1192,52 @@
   function renderRtt(statsRtt) {
     var rtt = st.rttApp != null ? st.rttApp : statsRtt;
     var el = $('st-rtt');
+    if (rc.lostAt) { el.textContent = t('重连中'); el.className = 'warn'; return; }
     if (rtt == null) { el.textContent = '-- ms'; el.className = ''; return; }
     el.textContent = rtt + ' ms';
-    el.className = rtt < 60 ? 'good' : rtt < 150 ? 'mid' : 'bad';
+    el.className = rttTone(rtt);
+  }
+
+  /** 延迟颜色：<80 绿、80–150 黄、>150 红 */
+  function rttTone(rtt) { return rtt < 80 ? 'good' : rtt <= 150 ? 'mid' : 'bad'; }
+
+  /** 选中候选对对方地址的协议族：'IPv6' / 'IPv4' / '' */
+  function pathFamily(s) {
+    var sel = s && s.ice && s.ice.selected;
+    var addr = (sel && sel.remote && sel.remote._addr) || (sel && sel.local && sel.local._addr) || '';
+    return !addr ? '' : String(addr).indexOf(':') >= 0 ? 'IPv6' : 'IPv4';
+  }
+
+  /** 线路切换（直连 ↔ 中转）时提示一下；重连期间不提示 */
+  function notePathSwitch(s, fam, rtt) {
+    var kind = s.path ? (s.path.relay ? 'relay' : 'direct') : null;
+    if (!kind || rc.lostAt) return;
+    var prev = st.pathKind;
+    st.pathKind = kind;
+    if (!prev || prev === kind) return;
+    var ms = rtt != null ? ' · ' + rtt + ' ms' : '';
+    toast('⇄ ' + (kind === 'direct' ? t('已切换到直连') + (fam ? ' · ' + fam : '') : t('已切换到中转') + ' · ' + t('更稳定')) + ms, 3000);
+  }
+
+  /** 悬停工具栏延迟处弹出的线路详情 */
+  function renderNetPop(s, fam, rtt) {
+    var pop = $('net-pop');
+    var rows = [];
+    var sel = s.ice && s.ice.selected;
+    if (s.path) {
+      var how = s.path.relay ? t('服务器中转') + (s.path.protocol ? ' · ' + s.path.protocol.toUpperCase() : '') : t('点对点直连');
+      rows.push([t('连接方式'), how + (fam ? ' · ' + fam : '')]);
+    }
+    rows.push([t('延迟'), rtt != null ? '<b class="' + rttTone(rtt) + '">' + rtt + ' ms</b>' : '--', true]);
+    if (sel && sel.local) rows.push([t('本机'), sel.local.net || sel.local.type]);
+    if (sel && sel.remote) rows.push([t('对方'), sel.remote.net || sel.remote.type]);
+    rows.push(null);
+    rows.push([t('码率'), $('st-bitrate').textContent]);
+    rows.push([t('画面'), $('st-res').textContent + ' · ' + $('st-fps').textContent]);
+    pop.innerHTML = rows.map(function (r) {
+      if (!r) return '<hr>';
+      return '<div><span>' + esc(r[0]) + '</span><span>' + (r[2] ? r[1] : esc(r[1])) + '</span></div>';
+    }).join('');
   }
 
   function onStats(s) {
@@ -999,10 +1245,13 @@
     $('st-bitrate').textContent = R.formatBitrate(s.bitrate);
     $('st-res').textContent = s.width && s.height ? s.width + '×' + s.height : '--';
     $('st-fps').textContent = (s.fps || 0) + ' fps';
-    renderPath(s.path, s.rtt);
-    // 工具栏只显示 连接方式 + 延迟，其余放悬停提示
-    $('tb-stats').title = t('延迟：{v}', { v: $('st-rtt').textContent }) + '\n' + t('码率：{v}', { v: $('st-bitrate').textContent }) +
-      '\n' + t('分辨率：{v}', { v: $('st-res').textContent }) + '\n' + t('帧率：{v}', { v: $('st-fps').textContent });
+    // 工具栏只显示 连接方式 · 协议 · 延迟，其余放悬停弹出的详情
+    var fam = pathFamily(s);
+    var rtt = st.rttApp != null ? st.rttApp : s.rtt;
+    // 重连中的统计还是旧候选对的，不显示
+    renderPath(rc.lostAt ? null : s.path, s.rtt, fam);
+    renderNetPop(s, fam, rtt);
+    notePathSwitch(s, fam, rtt);
     logIceStats(s);
   }
 
@@ -1061,19 +1310,20 @@
   }
 
   /** 连接类型：直连（本地 host/srflx/prflx）或 中转（relay，附到 TURN 的协议 udp/tcp/tls） */
-  function renderPath(path, rtt) {
+  function renderPath(path, rtt, fam) {
     var el = $('st-path');
     if (!path) { el.textContent = ''; el.className = 'path'; el.removeAttribute('title'); return; }
     // 原因写在悬停提示里；工具栏只放 ⚠，免得文字太长把「收起」等按钮挤到第二行
-    el.textContent = pathLabel(path) + (path.lanHint ? ' ⚠' : '');
+    el.textContent = pathLabel(path) + (fam ? ' · ' + fam : '') + (path.lanHint ? ' ⚠' : '');
     el.className = 'path ' + (path.relay ? 'relay' : 'direct');
     var tip = path.relay ?
       t('经 TURN 服务器中转') + (path.protocol ? t('（{proto}）', { proto: path.protocol.toUpperCase() }) : path.via === 'remote' ? t('（对方经中转）') : '') :
       t('点对点直连');
     tip += '\n' + t('本地候选：{local}，对方候选：{remote}', { local: path.localType || '?', remote: path.remoteType || '?' });
     if (rtt != null) tip += '\nRTT：' + rtt + ' ms';
-    if (path.lanHint) tip += '\n\n' + R.lanHintDetail(path, R.detectPlatform());
-    el.title = tip;
+    // 平时由悬停详情（#net-pop）展示；局域网异常时才用原生提示把原因说清楚
+    if (path.lanHint) el.title = tip + '\n\n' + R.lanHintDetail(path, R.detectPlatform());
+    else el.removeAttribute('title');
   }
 
   /** host 的弱网自适应码率状态：{auto, bitrate, ceiling, loss, rtt} */
@@ -1159,6 +1409,7 @@
    * 拖动中（按着键）和点击前走 ctrl（可靠、有序，拖动轨迹不缺点）。
    */
   function sendMove(p, reliable) {
+    if (rc.lostAt) return;
     var seq = ++st.mmSeq;
     var msg = { t: 'mm', x: p.x, y: p.y, q: seq, fromPlatform: myPlatform };
     var fast = !reliable && st.pressedButtons.size === 0 && st.input && st.input.readyState === 'open';
@@ -1825,8 +2076,25 @@
       try { ED.close(st.phase === 'ended' ? 'ended' : 'user-cancel'); } catch (err) { /* ignore */ }
     } else if (act.dataset.action === 'reconnect') {
       reconnect();
+    } else if (act.dataset.action === 'diag') {
+      copyDiag();
     }
   });
+
+  /** 复制诊断信息（发给客服排查连接失败） */
+  function copyDiag() {
+    var lines = [
+      'PPDesk viewer diag',
+      'time: ' + new Date().toISOString(),
+      'reason: ' + (st.endReason || ''),
+      'app: ' + ((ED && ED.appName) || ''),
+      'platform: ' + myPlatform + ' / ' + (navigator.userAgent || ''),
+      'peer: ' + (query.peerId || '') + ' (' + (st.hostPlatform || '?') + ')',
+      'online: ' + rc.online + ', relayFull: ' + !!st.relayFull
+    ];
+    var p = ED && ED.writeClipboard ? ED.writeClipboard(lines.join('\n')) : null;
+    Promise.resolve(p).then(function () { toast(t('诊断信息已复制'), 2000); }, function () { toast(t('复制失败'), 2000); });
+  }
 
   /**
    * 重新连接：重新加载本窗口。主进程监听到 viewer 页面再次加载后，会结束旧会话、
