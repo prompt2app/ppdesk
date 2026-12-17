@@ -1180,8 +1180,53 @@
 
   function onRemoteClip(text) {
     if (!st.clipSync || typeof text !== 'string') return;
+    // 窗口在后台：先不动本机剪贴板（用户可能正在本机复制粘贴），切回来再定
+    if (holdClip()) { clipPending = { text: text }; return; }
+    applyRemoteText(text);
+  }
+
+  function applyRemoteText(text) {
     st.lastClip = text;
     ED.writeClipboard(text).catch(function () { /* ignore */ });
+  }
+
+  // ---- 失焦暂存：窗口在后台时收到对方的剪贴板，只留最新一份；切回时本机剪贴板没变才放进去，变了以本机为准
+  var winFocused = document.hasFocus();
+  var blurSeq = null;     // 失焦那一刻本机剪贴板序号
+  var clipPending = null; // { text } 或 { batch }
+  var focusChain = Promise.resolve();
+
+  function holdClip() { return !winFocused && typeof ED.clipProbe === 'function'; }
+
+  function probeSeq() {
+    return ED.clipProbe().then(function (p) { return p ? p.seq : null; }, function () { return null; });
+  }
+
+  function onBlurClip() {
+    if (typeof ED.clipProbe !== 'function') return;
+    focusChain = focusChain.then(function () {
+      return probeSeq().then(function (seq) { blurSeq = seq; });
+    });
+  }
+
+  function onFocusClip() {
+    focusChain = focusChain.then(async function () {
+      var pend = clipPending;
+      clipPending = null;
+      if (pend && st.clipSync) {
+        var seq = typeof ED.clipProbe === 'function' ? await probeSeq() : null;
+        // 本机剪贴板在后台期间没变（或无法判断）：放进对方最新那份，只提示一次
+        if (blurSeq == null || seq == null || seq === blurSeq) {
+          if (pend.text != null) applyRemoteText(pend.text);
+          else await finishClipBatch(pend.batch).catch(function (e) {
+            toast(t('对方的剪贴板内容接收失败：{msg}', { msg: (e && e.message) || e }), 4000);
+          });
+          return;
+        }
+        // 本机复制过东西：丢掉暂存，下面把本机内容同步给对方
+      }
+      syncClipboardToPeer();
+    }).catch(function () { /* ignore */ });
   }
 
   function setClipSync(on) {
@@ -1670,15 +1715,22 @@
   }
 
   function onFocusChange(focused) {
+    // window 的 focus/blur 和 ED.onWindowFocus 会各报一次，状态没变就不重复处理
+    if (focused === winFocused) return;
+    winFocused = focused;
     if (!focused) {
       releaseAll();
+      onBlurClip();
     } else {
-      syncClipboardToPeer();
+      onFocusClip();
     }
   }
 
   window.addEventListener('blur', function () { onFocusChange(false); });
   window.addEventListener('focus', function () { onFocusChange(true); });
+  // 兜底：焦点事件漏报时，用户在窗口里点了鼠标 / 按了键就当作已回到前台
+  window.addEventListener('pointerdown', function () { onFocusChange(true); }, true);
+  window.addEventListener('keydown', function () { onFocusChange(true); }, true);
   document.addEventListener('visibilitychange', function () { if (document.hidden) releaseAll(); });
   if (ED && typeof ED.onWindowFocus === 'function') {
     ED.onWindowFocus(function (focused) { onFocusChange(!!focused); });
@@ -2269,7 +2321,11 @@
       } while (off < len);
       batch.names[index] = name;
       batch.done++;
-      if (batch.done === batch.count) await finishClipBatch(batch);
+      if (batch.done === batch.count) {
+        // 窗口在后台：先暂存（Rust 那边的暂存目录只留最新一批，正好对应），切回来再定
+        if (holdClip()) clipPending = { batch: batch };
+        else await finishClipBatch(batch);
+      }
     } catch (e) {
       batch.failed = true;
       toast(t('对方的剪贴板内容接收失败：{msg}', { msg: (e && e.message) || e }), 4000);

@@ -73,12 +73,13 @@ pub(crate) enum DcEvent {
         baseline: bool,
         seq: u64,
         gen: u64,
-        media: Option<Result<(OutBatch, usize), clip::Notice>>,
+        /// 读到的图片 / 文件：(内容指纹, 准备发的一批)；与上次发过 / 写入的内容相同时为 None
+        media: Option<ClipMediaRead>,
     },
     /// 一批图片 / 文件发完了（失败时带原因）
     ClipSent(Option<String>),
     /// 写入剪贴板的结果（成功时是写入后的剪贴板序号）
-    ClipWritten(Result<u64, String>),
+    ClipWritten(Result<(u64, u64), String>),
     /// 读到的分辨率列表（res-list 的字段，display = 读的是哪台显示器）
     ResList {
         display: String,
@@ -95,6 +96,9 @@ pub const CLIP_POLL: Duration = Duration::from_secs(1);
 /// 剪贴板消息上限（rtc-common.js CLIP_MAX）
 pub const CLIP_MAX: usize = 200 * 1024;
 
+/// 读到的剪贴板图片 / 文件：(内容指纹（读取失败时 None）, 准备发的一批)
+type ClipMediaRead = (Option<u64>, Result<(OutBatch, usize), clip::Notice>);
+
 #[derive(Default)]
 struct ClipState {
     /// 上次同步过的内容（None = 还没读到初值）
@@ -105,6 +109,8 @@ struct ClipState {
     next_poll: Option<Instant>,
     /// 上次处理过的剪贴板序号（图片 / 文件同步用；None = 还没读到初值）
     seq: Option<u64>,
+    /// 上次发出 / 写入的图片 / 文件的内容指纹：序号变了但内容相同就不再发
+    digest: Option<u64>,
     /// 每次开始写剪贴板 +1：写之前开始的读取结果作废（否则会把自己写进去的内容再发回去）
     gen: u64,
     /// 控制端报过 clip-caps：能收图片 / 文件
@@ -1487,12 +1493,20 @@ impl Session {
         let tx = self.dc_tx.clone();
         let gen = self.clip.gen;
         let last_seq = self.clip.seq;
+        let last_digest = self.clip.digest;
         let want_media = !baseline && self.clip.peer_caps && !self.clip.peer_off;
         tokio::task::spawn_blocking(move || {
             let text = env.read_clipboard();
             let (seq, kind) = env.clip_probe();
             let media = (want_media && text.is_empty() && kind != ClipKind::None && Some(seq) != last_seq)
-                .then(|| env.read_clip_media(kind).map_err(|e| clip::read_failed(kind, e)).and_then(clip::plan_media));
+                .then(|| match env.read_clip_media(kind) {
+                    Err(e) => Some((None, Err(clip::read_failed(kind, e)))),
+                    Ok(m) => {
+                        let d = clip::media_digest(&m);
+                        (Some(d) != last_digest).then(|| (Some(d), clip::plan_media(m)))
+                    }
+                })
+                .flatten();
             let _ = tx.send(DcEvent::ClipRead { text, baseline, seq, gen, media });
         });
     }
@@ -1503,7 +1517,7 @@ impl Session {
         baseline: bool,
         seq: u64,
         gen: u64,
-        media: Option<Result<(OutBatch, usize), clip::Notice>>,
+        media: Option<ClipMediaRead>,
     ) {
         if baseline {
             if self.clip.last.is_none() {
@@ -1521,13 +1535,18 @@ impl Session {
         self.clip.busy = false;
         self.clip.seq = Some(seq);
         if !text.is_empty() {
+            // 剪贴板换成了文字：之后再复制同一张图也要发
+            self.clip.digest = None;
             self.send_clip_text(text).await;
             return;
         }
-        match media {
-            None => {}
-            Some(Err(n)) => self.toast_notice(n).await,
-            Some(Ok((batch, skipped))) => {
+        let Some((digest, r)) = media else { return };
+        if digest.is_some() {
+            self.clip.digest = digest;
+        }
+        match r {
+            Err(n) => self.toast_notice(n).await,
+            Ok((batch, skipped)) => {
                 if skipped > 0 {
                     self.toast_coded(
                         &format!("剪贴板里的 {skipped} 个文件夹暂不支持同步，已跳过"),
@@ -1567,6 +1586,7 @@ impl Session {
             return;
         }
         self.clip.last = Some(text.to_string());
+        self.clip.digest = None;
         let env = self.env.clone();
         let t = text.to_string();
         tokio::task::spawn_blocking(move || env.write_clipboard(&t));
@@ -1597,6 +1617,8 @@ impl Session {
     async fn on_clip_sent(&mut self, err: Option<String>) {
         self.clip.out_busy = false;
         if let Some(e) = err {
+            // 没发出去：再复制同样的内容时要能重发
+            self.clip.digest = None;
             log::warn!("[host] 剪贴板图片 / 文件发送失败 {e}");
             self.toast_coded(&format!("剪贴板内容发送失败：{e}"), "clip-send-failed", json!({"detail": e})).await;
         }
@@ -1607,10 +1629,14 @@ impl Session {
 
     /// 收到的图片 / 文件放进剪贴板：写之前先 gen+1、busy，写完由 ClipWritten 清掉（写的过程中不读剪贴板，避免把自己写的又发回去）。
     /// 写完后 ClipWritten 带回新的序号，记为已处理
-    async fn on_clip_written(&mut self, r: Result<u64, String>) {
+    async fn on_clip_written(&mut self, r: Result<(u64, u64), String>) {
         self.clip.busy = false;
         match r {
-            Ok(seq) => self.clip.seq = Some(seq),
+            Ok((seq, digest)) => {
+                self.clip.seq = Some(seq);
+                // 记下写入的内容：被其他程序（如同时开着的其他远程软件）原样写回来时不再发回控制端
+                self.clip.digest = Some(digest);
+            }
             Err(e) => {
                 log::warn!("[host] 写入剪贴板失败 {e}");
                 self.toast_coded(&format!("写入剪贴板失败：{e}"), "clip-write-failed", json!({"detail": e})).await;
@@ -1645,7 +1671,10 @@ impl Session {
                 self.clip.busy = true;
                 log::info!("[host] 剪贴板{}接收完成（{} 个）", if kind == ClipKind::Image { "图片" } else { "文件" }, paths.len());
                 tokio::task::spawn_blocking(move || {
-                    let r = clip::inbox_media(kind, &paths).and_then(|m| env.write_clip_media(m));
+                    let r = clip::inbox_media(kind, &paths).and_then(|m| {
+                        let d = clip::media_digest(&m);
+                        env.write_clip_media(m).map(|seq| (seq, d))
+                    });
                     let _ = tx.send(DcEvent::ClipWritten(r));
                 });
             }

@@ -97,6 +97,31 @@ pub enum ClipMedia {
     Files(Vec<PathBuf>),
 }
 
+/// 剪贴板内容的指纹（图片按尺寸和像素，文件按路径、大小、修改时间）：
+/// 序号变了但内容没变（截图工具反复写、其他远程软件把同一张图写回来）时不重复发送
+pub fn media_digest(m: &ClipMedia) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match m {
+        ClipMedia::Image { width, height, rgba } => {
+            0u8.hash(&mut h);
+            (width, height).hash(&mut h);
+            rgba.hash(&mut h);
+        }
+        ClipMedia::Files(paths) => {
+            1u8.hash(&mut h);
+            for p in paths {
+                p.hash(&mut h);
+                if let Ok(md) = std::fs::metadata(p) {
+                    md.len().hash(&mut h);
+                    md.modified().ok().hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
 /// 要发送的一批：图片是一个 PNG，文件是若干个
 #[derive(Clone)]
 pub struct OutBatch {
@@ -394,6 +419,26 @@ pub fn inbox_media(kind: ClipKind, paths: &[PathBuf]) -> Result<ClipMedia, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_same_content_same_value() {
+        let img = |px: u8| ClipMedia::Image { width: 2, height: 1, rgba: vec![px; 8] };
+        assert_eq!(media_digest(&img(1)), media_digest(&img(1)));
+        assert_ne!(media_digest(&img(1)), media_digest(&img(2)));
+        let a = ClipMedia::Image { width: 2, height: 1, rgba: vec![0; 8] };
+        let b = ClipMedia::Image { width: 1, height: 2, rgba: vec![0; 8] };
+        assert_ne!(media_digest(&a), media_digest(&b));
+        let d = tmpdir("digest");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let files = || ClipMedia::Files(vec![f.clone()]);
+        assert_eq!(media_digest(&files()), media_digest(&files()));
+        std::fs::write(&f, b"xy").unwrap();
+        let before = media_digest(&ClipMedia::Files(vec![d.join("none")]));
+        assert_ne!(media_digest(&files()), before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ppdesk-clip-{tag}-{}", std::process::id()));
