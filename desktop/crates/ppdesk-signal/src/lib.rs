@@ -3,9 +3,9 @@
 //! - 只发 JSON 文本帧，序列化后 UTF-8 > 64KB 丢弃；连接超时 15s。
 //! - 自动重连：指数退避 1s → 10s（带 ±20% 抖动）；`registered` 后退避重置为 1s。
 //!   （Electron 版上限 30s；Rust 版用户实测「tls handshake eof」后要等很久才重新上线，0.2.1 起缩短）
-//! - 心跳：15s 发一次 `{type:'ping'}`；45s 内没收到任何消息就断开重连（Electron 版 25s / 60s，0.2.1 起更快发现死连接）。
+//! - 心跳：10s 发一次 `{type:'ping'}`；25s 内没收到任何消息就断开重连（Electron 版 25s / 60s；0.2.14 起再缩短，切换网络后更快重连）。
 //! - 建连（[`net`]）：与 Electron（Chromium）一样**走系统 / 环境变量 HTTP 代理**（CONNECT），经代理失败的下一次直连、
-//!   反之亦然，通了的那条下次优先；直连时 IPv4 优先逐个地址尝试。TLS 带 ALPN http/1.1（与浏览器一致）。
+//!   反之亦然，通了的那条下次优先；有代理时两条路同时试（另一条晚 500ms），谁先通用谁；直连时 IPv4 优先逐个地址尝试。TLS 带 ALPN http/1.1（与浏览器一致）。
 //!   失败日志写明走的哪条路、连到哪个地址、错误原因链。
 //! - `kicked`：不再重连，状态「本机 ID 已在其他地方登录」。
 //! - `ice-servers` / `registered` 带 `iceTtl` 时，过半（至少 60s）发 `ice-refresh` 续期 TURN 凭证。
@@ -25,12 +25,14 @@ pub mod fakeip;
 pub mod http;
 pub mod net;
 
-pub const PING_INTERVAL: Duration = Duration::from_secs(15);
-pub const PONG_TIMEOUT: Duration = Duration::from_secs(45);
+pub const PING_INTERVAL: Duration = Duration::from_secs(10);
+pub const PONG_TIMEOUT: Duration = Duration::from_secs(25);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_MSG: usize = 64 * 1024;
 pub const MIN_ICE_REFRESH_MS: u64 = 60 * 1000;
 pub const MAX_BACKOFF_MS: u64 = 10_000;
+/// 有代理时第二条路晚多久开始（首选通常够快，避免每次都建两条连接）
+pub const HEDGE_DELAY: Duration = Duration::from_millis(500);
 
 /// 退避时长加 ±20% 抖动（`r` 取 0..1 的随机数），避免一批客户端同时重连
 pub fn jittered(ms: u64, r: f64) -> u64 {
@@ -299,28 +301,50 @@ async fn connect_once(
     };
     let host = target.host.clone();
     let proxy = tokio::task::spawn_blocking(move || net::system_proxy(&host)).await.ok().flatten();
-    let route = picker.pick(proxy.is_some());
-    let via = match (&route, &proxy) {
-        (net::Route::Proxy, Some(p)) => format!("经系统代理 {}:{}", p.host, p.port),
-        _ if proxy.is_some() => "直连（不经系统代理）".to_string(),
-        _ => "直连".to_string(),
-    };
-    let connector = if tls { tls_connector() } else { None };
-    let fut = async {
-        let io = |e: std::io::Error| (tokio_tungstenite::tungstenite::Error::Io(e), None);
-        let (tcp, peer) = match (&route, &proxy) {
-            (net::Route::Proxy, Some(p)) => (net::connect_via_proxy(p, &target).await.map_err(io)?, None),
-            _ => {
-                let (s, a) = net::connect_direct(&target).await.map_err(io)?;
-                (s, Some(a))
+    let first = picker.pick(proxy.is_some());
+    // 有代理时两条路一起试（首选先走，另一条稍后跟上），谁先连上用谁：
+    // 切换网络后代理常常一时不通（TLS 握手失败），不必等它超时再换直连
+    let second = proxy.as_ref().map(|_| if first == net::Route::Proxy { net::Route::Direct } else { net::Route::Proxy });
+    let dial_route = |r: net::Route| {
+        let (url, target, proxy) = (url.clone(), target.clone(), proxy.clone());
+        async move {
+            let p = if r == net::Route::Proxy { proxy.as_ref() } else { None };
+            let connector = if tls { tls_connector() } else { None };
+            match tokio::time::timeout(CONNECT_TIMEOUT, dial(&url, &target, p, connector)).await {
+                Ok(r) => r,
+                Err(_) => Err((io_err(std::io::ErrorKind::TimedOut, "连接超时"), None)),
             }
-        };
-        let _ = tcp.set_nodelay(true);
-        let ws = tokio_tungstenite::client_async_tls_with_config(url.as_str(), tcp, None, connector).await.map_err(|e| (e, peer))?;
-        Ok::<_, ConnErr>((ws, peer))
+        }
     };
-    let ws = tokio::select! {
-        r = tokio::time::timeout(CONNECT_TIMEOUT, fut) => r,
+    let race = async {
+        let a = dial_route(first);
+        let Some(second) = second else { return (first, a.await, None) };
+        let b = async {
+            tokio::time::sleep(HEDGE_DELAY).await;
+            dial_route(second).await
+        };
+        tokio::pin!(a);
+        tokio::pin!(b);
+        let (mut ea, mut eb) = (None, None);
+        loop {
+            tokio::select! {
+                r = &mut a, if ea.is_none() => match r {
+                    Ok(ws) => return (first, Ok(ws), eb.map(|e| (second, e))),
+                    Err(e) => ea = Some(e),
+                },
+                r = &mut b, if eb.is_none() => match r {
+                    Ok(ws) => return (second, Ok(ws), ea.map(|e| (first, e))),
+                    Err(e) => eb = Some(e),
+                },
+            }
+            if let (Some(_), Some(_)) = (&ea, &eb) {
+                let (Some(e1), Some(e2)) = (ea, eb) else { unreachable!() };
+                return (second, Err(e2), Some((first, e1)));
+            }
+        }
+    };
+    let (route, res, other) = tokio::select! {
+        r = race => r,
         c = cmd_rx.recv() => {
             return match c {
                 None | Some(Cmd::Stop) => Outcome::Stopped,
@@ -328,27 +352,32 @@ async fn connect_once(
             };
         }
     };
-    let ws = match ws {
-        Err(_) => {
-            log::warn!("[signaling] 连接超时 {url}（{via}）");
+    let via_of = |r: net::Route| match (r, &proxy) {
+        (net::Route::Proxy, Some(p)) => format!("经系统代理 {}:{}", p.host, p.port),
+        _ if proxy.is_some() => "直连（不经系统代理）".to_string(),
+        _ => "直连".to_string(),
+    };
+    let log_fail = |r: net::Route, (e, peer): &ConnErr| {
+        let at = peer.map(|a| format!(" {a}")).unwrap_or_default();
+        log::warn!("[signaling] 连接失败 {url}（{}{at}）{}", via_of(r), error_chain(e));
+    };
+    if let Some((r, e)) = &other {
+        log_fail(*r, e);
+    }
+    let ws = match res {
+        Err(e) => {
+            log_fail(route, &e);
             picker.failed();
-            if !shared.online.load(Ordering::SeqCst) {
-                *shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(ERR_CONNECT.into());
+            let invalid = matches!(e.0, tokio_tungstenite::tungstenite::Error::Url(_));
+            if invalid || !shared.online.load(Ordering::SeqCst) {
+                *shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(if invalid { ERR_BAD_URL } else { ERR_CONNECT }.into());
             }
             return Outcome::Reconnect;
         }
-        Ok(Err((e, peer))) => {
-            let invalid = matches!(e, tokio_tungstenite::tungstenite::Error::Url(_));
-            let at = peer.map(|a| format!(" {a}")).unwrap_or_default();
-            log::warn!("[signaling] 连接失败 {url}（{via}{at}）{}", error_chain(&e));
-            picker.failed();
-            *shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(if invalid { ERR_BAD_URL } else { ERR_CONNECT }.into());
-            return Outcome::Reconnect;
-        }
-        Ok(Ok(((ws, _), _))) => ws,
+        Ok((ws, _)) => ws,
     };
     picker.ok(route);
-    log::info!("[signaling] 已连接 {url}（{via}）");
+    log::info!("[signaling] 已连接 {url}（{}）", via_of(route));
     let (mut sink, mut stream) = ws.split();
     let (tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     *shared.tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
@@ -450,6 +479,32 @@ pub async fn probe(url: &str, use_proxy: bool) -> Result<String, String> {
 
 /// 建连错误 + 直连时连到的地址
 type ConnErr = (tokio_tungstenite::tungstenite::Error, Option<std::net::SocketAddr>);
+
+fn io_err(kind: std::io::ErrorKind, msg: &str) -> tokio_tungstenite::tungstenite::Error {
+    tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(kind, msg.to_string()))
+}
+
+/// 走一条路建一次 WebSocket 连接（proxy 为 None 即直连）
+async fn dial(
+    url: &str,
+    target: &net::HostPort,
+    proxy: Option<&net::HostPort>,
+    connector: Option<tokio_tungstenite::Connector>,
+) -> Result<(WsStream, Option<std::net::SocketAddr>), ConnErr> {
+    let io = |e: std::io::Error| (tokio_tungstenite::tungstenite::Error::Io(e), None);
+    let (tcp, peer) = match proxy {
+        Some(p) => (net::connect_via_proxy(p, target).await.map_err(io)?, None),
+        None => {
+            let (s, a) = net::connect_direct(target).await.map_err(io)?;
+            (s, Some(a))
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, tcp, None, connector).await.map_err(|e| (e, peer))?;
+    Ok((ws, peer))
+}
+
+type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// 错误及其 source 链（「IO error: tls handshake eof」之类只有最外层看不出原因）
 pub fn error_chain(e: &dyn std::error::Error) -> String {

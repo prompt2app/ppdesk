@@ -126,6 +126,7 @@ fn main() {
             let tauri_ui = Arc::new(ui::TauriUi::new(handle.clone()));
             handle.manage(tauri_ui.clone());
             core_setup.start(tauri_ui);
+            watch_local_net(core_setup.clone());
             update::start(&handle);
             e2e::start(handle.clone());
             // 等主窗口先显示出来再弹，提示框不被主窗口盖住
@@ -155,6 +156,29 @@ fn main() {
             let _ = handle;
         }
         _ => {}
+    });
+}
+
+/// 本机网络变化（换 Wi-Fi、切手机热点、网线拔插）时信令的旧 TCP 连接已经废了，但要等心跳超时（25 秒）才发现；
+/// 每 2 秒看一次网卡地址，变了就立即重连信令，让服务器尽快知道本机回来了、把暂存的信令补发出去
+fn watch_local_net(core: Core) {
+    std::thread::spawn(move || {
+        let mut prev = ppdesk_rtc::ifbind::local_ips();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let Some(now) = ppdesk_rtc::ifbind::local_ips() else { continue };
+            if prev.as_ref() == Some(&now) {
+                continue;
+            }
+            let old = prev.replace(now.clone());
+            let Some(old) = old else { continue };
+            // 刚断网（地址全没了）先不动，等新地址出来再重连；只多了地址（插上网线、多了 IPv6 临时地址）旧连接还能用，不重连
+            if now.is_empty() || (!old.is_empty() && old.iter().all(|ip| now.contains(ip))) {
+                continue;
+            }
+            log::info!("[signaling] 本机网络变化 {old:?} -> {now:?}，立即重连");
+            core.signal().restart();
+        }
     });
 }
 

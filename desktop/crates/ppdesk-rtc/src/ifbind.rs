@@ -331,6 +331,23 @@ mod sys {
     }
 }
 
+/// 本机能当候选的地址（去掉回环、链路本地、代理 TUN 的 198.18.0.0/15），排序后用于比较网络是否变了
+pub fn local_ips() -> Option<Vec<std::net::IpAddr>> {
+    let list = rtc::shared::ifaces::ifaces().ok()?;
+    let mut ips: Vec<std::net::IpAddr> = list
+        .into_iter()
+        .filter_map(|i| i.addr.map(|a| a.ip()))
+        .filter(|ip| wants_binding(*ip) && !is_fake_tun(ip))
+        .collect();
+    ips.sort();
+    ips.dedup();
+    Some(ips)
+}
+
+pub fn is_fake_tun(ip: &std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v) if v.octets()[0] == 198 && (v.octets()[1] & 0xfe) == 18)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
