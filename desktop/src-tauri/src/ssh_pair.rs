@@ -87,7 +87,11 @@ fn trust_name(name: &str, peer_id: &str) -> String {
         return format!("设备 {peer_id}");
     }
     let room = 64usize.saturating_sub(peer_id.chars().count() + 2);
-    let short: String = if clean.chars().count() > room { clean.chars().take(room.saturating_sub(1)).collect::<String>() + "…" } else { clean.to_string() };
+    let short: String = if clean.chars().count() > room {
+        clean.chars().take(room.saturating_sub(1)).collect::<String>() + "…"
+    } else {
+        clean.to_string()
+    };
     format!("{}（{peer_id}）", short.trim_end())
 }
 

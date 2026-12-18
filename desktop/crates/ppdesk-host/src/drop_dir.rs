@@ -29,7 +29,7 @@ mod imp {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Shell::{
         FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, SHGetKnownFolderPath, SHGetPathFromIDListW,
-        ShellWindows, KF_FLAG_DEFAULT, SID_STopLevelBrowser,
+        SID_STopLevelBrowser, ShellWindows, KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, IsWindowVisible, WindowFromPoint, GA_ROOT};
 

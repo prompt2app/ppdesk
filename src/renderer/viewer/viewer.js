@@ -124,12 +124,17 @@
 
   function toast(msg, ms) {
     var box = $('toasts');
-    var el = document.createElement('div');
-    el.className = 'toast';
-    el.textContent = msg;
-    box.appendChild(el);
-    while (box.children.length > 4) box.removeChild(box.firstChild);
-    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, ms || 3000);
+    // 和最后一条相同且还在显示：不叠加新的一条，只把它的显示时间重新算
+    var el = box.lastChild;
+    if (!el || el.textContent !== msg) {
+      el = document.createElement('div');
+      el.className = 'toast';
+      el.textContent = msg;
+      box.appendChild(el);
+      while (box.children.length > 4) box.removeChild(box.firstChild);
+    }
+    clearTimeout(el._timer);
+    el._timer = setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, ms || 3000);
   }
 
   /**
@@ -859,7 +864,8 @@
       st.vlog = { stats: cur, cursor: st.curCount };
       if (baseline === true || !prev || !prev.stats.has) return;
       var hs = st.hostStats;
-      var hostPart = hs ? '被控端 抓屏 ' + String(hs.cap || '?') + ' ' + hs.capFps + 'fps 编码 ' + hs.encFps + 'fps ' + String(hs.encoder || '') : ''; // i18n-ignore
+      var hostPart = hs ? '被控端 抓屏 ' + String(hs.cap || '?') + ' ' + hs.capFps + 'fps 编码 ' + hs.encFps + 'fps ' + String(hs.encoder || '') + // i18n-ignore
+        (hs.latAvg != null ? ' 发送延迟 平均 ' + hs.latAvg + 'ms 最大 ' + hs.latMax + 'ms' : '') : ''; // i18n-ignore
       var line = R.formatVideoLog(prev.stats, cur, 'inbound', { cursor: st.curCount - prev.cursor });
       vlog('[视频]', line, '画质', st.quality, hostPart); // i18n-ignore
       // 同一行也发给被控端记进它的日志（手机上的日志不好取；旧版被控端不认识 vdiag，忽略）
@@ -1174,8 +1180,53 @@
 
   function onRemoteClip(text) {
     if (!st.clipSync || typeof text !== 'string') return;
+    // 窗口在后台：先不动本机剪贴板（用户可能正在本机复制粘贴），切回来再定
+    if (holdClip()) { clipPending = { text: text }; return; }
+    applyRemoteText(text);
+  }
+
+  function applyRemoteText(text) {
     st.lastClip = text;
     ED.writeClipboard(text).catch(function () { /* ignore */ });
+  }
+
+  // ---- 失焦暂存：窗口在后台时收到对方的剪贴板，只留最新一份；切回时本机剪贴板没变才放进去，变了以本机为准
+  var winFocused = document.hasFocus();
+  var blurSeq = null;     // 失焦那一刻本机剪贴板序号
+  var clipPending = null; // { text } 或 { batch }
+  var focusChain = Promise.resolve();
+
+  function holdClip() { return !winFocused && typeof ED.clipProbe === 'function'; }
+
+  function probeSeq() {
+    return ED.clipProbe().then(function (p) { return p ? p.seq : null; }, function () { return null; });
+  }
+
+  function onBlurClip() {
+    if (typeof ED.clipProbe !== 'function') return;
+    focusChain = focusChain.then(function () {
+      return probeSeq().then(function (seq) { blurSeq = seq; });
+    });
+  }
+
+  function onFocusClip() {
+    focusChain = focusChain.then(async function () {
+      var pend = clipPending;
+      clipPending = null;
+      if (pend && st.clipSync) {
+        var seq = typeof ED.clipProbe === 'function' ? await probeSeq() : null;
+        // 本机剪贴板在后台期间没变（或无法判断）：放进对方最新那份，只提示一次
+        if (blurSeq == null || seq == null || seq === blurSeq) {
+          if (pend.text != null) applyRemoteText(pend.text);
+          else await finishClipBatch(pend.batch).catch(function (e) {
+            toast(t('对方的剪贴板内容接收失败：{msg}', { msg: (e && e.message) || e }), 4000);
+          });
+          return;
+        }
+        // 本机复制过东西：丢掉暂存，下面把本机内容同步给对方
+      }
+      syncClipboardToPeer();
+    }).catch(function () { /* ignore */ });
   }
 
   function setClipSync(on) {
@@ -1229,6 +1280,10 @@
       rows.push([t('连接方式'), how + (fam ? ' · ' + fam : '')]);
     }
     rows.push([t('延迟'), rtt != null ? '<b class="' + rttTone(rtt) + '">' + rtt + ' ms</b>' : '--', true]);
+    // 网络层 RTT（ICE 候选对的 STUN 往返，不经过两端程序排队）：和上面的延迟差得多，说明慢在程序里而不是网络
+    if (s.rtt != null && s.rtt !== rtt) rows.push([t('网络往返'), s.rtt + ' ms']);
+    var hs = st.hostStats;
+    if (hs && hs.latAvg != null) rows.push([t('对方编码发送'), t('平均 {a} ms · 最大 {m} ms', { a: hs.latAvg, m: hs.latMax })]);
     if (sel && sel.local) rows.push([t('本机'), sel.local.net || sel.local.type]);
     if (sel && sel.remote) rows.push([t('对方'), sel.remote.net || sel.remote.type]);
     rows.push(null);
@@ -1660,15 +1715,22 @@
   }
 
   function onFocusChange(focused) {
+    // window 的 focus/blur 和 ED.onWindowFocus 会各报一次，状态没变就不重复处理
+    if (focused === winFocused) return;
+    winFocused = focused;
     if (!focused) {
       releaseAll();
+      onBlurClip();
     } else {
-      syncClipboardToPeer();
+      onFocusClip();
     }
   }
 
   window.addEventListener('blur', function () { onFocusChange(false); });
   window.addEventListener('focus', function () { onFocusChange(true); });
+  // 兜底：焦点事件漏报时，用户在窗口里点了鼠标 / 按了键就当作已回到前台
+  window.addEventListener('pointerdown', function () { onFocusChange(true); }, true);
+  window.addEventListener('keydown', function () { onFocusChange(true); }, true);
   document.addEventListener('visibilitychange', function () { if (document.hidden) releaseAll(); });
   if (ED && typeof ED.onWindowFocus === 'function') {
     ED.onWindowFocus(function (focused) { onFocusChange(!!focused); });
@@ -2126,6 +2188,7 @@
       if (msg.t !== 'file-done') return;
       var tf = transfers.find(function (x) { return x.id === msg.id; });
       if (!tf) return;
+      vlog('file-done', tf.name, msg.path ? 'ok' : 'fail ' + (msg.code || msg.error || '')); // i18n-ignore
       if (msg.path) {
         tf.status = 'done';
         tf.path = msg.path;
@@ -2139,12 +2202,14 @@
     ch.onclose = function () { failPendingTransfers(t('连接已断开')); };
   }
 
-  function enqueueFiles(fileList) {
-    if (st.phase !== 'streaming') return;
+  /** drop：拖进远程画面时松开的位置（当前显示器上 0..1），被控端按它找落点处的文件夹；点「发送文件」选的没有 */
+  function enqueueFiles(fileList, drop) {
     var files = Array.prototype.slice.call(fileList || []);
+    vlog('file-enqueue n=' + files.length, 'phase=' + st.phase, 'ch=' + (st.file ? st.file.readyState : '-')); // i18n-ignore
+    if (st.phase !== 'streaming') return;
     if (!files.length) return;
     files.forEach(function (f) {
-      var tf = { id: R.uuid(), file: f, name: f.name, size: f.size, sent: 0, status: 'queued', path: '', error: '', el: null };
+      var tf = { id: R.uuid(), file: f, name: f.name, size: f.size, sent: 0, status: 'queued', path: '', error: '', el: null, drop: drop || null };
       transfers.push(tf);
       renderTransfer(tf);
     });
@@ -2256,7 +2321,11 @@
       } while (off < len);
       batch.names[index] = name;
       batch.done++;
-      if (batch.done === batch.count) await finishClipBatch(batch);
+      if (batch.done === batch.count) {
+        // 窗口在后台：先暂存（Rust 那边的暂存目录只留最新一批，正好对应），切回来再定
+        if (holdClip()) clipPending = { batch: batch };
+        else await finishClipBatch(batch);
+      }
     } catch (e) {
       batch.failed = true;
       toast(t('对方的剪贴板内容接收失败：{msg}', { msg: (e && e.message) || e }), 4000);
@@ -2291,19 +2360,24 @@
         if (!ch || ch.readyState !== 'open') break;
         tf.status = 'sending';
         renderTransfer(tf);
+        vlog('file-send', tf.name, tf.size); // i18n-ignore
         try {
           await R.sendFile(ch, tf.file, {
             id: tf.id,
+            // 老版被控端不认 drop，照旧存「下载」
+            extra: tf.drop ? { drop: tf.drop } : null,
             onProgress: function (sent) { tf.sent = sent; renderTransfer(tf); }
           });
           if (tf.status === 'sending') {
             tf.status = 'waiting';
             renderTransfer(tf);
           }
+          vlog('file-sent', tf.name); // i18n-ignore
         } catch (e) {
           tf.status = 'failed';
           tf.error = (e && e.message) || t('发送失败');
           renderTransfer(tf);
+          vlog('file-send-failed', tf.name, (e && e.message) || e); // i18n-ignore
         }
         tf.file = null;
       }
@@ -2371,9 +2445,15 @@
 
   // 拖拽发送
   var dragDepth = 0;
+  var dragIdle = null;
   function hasFiles(e) {
     var types = e.dataTransfer && e.dataTransfer.types;
     return !!types && Array.prototype.indexOf.call(types, 'Files') >= 0;
+  }
+  function dragOff() {
+    dragDepth = 0;
+    clearTimeout(dragIdle);
+    document.body.classList.remove('dragging');
   }
   window.addEventListener('dragenter', function (e) {
     e.preventDefault();
@@ -2384,29 +2464,52 @@
   window.addEventListener('dragover', function (e) {
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = st.phase === 'streaming' ? 'copy' : 'none';
+    // 拖动中 dragover 会不停地来；一段时间没来了（拖拽被取消、拖到窗口外但没收到 dragleave）就收起提示，免得一直挡着画面
+    clearTimeout(dragIdle);
+    dragIdle = setTimeout(dragOff, 1000);
   });
   window.addEventListener('dragleave', function (e) {
     e.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
-    if (!dragDepth) document.body.classList.remove('dragging');
+    if (!dragDepth) dragOff();
   });
   window.addEventListener('drop', function (e) {
     e.preventDefault();
-    dragDepth = 0;
-    document.body.classList.remove('dragging');
-    if (st.phase !== 'streaming' || !e.dataTransfer) return;
+    dragOff();
+    var dt = e.dataTransfer;
+    vlog('drop phase=' + st.phase, 'ch=' + (st.file ? st.file.readyState : '-'), // i18n-ignore
+      'types=' + (dt ? Array.prototype.join.call(dt.types || [], ',') : '-'), // i18n-ignore
+      'files=' + (dt && dt.files ? dt.files.length : '-'), 'items=' + (dt && dt.items ? dt.items.length : '-')); // i18n-ignore
+    if (st.phase !== 'streaming' || !dt) return;
     var files = [];
     var skippedDir = false;
-    var items = e.dataTransfer.items;
-    var list = e.dataTransfer.files;
+    var items = dt.items;
+    var list = dt.files;
     for (var i = 0; i < list.length; i++) {
       var entry = items && items[i] && items[i].webkitGetAsEntry ? items[i].webkitGetAsEntry() : null;
       if (entry && entry.isDirectory) { skippedDir = true; continue; }
       files.push(list[i]);
     }
+    // 有的来源 files 是空的、文件只在 items 里
+    if (!files.length && !skippedDir && items) {
+      for (var j = 0; j < items.length; j++) {
+        if (items[j].kind !== 'file') continue;
+        var f = items[j].getAsFile && items[j].getAsFile();
+        if (f) files.push(f);
+      }
+    }
     if (skippedDir) toast(t('暂不支持发送文件夹，请压缩后再发送'));
+    if (!files.length) {
+      if (!skippedDir) toast(t('没有拿到拖入的文件，请从访达拖入，或点工具栏的「发送文件」'), 4000);
+      return;
+    }
     if (!st.file || st.file.readyState !== 'open') { toast(t('文件通道尚未就绪，请稍后再试')); return; }
-    enqueueFiles(files);
+    // 松开的位置在远程画面上：对方把文件存到那里的文件夹（资源管理器窗口 / 桌面），鼠标也移过去
+    var p = mapPoint(e.clientX, e.clientY);
+    var drop = p && p.inside ? { x: clamp01(p.x), y: clamp01(p.y) } : null;
+    if (drop) sendMove(drop, true);
+    vlog('drop-at', drop ? drop.x.toFixed(3) + ',' + drop.y.toFixed(3) : '-'); // i18n-ignore
+    enqueueFiles(files, drop);
   });
 
   // ================================================================ 信令

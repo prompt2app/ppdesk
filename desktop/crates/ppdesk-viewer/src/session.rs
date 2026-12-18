@@ -12,10 +12,10 @@ use crate::present::{Layout, Presenter};
 use crate::{assembler::RtpIn, decode};
 use rtc::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
 use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::peer_connection::transport::RTCIceCandidate;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtcp::transport_feedbacks::transport_layer_nack::{nack_pairs_from_sequence_numbers, TransportLayerNack};
 use rtc::rtp_transceiver::rtp_sender::{RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
-use rtc::peer_connection::transport::RTCIceCandidate;
 use rtc::statistics::report::RTCStatsReportEntry;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -358,7 +358,16 @@ impl ViewerSession {
         let sh = shared.clone();
         let tx_out = tx.clone();
         let task = tokio::spawn(async move {
-            let mut actor = Actor { sh, tx: tx.clone(), track: None, tasks: vec![], rtt: RttTrack::default(), local_ips: ppdesk_rtc::ifbind::local_ips(), connected_at: None, stall: VideoStall::default() };
+            let mut actor = Actor {
+                sh,
+                tx: tx.clone(),
+                track: None,
+                tasks: vec![],
+                rtt: RttTrack::default(),
+                local_ips: ppdesk_rtc::ifbind::local_ips(),
+                connected_at: None,
+                stall: VideoStall::default(),
+            };
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -865,9 +874,13 @@ async fn selected_pair(sh: &Shared) -> Option<SelectedPair> {
 /// （对方的检查先于它的候选到达、agent 临时建的 prflx，webrtc-rs 不登记进统计）就用 agent 给的补上
 fn keep_selected_pair(out: &mut Vec<Value>, sel: Option<&SelectedPair>) {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let has = |out: &Vec<Value>, typ: &str, id: &str| out.iter().any(|v| s(v, "type").as_deref() == Some(typ) && s(v, "id").as_deref() == Some(id));
+    let has = |out: &Vec<Value>, typ: &str, id: &str| {
+        out.iter().any(|v| s(v, "type").as_deref() == Some(typ) && s(v, "id").as_deref() == Some(id))
+    };
     let pair_id = sel.filter(|p| has(out, "candidate-pair", &p.id)).map(|p| p.id.clone()).unwrap_or_default();
-    out.retain(|v| s(v, "type").as_deref() != Some("candidate-pair") || (!pair_id.is_empty() && s(v, "id").as_deref() == Some(pair_id.as_str())));
+    out.retain(|v| {
+        s(v, "type").as_deref() != Some("candidate-pair") || (!pair_id.is_empty() && s(v, "id").as_deref() == Some(pair_id.as_str()))
+    });
     if let Some(p) = sel.filter(|_| !pair_id.is_empty()) {
         for c in [&p.local, &p.remote] {
             let (typ, id) = (s(c, "type").unwrap_or_default(), s(c, "id").unwrap_or_default());
@@ -1044,7 +1057,11 @@ mod tests {
     #[test]
     fn stats_keep_only_agent_selected_pair() {
         let mut out = stale_stats();
-        let p = sel("RTCIceCandidatePair_relay_srflx", json!({"type": "local-candidate", "id": "relay"}), json!({"type": "remote-candidate", "id": "srflx"}));
+        let p = sel(
+            "RTCIceCandidatePair_relay_srflx",
+            json!({"type": "local-candidate", "id": "relay"}),
+            json!({"type": "remote-candidate", "id": "srflx"}),
+        );
         keep_selected_pair(&mut out, Some(&p));
         let ids: Vec<&str> = out.iter().filter_map(|v| v["id"].as_str()).collect();
         assert_eq!(ids, ["T", "RTCIceCandidatePair_relay_srflx", "v6", "relay", "pv6", "srflx", "IT"]);
@@ -1062,7 +1079,9 @@ mod tests {
     #[test]
     fn stats_fill_unregistered_prflx_end() {
         let mut out = stale_stats();
-        out.push(json!({"type": "candidate-pair", "id": "RTCIceCandidatePair_relay_px", "localCandidateId": "relay", "remoteCandidateId": "px"}));
+        out.push(
+            json!({"type": "candidate-pair", "id": "RTCIceCandidatePair_relay_px", "localCandidateId": "relay", "remoteCandidateId": "px"}),
+        );
         let remote = json!({"type": "remote-candidate", "id": "px", "address": "1.2.3.4", "candidateType": "prflx"});
         let p = sel("RTCIceCandidatePair_relay_px", json!({"type": "local-candidate", "id": "relay"}), remote.clone());
         keep_selected_pair(&mut out, Some(&p));

@@ -679,7 +679,8 @@ impl Session {
                     }
                 }
                 if self.net.cand_meta.is_none() {
-                    self.net.cand_meta = Some((c.get("sdpMid").cloned().unwrap_or(Value::Null), c.get("sdpMLineIndex").cloned().unwrap_or(Value::Null)));
+                    self.net.cand_meta =
+                        Some((c.get("sdpMid").cloned().unwrap_or(Value::Null), c.get("sdpMLineIndex").cloned().unwrap_or(Value::Null)));
                 }
                 if self.ice_port.is_none() {
                     self.ice_port = ipv4_candidate_port(line);
@@ -744,7 +745,12 @@ impl Session {
         }
         if net.lost_since.is_none() {
             net.lost_since = Some(now);
-            log::info!("[host] 网络中断（{}），{}s 内尝试重连 {}", if failed { "failed" } else { "disconnected" }, RECONNECT_WINDOW.as_secs(), self.cfg.conn_id);
+            log::info!(
+                "[host] 网络中断（{}），{}s 内尝试重连 {}",
+                if failed { "failed" } else { "disconnected" },
+                RECONNECT_WINDOW.as_secs(),
+                self.cfg.conn_id
+            );
         }
         if !net.peer_restart {
             // 旧版控制端不会处理重启 offer：failed 后 ICE 不会再自己恢复
@@ -1511,14 +1517,7 @@ impl Session {
         });
     }
 
-    async fn on_clip_read(
-        &mut self,
-        text: String,
-        baseline: bool,
-        seq: u64,
-        gen: u64,
-        media: Option<ClipMediaRead>,
-    ) {
+    async fn on_clip_read(&mut self, text: String, baseline: bool, seq: u64, gen: u64, media: Option<ClipMediaRead>) {
         if baseline {
             if self.clip.last.is_none() {
                 self.clip.last = Some(text);

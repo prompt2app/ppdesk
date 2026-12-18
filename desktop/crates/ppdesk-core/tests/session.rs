@@ -1035,8 +1035,5 @@ fn host_restart_offer_keeps_rebind() {
     a.sm.host_send_signal(&conn, &json!({"kind": "offer", "sdp": SDP_RESTART, "rebind": false}));
     srv.pump(&mut [&mut a, &mut b]);
     let fx = native_fx(&b);
-    assert!(
-        matches!(&fx[..], [Effect::NativeSignal { data, .. }] if data == &json!({"kind": "offer", "sdp": SDP_RESTART})),
-        "{fx:?}"
-    );
+    assert!(matches!(&fx[..], [Effect::NativeSignal { data, .. }] if data == &json!({"kind": "offer", "sdp": SDP_RESTART})), "{fx:?}");
 }

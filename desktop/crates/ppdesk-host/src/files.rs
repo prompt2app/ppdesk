@@ -176,10 +176,22 @@ pub fn format_bytes(n: u64) -> String {
 
 pub enum WriteOp {
     /// `fallback`：在 `dir` 建不了文件时改存这里（拖到对方某个文件夹，但那里没有写权限时退回「下载」）
-    Start { id: String, name: String, dir: PathBuf, fallback: Option<PathBuf> },
-    Chunk { id: String, data: Vec<u8> },
-    End { id: String },
-    Abort { id: String },
+    Start {
+        id: String,
+        name: String,
+        dir: PathBuf,
+        fallback: Option<PathBuf>,
+    },
+    Chunk {
+        id: String,
+        data: Vec<u8>,
+    },
+    End {
+        id: String,
+    },
+    Abort {
+        id: String,
+    },
 }
 
 pub enum WriteResult {
