@@ -1,0 +1,21 @@
+[package]
+name = "ppdesk-rtc"
+description = "PP远程 webrtc-rs 公共部分（被控端与原生控制端共用）：ICE 服务器过滤、DTLS 指纹二次核对、候选 JSON 互转、SDP 摘要"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ppdesk-auth.workspace = true
+webrtc.workspace = true
+rtc.workspace = true
+serde_json.workspace = true
+log.workspace = true
+tokio.workspace = true
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_IO"] }

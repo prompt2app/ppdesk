@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/ppdesk-auth",
+  "crates/ppdesk-signal",
+  "crates/ppdesk-core",
+  "crates/ppdesk-rtc",
+  "crates/ppdesk-viewer",
+]
+# vendor/ 下是打了补丁的第三方 crate，不是工作区成员
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.2.14"
+edition = "2021"
+license = "AGPL-3.0-only"
+rust-version = "1.85"
+
+[workspace.dependencies]
+ppdesk-auth = { path = "crates/ppdesk-auth" }
+ppdesk-signal = { path = "crates/ppdesk-signal" }
+ppdesk-core = { path = "crates/ppdesk-core" }
+ppdesk-rtc = { path = "crates/ppdesk-rtc" }
+ppdesk-viewer = { path = "crates/ppdesk-viewer" }
+
+num-bigint = "0.4.6"
+num-traits = "0.2"
+sha2 = "0.10.9"
+hmac = "0.12.1"
+subtle = "2.6"
+hex = "0.4.3"
+getrandom = "0.2.15"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "=0.7.1"
+log = "0.4"
+uuid = { version = "1", features = ["v4"] }
+# 被控端 WebRTC（webrtc-rs，sans-IO 的 rtc 之上的 tokio 封装）；0.x 一律 = 锁定
+webrtc = { version = "=0.21.2", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+rtc = { version = "=0.21.2", default-features = false, features = ["crypto-ring"] }
+bytes = "1.12"
+async-trait = "0.1.89"
+
+# rtc-sctp 0.21.2 打补丁（vendor/rtc-sctp/PPDESK-PATCH.md）：DATA 重传 5 次后不再重传、有序通道永久卡死，
+# 断网超过十几秒再由 ICE 重启连回来时控制通道收发不了；改为无限重传、RTO 上限 3 秒
+[patch.crates-io]
+rtc-sctp = { path = "vendor/rtc-sctp" }
+# webrtc / rtc 0.21.2 打补丁（vendor/webrtc/PPDESK-PATCH.md）：ICE 重启时是否重新绑定 UDP 套接字可在运行时切换，
+# 本机切换网络后的重启换到新地址，探测直连的重启不动正在用的通路
+webrtc = { path = "vendor/webrtc" }
+rtc = { path = "vendor/rtc" }
+
+# 大数运算在 debug/test 下也要快（SPAKE2 2048 位 modpow），否则单测很慢
+[profile.dev.package.num-bigint]
+opt-level = 3
+[profile.dev.package.ppdesk-auth]
+opt-level = 3

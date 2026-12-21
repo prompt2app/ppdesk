@@ -1,0 +1,46 @@
+[package]
+name = "rust_lib_ppdesk_mobile"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+ppdesk-core = { path = "../rust-core/crates/ppdesk-core" }
+ppdesk-viewer = { path = "../rust-core/crates/ppdesk-viewer", default-features = false }
+ppdesk-rtc = { path = "../rust-core/crates/ppdesk-rtc" }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+log = "0.4"
+anyhow = "1"
+openh264 = "0.9"
+# 「记住密码」：钥匙串里的主密钥 + AES-256-GCM
+ring = "0.17"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+security-framework = { version = "3", default-features = false }
+
+[patch.crates-io]
+rtc-sctp = { path = "../rust-core/vendor/rtc-sctp" }
+webrtc = { path = "../rust-core/vendor/webrtc" }
+rtc = { path = "../rust-core/vendor/rtc" }
+
+[profile.dev.package.num-bigint]
+opt-level = 3
+[profile.dev.package.ppdesk-auth]
+opt-level = 3
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
