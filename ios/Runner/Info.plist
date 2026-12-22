@@ -29,6 +29,8 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>PPDesk 需要连接同一局域网中的电脑，以便在你发起远程控制时直接传输画面和操作。Allow PPDesk to connect directly to your computer on your local network during a remote session.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
