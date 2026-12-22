@@ -7,7 +7,12 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private external fun initTls(context: android.content.Context)
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        // Initialize Android trust verification before Dart opens the signaling socket.
+        System.loadLibrary("rust_lib_ppdesk_mobile")
+        initTls(applicationContext)
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "ppdesk/device").setMethodCallHandler { call, result ->
             if (call.method == "deviceName") {

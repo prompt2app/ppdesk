@@ -4,6 +4,18 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+repositories {
+    maven {
+        url = uri("https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven/")
+        content { includeModule("org.rustls", "rustls-platform-verifier") }
+    }
+}
+
+dependencies {
+    // Match rustls-platform-verifier-android in rust/Cargo.lock.
+    implementation("org.rustls:rustls-platform-verifier:0.2.0")
+}
+
 android {
     namespace = "dev.prompt2app.ppdesk_mobile"
     compileSdk = flutter.compileSdkVersion
@@ -29,8 +41,14 @@ android {
         versionName = flutter.versionName
     }
 
+    // JNI dependencies can include stubs for ABIs without a Flutter/Rust runtime.
+    if (project.findProperty("target-platform") == "android-arm64") {
+        packaging.jniLibs.excludes += setOf("**/armeabi-v7a/*.so", "**/x86/*.so", "**/x86_64/*.so")
+    }
+
     buildTypes {
         release {
+            proguardFiles("proguard-rules.pro")
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")

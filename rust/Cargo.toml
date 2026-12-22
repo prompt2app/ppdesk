@@ -21,6 +21,10 @@ openh264 = "0.9"
 # 「记住密码」：钥匙串里的主密钥 + AES-256-GCM
 ring = "0.17"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.5"
+rustls-platform-verifier = "=0.7.1"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 security-framework = { version = "3", default-features = false }
 

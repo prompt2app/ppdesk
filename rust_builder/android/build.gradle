@@ -54,3 +54,21 @@ cargokit {
     manifestDir = "../../rust"
     libname = "rust_lib_ppdesk_mobile"
 }
+
+// OpenH264 links against the NDK C++ runtime. Package it next to each Rust library.
+tasks.matching { it.name.startsWith('cargokitCargoBuild') }.configureEach { cargo ->
+    doLast {
+        def triples = ['arm64-v8a': 'aarch64-linux-android', 'armeabi-v7a': 'arm-linux-androideabi',
+                       'x86_64': 'x86_64-linux-android', 'x86': 'i686-linux-android']
+        def ndk = new File(cargo.sdkDirectory, "ndk/${cargo.ndkVersion}")
+        new File(cargo.outputDir).eachDir { dir ->
+            if (new File(dir, 'librust_lib_ppdesk_mobile.so').exists()) {
+                def runtime = fileTree(ndk).matching {
+                    include "toolchains/llvm/prebuilt/*/sysroot/usr/lib/${triples[dir.name]}/libc++_shared.so"
+                }.singleFile
+                java.nio.file.Files.copy(runtime.toPath(), dir.toPath().resolve(runtime.name),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+    }
+}

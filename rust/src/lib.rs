@@ -8,3 +8,14 @@ mod h264;
 mod native;
 mod presenter;
 mod vault;
+
+#[cfg(target_os = "android")]
+#[jni::jni_mangle("dev.prompt2app.ppdesk_mobile.MainActivity")]
+pub fn initTls<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _activity: jni::objects::JObject<'local>,
+    context: jni::objects::JObject<'local>,
+) {
+    env.with_env(|env| rustls_platform_verifier::android::init_with_env(env, context))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
