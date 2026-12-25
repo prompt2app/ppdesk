@@ -39,7 +39,8 @@ let code = 0;
 try {
   if (service()) throw new Error('开始时不应有服务');
   await until('主界面就绪', "document.getElementById('self-id')");
-  await run("document.getElementById('btn-foot-settings').click()");
+  // 主界面数据加载完之前点「设置」打不开，没打开就再点
+  await until('设置已打开', `${btn} || (document.getElementById('btn-foot-settings').click(), ${btn})`);
   await until('按钮是「启用」', `${btn} && !${btn}.disabled && /启用|Turn On/.test(${btn}.textContent)`);
   await run(`${btn}.click()`);
   await until('按钮变成「停用」', `!${btn}.disabled && /停用|Turn Off/.test(${btn}.textContent)`);
