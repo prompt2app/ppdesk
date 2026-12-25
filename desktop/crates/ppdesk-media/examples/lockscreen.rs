@@ -104,6 +104,9 @@ fn main() {
         settle("4-sas");
         save("4-after-sas.pgm");
     }
+    if flat() {
+        settle("5-password");
+    }
     for c in password.chars() {
         assert!(c.is_ascii_alphanumeric());
         tap(c.to_ascii_uppercase() as u16, c.is_ascii_uppercase());

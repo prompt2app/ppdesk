@@ -20,6 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        # required：服务器版默认，先按 Ctrl+Alt+Del；off：普通 Win10 / Win11 的默认设置
+        cad: [required, 'off']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -34,7 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
-          key: lockscreen
+          shared-key: lockscreen-${{ matrix.os }}
       - run: cargo test -p ppdesk-lock -p ppdesk-input
       - run: cargo build -p ppdesk -p ppdesk-media --bins --example lockscreen
       - name: 安装服务 → 锁屏 → 远程解锁 → 卸载
@@ -52,9 +54,14 @@ jobs:
           Helper '--lock-install'
           sc.exe qc PPDeskLock
           icacls "$env:ProgramFiles\PPDesk Lock"
-          if ((Get-ItemProperty $key).DisableCAD -ne 1) { $env:LOCK_SAS = '1' }
+          Set-ItemProperty $key DisableCAD ([int]('${{ matrix.cad }}' -eq 'off')) -Type DWord
+          if ('${{ matrix.cad }}' -eq 'required') { $env:LOCK_SAS = '1' }
           & target\debug\examples\lockscreen.exe $pw shots
           $code = $LASTEXITCODE
+          if ($code) {
+            '--- 相关进程'; Get-Process LogonUI, LockApp, dwm, winlogon, PPDeskLock -ErrorAction SilentlyContinue | Format-Table Name, Id, SessionId, CPU, StartTime, Responding | Out-String
+            '--- 最近 5 分钟的错误'; Get-WinEvent -FilterHashtable @{ LogName = 'Application', 'System'; Level = 1, 2, 3; StartTime = (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue | Select-Object -First 25 | ForEach-Object { "$($_.TimeCreated) $($_.ProviderName) $($_.Id) $(($_.Message -replace '\s+', ' ') -replace '^(.{300}).*', '$1')" }
+          }
           "LastError：$((Get-ItemProperty HKLM:\SOFTWARE\prompt2app\PPDeskLock -ErrorAction SilentlyContinue).LastError)"
           Helper '--lock-uninstall'
           if (Get-Service PPDeskLock -ErrorAction SilentlyContinue) { throw '服务没有卸掉' }
@@ -64,6 +71,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lockscreen-${{ matrix.os }}
+          name: lockscreen-${{ matrix.os }}-cad-${{ matrix.cad }}
           path: desktop/shots/
           if-no-files-found: warn
