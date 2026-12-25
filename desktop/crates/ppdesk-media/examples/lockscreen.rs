@@ -51,6 +51,33 @@ fn main() {
     sleep(2000);
     save("2-locked.pgm");
 
+    // 画面中部是不是纯色（登录界面还没画出来的过渡画面）
+    let flat = || {
+        let g = last.lock().unwrap();
+        let Some(Frame { width, height, data: FrameData::Nv12(p), .. }) = g.as_ref() else { return true };
+        let (w, h) = (*width as usize, *height as usize);
+        let mid = (h / 4..h * 3 / 4).flat_map(|y| &p[y * w + w / 4..y * w + w * 3 / 4]);
+        let (lo, hi) = mid.fold((255u8, 0u8), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        hi - lo < 16
+    };
+    // 等登录界面画出来，期间每 5 秒留一张图；返回是否等到
+    let settle = |tag: &str| {
+        let t = Instant::now();
+        for i in 0..8 {
+            for _ in 0..50 {
+                if !flat() {
+                    println!("[{tag} 界面出来] {} ms", t.elapsed().as_millis());
+                    sleep(1500);
+                    return true;
+                }
+                sleep(100);
+            }
+            save(&format!("{tag}-wait{i}.pgm"));
+        }
+        println!("[{tag}] 40 秒后仍是纯色画面");
+        false
+    };
+
     let mut input = InputClient::default();
     let mut send = |op: Op| {
         assert!(input.send(op), "锁屏代理没有接收输入");
@@ -73,7 +100,8 @@ fn main() {
     // 需要 Ctrl+Alt+Del 的机器（Windows Server 默认）
     if std::env::var_os("LOCK_SAS").is_some() {
         assert!(InputClient::default().send(Op::Sas), "发不出 Ctrl+Alt+Del");
-        sleep(3000);
+        sleep(1000);
+        settle("4-sas");
         save("4-after-sas.pgm");
     }
     for c in password.chars() {
@@ -84,7 +112,14 @@ fn main() {
     save("5-typed.pgm");
     // 回车抬起时可能已经解锁，不要求代理还在
     assert!(InputClient::default().send(Op::Key { vk: 0x0D, ext: false, down: true }));
-    wait("解锁", 30, &|| !ppdesk_lock::locked());
+    let t = Instant::now();
+    while ppdesk_lock::locked() && t.elapsed().as_secs() < 20 {
+        sleep(100);
+    }
+    if ppdesk_lock::locked() {
+        save("7-still-locked.pgm");
+    }
+    wait("解锁", 1, &|| !ppdesk_lock::locked());
     wait("画面切回普通抓屏", 10, &|| cap.path() != "锁屏代理");
     wait("代理已退出", 10, &|| ppdesk_lock::connect(ppdesk_lock::Hello::Input).is_err());
     sleep(1500);
