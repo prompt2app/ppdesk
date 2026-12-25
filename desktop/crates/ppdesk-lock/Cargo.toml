@@ -1,0 +1,12 @@
+[package]
+name = "ppdesk-lock"
+description = "PP远程 Windows 锁屏控制：与锁屏代理（SYSTEM）通信的管道协议和客户端"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading"] }

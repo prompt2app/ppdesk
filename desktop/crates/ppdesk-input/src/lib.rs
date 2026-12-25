@@ -17,6 +17,8 @@ pub mod keymap;
 mod mac;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+pub use win::RawInjector;
 
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -184,6 +186,9 @@ pub struct InputConfig {
 /// 注入出错时给控制端的提示（只提示一次）
 pub const PANIC_TOAST: &str = "被控端注入键盘鼠标时出错，已忽略这次操作";
 
+/// 锁屏了又没有锁屏代理时给控制端的提示（每次会话一次）
+pub const LOCKED_TOAST: &str = "对方电脑已锁屏，无法输入。请对方解锁，并在 PP远程「设置」里打开「锁屏后也能远程控制」";
+
 /// 系统注入后端（在输入线程里创建和使用）
 pub(crate) trait Backend {
     fn move_to(&mut self, x: f64, y: f64);
@@ -192,7 +197,11 @@ pub(crate) trait Backend {
     /// 已换算好的滚动量（正数 = 向下 / 向右，与浏览器 deltaY/deltaX 同向）
     fn wheel(&mut self, dx: i32, dy: i32);
     fn key(&mut self, key: &keymap::Key, down: bool);
-    /// 注入前检查（mac 辅助功能权限）：返回要提示给控制端的话
+    /// 发 Ctrl+Alt+Del；只有 Windows 锁屏且锁屏代理在时能发，返回是否已发
+    fn sas(&mut self) -> bool {
+        false
+    }
+    /// 注入前检查（mac 辅助功能权限、Windows 锁屏）：返回要提示给控制端的话
     fn check(&mut self) -> Option<String> {
         None
     }
@@ -386,6 +395,9 @@ impl State {
     fn handle(&mut self, evt: InputEvent, from: &str, target: &Target) {
         if let InputEvent::Combo { keys } = &evt {
             if self.cfg.host_platform == "win" && is_ctrl_alt_del(keys) {
+                if self.backend.as_mut().is_some_and(|b| b.sas()) {
+                    return;
+                }
                 (self.toast)("Windows 不允许程序模拟 Ctrl+Alt+Del，已忽略".into());
                 let keys = keys.clone();
                 self.fake_log("combo", json!({"keys": keys, "ignored": true}));

@@ -63,3 +63,16 @@ Var PPDeskHadDesktopLnk
     ${EndIf}
   ${EndIf}
 !macroend
+
+; 卸载时一并卸掉「锁屏后也能远程控制」的系统服务（要管理员授权）。升级时不动它；
+; 静默卸载弹不了授权框，跳过（服务只在锁屏时工作，重装后可在设置里关闭）
+!macro NSIS_HOOK_PREUNINSTALL
+  ${If} $UpdateMode <> 1
+  ${AndIfNot} ${Silent}
+    ClearErrors
+    ReadRegStr $R9 HKLM "SYSTEM\CurrentControlSet\Services\PPDeskLock" "ImagePath"
+    ${IfNot} ${Errors}
+      ExecShellWait "runas" "$INSTDIR\${MAINBINARYNAME}.exe" "--lock-uninstall" SW_HIDE
+    ${EndIf}
+  ${EndIf}
+!macroend

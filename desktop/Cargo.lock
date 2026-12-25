@@ -3528,6 +3528,8 @@ dependencies = [
  "ppdesk-core",
  "ppdesk-host",
  "ppdesk-input",
+ "ppdesk-lock",
+ "ppdesk-media",
  "ppdesk-rtc",
  "ppdesk-sshd",
  "ppdesk-viewer",
@@ -3582,6 +3584,7 @@ dependencies = [
  "png",
  "ppdesk-auth",
  "ppdesk-input",
+ "ppdesk-lock",
  "ppdesk-media",
  "ppdesk-rtc",
  "rtc",
@@ -3597,8 +3600,17 @@ name = "ppdesk-input"
 version = "0.2.14"
 dependencies = [
  "log",
+ "ppdesk-lock",
  "serde_json",
  "windows 0.101.0",
+]
+
+[[package]]
+name = "ppdesk-lock"
+version = "0.2.14"
+dependencies = [
+ "log",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3613,6 +3625,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "objc2-video-toolbox",
+ "ppdesk-lock",
  "screencapturekit",
  "windows 0.101.0",
 ]

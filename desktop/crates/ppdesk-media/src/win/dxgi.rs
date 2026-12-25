@@ -461,6 +461,41 @@ impl Gdi {
     }
 }
 
+/// 锁屏代理用：抓当前线程所在桌面的一块并转成 NV12；画面没变返回 None
+pub struct GdiGrabber {
+    d: DisplayInfo,
+    out: (usize, usize),
+    last: Vec<u8>,
+    scaled: Vec<u8>,
+}
+
+impl GdiGrabber {
+    pub fn new(x: i32, y: i32, w: u32, h: u32, out: (u32, u32)) -> GdiGrabber {
+        let bounds = crate::Rect { x: x as f64, y: y as f64, width: w as f64, height: h as f64 };
+        let d =
+            DisplayInfo { id: String::new(), name: String::new(), width: w, height: h, primary: false, bounds, scale: 1.0, fake: false };
+        GdiGrabber { d, out: (out.0 as usize, out.1 as usize), last: vec![], scaled: vec![] }
+    }
+
+    pub fn grab(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let g = Gdi::grab(&self.d)?;
+        if g.px == self.last {
+            return Ok(None);
+        }
+        let (dw, dh) = self.out;
+        let src: &[u8] = if (g.w, g.h) != (dw, dh) {
+            crate::nv12::downscale_bgra(&g.px, g.w * 4, g.w, g.h, dw, dh, &mut self.scaled);
+            &self.scaled
+        } else {
+            &g.px
+        };
+        let mut out = vec![];
+        crate::nv12::bgra_to_nv12(src, dw * 4, dw, dh, &mut out);
+        self.last = g.px;
+        Ok(Some(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -158,6 +158,34 @@ async fn app_windows_ssh(w: WebviewWindow, core: State<'_, Core>, action: String
     }
 }
 
+/// 「锁屏后也能远程控制」：status / install / uninstall，返回 missing / stopped / running / outdated
+#[tauri::command]
+async fn app_lock_control(w: WebviewWindow, core: State<'_, Core>, action: String) -> R {
+    need(&w, Role::App)?;
+    #[cfg(windows)]
+    {
+        use ppdesk_core::session::HState;
+        let core = core.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if action != "status" {
+                // 要装 SYSTEM 服务，只能由坐在电脑前的人决定
+                if core.with(|a| a.sm.host_count(&[HState::Active, HState::Confirming]) > 0) {
+                    return Err(pick("请结束远程控制后，在本机操作", "End the remote control first, then do this on this computer").into());
+                }
+                crate::lock_helper::change(&action)?;
+            }
+            Ok(json!(crate::lock_helper::status()))
+        })
+        .await
+        .map_err(|_| pick("无法执行系统操作", "Could not perform the system action").to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (core, action);
+        Err(pick("仅适用于 Windows", "Only available on Windows").into())
+    }
+}
+
 #[tauri::command]
 fn app_ssh_devices(w: WebviewWindow, core: State<Core>) -> R<Vec<Value>> {
     need(&w, Role::App)?;
@@ -811,6 +839,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         app_get_state,
         app_mac_ssh,
         app_windows_ssh,
+        app_lock_control,
         app_ssh_devices,
         app_ssh_revoke,
         app_ssh_pair_reply,

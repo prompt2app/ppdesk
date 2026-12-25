@@ -5,6 +5,7 @@
 
 pub mod display;
 pub mod dxgi;
+pub mod lock;
 pub mod mf;
 pub mod wgc;
 

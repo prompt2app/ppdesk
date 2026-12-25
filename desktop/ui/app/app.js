@@ -1485,6 +1485,8 @@
       ['smooth', 'balanced', 'hd'].map((q) => '<button type="button" data-q="' + q + '">' + qualityLabel(q) + '</button>').join('') + '</div></div>' +
       '<div class="form-row form-inline"><div><span class="form-label">' + t('开机自动启动') + '</span><div class="form-help" style="margin-top:0">' + t('登录系统后在后台运行，随时可被协助') + '</div></div>' +
       '<span class="switch"><input type="checkbox" id="st-login"><span class="slider"></span></span></div>' +
+      (api.platform === 'win' && api.lockControl ? '<div class="form-row form-inline"><div><span class="form-label">' + t('锁屏后也能远程控制') + '</span><div class="form-help" style="margin-top:0">' + t('电脑锁屏后，对方仍能看到锁屏界面并输入密码解锁。需要安装一个系统服务，会弹出管理员授权。') + '</div><div class="form-help" id="st-lock-note"></div></div>' +
+      '<button type="button" class="btn" id="st-lock" disabled>' + t('检测中…') + '</button></div>' : '') +
       '<div class="form-row form-inline"><div><span class="form-label">' + t('自动检查更新') + '</span><div class="form-help" style="margin-top:0">' + t('启动时及之后每 12 小时检查一次，有新版时提醒你。只读取版本号，不上传任何信息。') + '</div></div>' +
       '<span class="switch"><input type="checkbox" id="st-update"><span class="slider"></span></span></div>' +
       '<div class="form-error" id="st-err"></div>' +
@@ -1513,6 +1515,29 @@
       };
     }
     $('#st-login', body).checked = !!s.launchAtLogin;
+    // 锁屏控制：装 / 卸系统服务，点了立即生效，不随「保存」
+    const lockBtn = $('#st-lock', body);
+    if (lockBtn) {
+      const note = $('#st-lock-note', body);
+      let lockState = '';
+      const drawLock = () => {
+        lockBtn.disabled = !lockState;
+        lockBtn.textContent = !lockState ? t('检测中…') : lockState === 'running' ? t('停用') : lockState === 'missing' ? t('启用') : t('修复');
+        note.textContent = lockState === 'running' ? t('已开启') : lockState === 'outdated' ? t('软件已更新，请点「修复」更新系统服务') : lockState === 'stopped' ? t('系统服务没有运行，请点「修复」') : '';
+      };
+      const runLock = async (action) => {
+        const r = await safe(api.lockControl(action));
+        if (r !== FAIL) lockState = r;
+        drawLock();
+      };
+      runLock('status');
+      lockBtn.onclick = () => {
+        const action = lockState === 'running' ? 'uninstall' : 'install';
+        lockBtn.disabled = true;
+        lockBtn.textContent = t('请在弹出的窗口中授权…');
+        runLock(action);
+      };
+    }
     $('#st-update', body).checked = s.updateAutoCheck !== false;
     const seg = $('#st-quality', body);
     const drawSeg = () => $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.q === quality));

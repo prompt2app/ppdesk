@@ -1822,8 +1822,8 @@ impl Session {
         let from = ppdesk_input::effective_from_platform(&evt, &self.cfg.peer_platform, msg_from.as_deref()).to_string();
         if self.cfg.host_platform == "win" {
             if let InputEvent::Combo { keys } = &evt {
-                if ppdesk_input::is_ctrl_alt_del(keys) {
-                    // 与 host.js 相同：被控端是 Windows 时直接拒绝，不交给注入层
+                if ppdesk_input::is_ctrl_alt_del(keys) && !ppdesk_lock::locked() {
+                    // 与 host.js 相同：被控端是 Windows 时直接拒绝，不交给注入层；锁屏时注入层可以经锁屏代理发
                     self.toast_coded("Windows 系统限制，无法远程发送 Ctrl+Alt+Del", "ctrl-alt-del-blocked", Value::Null).await;
                     return;
                 }

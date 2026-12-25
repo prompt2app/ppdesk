@@ -451,6 +451,7 @@
       getState: function () { return call('app_get_state'); },
       macSsh: function (action) { return call('app_mac_ssh', { action: action }); },
       windowsSsh: function (action) { return call('app_windows_ssh', { action: action }); },
+      lockControl: function (action) { return call('app_lock_control', { action: action }); },
       sshDevices: function () { return call('app_ssh_devices'); },
       sshRevoke: function (fingerprint) { return call('app_ssh_revoke', { fingerprint: fingerprint }); },
       sshFingerprint: function (key) { return call('app_ssh_fingerprint', { key: key }); },

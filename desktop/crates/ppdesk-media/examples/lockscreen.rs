@@ -1,0 +1,93 @@
+//! 锁屏控制的整机测试（只在一次性的测试机上跑：会锁屏，并输入参数给的密码解锁）：
+//! `lockscreen <密码> <输出目录>`。先装好锁屏服务。走主程序同样的抓屏入口和键鼠通道。
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("只支持 Windows");
+}
+
+#[cfg(windows)]
+fn main() {
+    use ppdesk_lock::{InputClient, Op};
+    use ppdesk_media::{CaptureParams, Frame, FrameData, FrameSink};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let args: Vec<String> = std::env::args().collect();
+    let (password, dir) = (args[1].clone(), std::path::PathBuf::from(&args[2]));
+    let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+    let wait = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed().as_secs() < secs, "等不到：{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("[{what}] {} ms", t.elapsed().as_millis());
+    };
+    assert!(!ppdesk_lock::locked(), "开始时应没锁屏");
+    assert!(ppdesk_lock::connect(ppdesk_lock::Hello::Input).is_err(), "没锁屏时不应有代理");
+
+    let d = ppdesk_media::list_displays(false).into_iter().next().expect("没有显示器");
+    println!("显示器 {d:?}");
+    let last: Arc<Mutex<Option<Frame>>> = Arc::default();
+    let l = last.clone();
+    let sink: FrameSink = Arc::new(move |f| *l.lock().unwrap() = Some(f));
+    let cap = ppdesk_media::start_capture(&d, CaptureParams { max_width: 1280, fps: 15 }, sink).expect("抓屏");
+    let save = |name: &str| {
+        let f = last.lock().unwrap().clone().expect("没有画面");
+        let FrameData::Nv12(p) = f.data;
+        let mut out = format!("P5 {} {} 255\n", f.width, f.height).into_bytes();
+        out.extend_from_slice(&p[..(f.width * f.height) as usize]);
+        std::fs::write(dir.join(name), out).unwrap();
+        println!("{name}：{}x{}，路径 {}", f.width, f.height, cap.path());
+    };
+    sleep(1500);
+    save("1-before.pgm");
+
+    let ok = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).status().unwrap();
+    println!("LockWorkStation {ok}");
+    wait("锁屏", 15, &ppdesk_lock::locked);
+    wait("画面切到锁屏代理", 15, &|| cap.path() == "锁屏代理");
+    sleep(2000);
+    save("2-locked.pgm");
+
+    let mut input = InputClient::default();
+    let mut send = |op: Op| {
+        assert!(input.send(op), "锁屏代理没有接收输入");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let mut tap = |vk: u16, shift: bool| {
+        if shift {
+            send(Op::Key { vk: 0xA0, ext: false, down: true });
+        }
+        send(Op::Key { vk, ext: false, down: true });
+        send(Op::Key { vk, ext: false, down: false });
+        if shift {
+            send(Op::Key { vk: 0xA0, ext: false, down: false });
+        }
+    };
+    // 掀开锁屏封面
+    tap(0x20, false);
+    sleep(3000);
+    save("3-cover-opened.pgm");
+    // 需要 Ctrl+Alt+Del 的机器（Windows Server 默认）
+    if std::env::var_os("LOCK_SAS").is_some() {
+        assert!(InputClient::default().send(Op::Sas), "发不出 Ctrl+Alt+Del");
+        sleep(3000);
+        save("4-after-sas.pgm");
+    }
+    for c in password.chars() {
+        assert!(c.is_ascii_alphanumeric());
+        tap(c.to_ascii_uppercase() as u16, c.is_ascii_uppercase());
+    }
+    sleep(500);
+    save("5-typed.pgm");
+    // 回车抬起时可能已经解锁，不要求代理还在
+    assert!(InputClient::default().send(Op::Key { vk: 0x0D, ext: false, down: true }));
+    wait("解锁", 30, &|| !ppdesk_lock::locked());
+    wait("画面切回普通抓屏", 10, &|| cap.path() != "锁屏代理");
+    wait("代理已退出", 10, &|| ppdesk_lock::connect(ppdesk_lock::Hello::Input).is_err());
+    sleep(1500);
+    save("6-after.pgm");
+    println!("全部通过");
+}

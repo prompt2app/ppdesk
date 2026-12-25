@@ -175,7 +175,7 @@ pub fn start_capture(display: &DisplayInfo, params: CaptureParams, sink: FrameSi
     }
     #[cfg(windows)]
     {
-        win::dxgi::start(display, params, sink)
+        win::lock::start(display, params, sink)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {

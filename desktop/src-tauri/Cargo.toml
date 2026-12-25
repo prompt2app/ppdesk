@@ -14,6 +14,8 @@ ppdesk-core.workspace = true
 ppdesk-sshd = { path = "../crates/ppdesk-sshd" }
 ppdesk-host.workspace = true
 ppdesk-input.workspace = true
+ppdesk-lock.workspace = true
+ppdesk-media.workspace = true
 ppdesk-viewer.workspace = true
 ppdesk-rtc.workspace = true
 serde.workspace = true
@@ -34,7 +36,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Shell", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 # 测试钩子 screenPixels（读屏幕上画面层的像素，验证原生画面确实透过 WebView2 显示）；剪贴板文件列表（CF_HDROP）
 windows = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell"] }
 

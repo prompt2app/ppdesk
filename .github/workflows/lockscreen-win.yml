@@ -1,0 +1,69 @@
+name: Windows 锁屏控制整机测试
+
+# 在一次性的 Windows 虚拟机上真的装服务、锁屏、输入密码解锁
+on:
+  push:
+    branches: [feat/win-lockscreen]
+    paths: ['desktop/**', '.github/workflows/lockscreen-win.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: lockscreen-win-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lockscreen:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: desktop
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: lockscreen
+      - run: cargo test -p ppdesk-lock -p ppdesk-input
+      - run: cargo build -p ppdesk -p ppdesk-media --bins --example lockscreen
+      - name: 安装服务 → 锁屏 → 远程解锁 → 卸载
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force shots | Out-Null
+          "会话：$((Get-Process -Id $PID).SessionId)，用户 $env:USERNAME"; query user
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          "原 SoftwareSASGeneration：$((Get-ItemProperty $key).SoftwareSASGeneration)；DisableCAD：$((Get-ItemProperty $key).DisableCAD)"
+          # 只存在于这台一次性虚拟机的随机密码
+          $pw = 'Aa1' + -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 15 | ForEach-Object { [char]$_ })
+          Set-LocalUser -Name $env:USERNAME -Password (ConvertTo-SecureString $pw -AsPlainText -Force)
+          function Helper($a) { $p = Start-Process target\debug\ppdesk.exe $a -Wait -PassThru; "$a → $($p.ExitCode)"; if ($p.ExitCode) { (Get-ItemProperty HKLM:\SOFTWARE\prompt2app\PPDeskLock -ErrorAction SilentlyContinue).LastError; throw "$a 失败" } }
+          Helper '--lock-install'
+          Helper '--lock-install'
+          sc.exe qc PPDeskLock
+          icacls "$env:ProgramFiles\PPDesk Lock"
+          if ((Get-ItemProperty $key).DisableCAD -ne 1) { $env:LOCK_SAS = '1' }
+          & target\debug\examples\lockscreen.exe $pw shots
+          $code = $LASTEXITCODE
+          "LastError：$((Get-ItemProperty HKLM:\SOFTWARE\prompt2app\PPDeskLock -ErrorAction SilentlyContinue).LastError)"
+          Helper '--lock-uninstall'
+          if (Get-Service PPDeskLock -ErrorAction SilentlyContinue) { throw '服务没有卸掉' }
+          if (Test-Path "$env:ProgramFiles\PPDesk Lock") { throw '目录没有删掉' }
+          "卸载后 SoftwareSASGeneration：$((Get-ItemProperty $key).SoftwareSASGeneration)"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lockscreen-${{ matrix.os }}
+          path: desktop/shots/
+          if-no-files-found: warn

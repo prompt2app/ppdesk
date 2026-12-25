@@ -9,6 +9,8 @@ mod commands;
 mod devflags;
 mod e2e;
 mod host;
+#[cfg(windows)]
+mod lock_helper;
 #[cfg(target_os = "macos")]
 mod mac_ssh;
 mod native;
@@ -43,6 +45,10 @@ fn main() {
     #[cfg(windows)]
     {
         let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        // 锁屏控制：安装 / 卸载（管理员）、服务和锁屏代理（SYSTEM）都是本程序的另一种启动方式
+        if let Some(code) = lock_helper::dispatch(&args) {
+            std::process::exit(code);
+        }
         if args.len() == 3 && args[1] == "--ssh-admin-keys" {
             std::process::exit(ssh_pair::windows::admin_helper(std::path::Path::new(&args[2])));
         }
