@@ -65,6 +65,8 @@ class _ViewerPageState extends State<ViewerPage> {
   String authMsg = '';
   bool authMsgError = true;
   bool remember = true;
+  /// 勾了记住却没保存：画面出来后提示一次原因（提示条只在远程画面里显示）
+  bool pwNotSaved = false;
   ReasonInfo? endInfo;
   String endDuration = '';
 
@@ -457,6 +459,8 @@ class _ViewerPageState extends State<ViewerPage> {
         _clearTimer('verify');
         verifying = false;
         if (d['ok'] == true) {
+          // 勾了记住却没保存：说清原因，否则下次又要输入，看起来像没反应（自动认证时没有 pwSaved）
+          pwNotSaved = remember && d['pwSaved'] == false;
           autoAuth = false;
           setState(() {
             phase = Phase.waiting;
@@ -599,6 +603,10 @@ class _ViewerPageState extends State<ViewerPage> {
     // 本机通知：已连接到设备
     Notices.add(kind: 'connected', name: hostName.isNotEmpty ? hostName : _fmtId(peerId), id: peerId);
     setState(() => phase = Phase.streaming);
+    if (pwNotSaved) {
+      pwNotSaved = false;
+      _toast(tr('临时验证码每次会变，没有保存。用对方的固定密码连接一次就能记住'), 6000);
+    }
   }
 
   // ---------------------------------------------------------------- 控制通道
@@ -680,9 +688,9 @@ class _ViewerPageState extends State<ViewerPage> {
     return tr('显示器');
   }
 
-  void _toast(String msg) {
+  void _toast(String msg, [int ms = 2500]) {
     setState(() => toast = msg);
-    _setTimer('toast', const Duration(milliseconds: 2500), () => setState(() => toast = ''));
+    _setTimer('toast', Duration(milliseconds: ms), () => setState(() => toast = ''));
   }
 
   // ---------------------------------------------------------------- 画面
@@ -2324,7 +2332,12 @@ class _ViewerPageState extends State<ViewerPage> {
                   Text(authMsg, style: TextStyle(color: authMsgError ? p.danger : p.sub, fontSize: 13)),
                 Row(children: [
                   Checkbox(value: remember, activeColor: p.blue, onChanged: verifying ? null : (v) => setState(() => remember = v == true)),
-                  Expanded(child: Text(tr('记住密码（下次自动连接）'), style: TextStyle(fontSize: 14, color: p.ink))),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(tr('记住密码（下次自动连接）'), style: TextStyle(fontSize: 14, color: p.ink)),
+                      Text(tr('只能记住对方的固定密码，临时验证码不保存'), style: TextStyle(fontSize: 12, color: p.sub)),
+                    ]),
+                  ),
                 ]),
                 const SizedBox(height: 8),
                 SizedBox(

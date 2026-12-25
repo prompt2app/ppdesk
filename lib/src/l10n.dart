@@ -208,6 +208,8 @@ const Map<String, String> _en = {
   "验证码显示在对方PP远程的「开始协助」页": "The code is shown on the other device’s PP Remote Start Assist page",
   "验证码": "Verification code",
   "记住密码（下次自动连接）": "Remember password (auto-connect next time)",
+  "只能记住对方的固定密码，临时验证码不保存": "Only the fixed password can be remembered, not temporary codes",
+  "临时验证码每次会变，没有保存。用对方的固定密码连接一次就能记住": "Temporary codes change every time, so this one was not saved. Connect once with the fixed password to have it remembered.",
   "验证中…": "Verifying…",
   "连接": "Connect",
   "连接已断开": "Disconnected",

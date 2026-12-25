@@ -1,15 +1,17 @@
 //! 「记住密码」的系统加密（格式与 PC 端 ppdesk-core/src/vault.rs 相同，配置里存 `kc:` 开头的密文）：
 //! - iOS：钥匙串里只放一把随机的 256 位主密钥（服务名 [`KEYCHAIN_SERVICE`]，账户 `master-key`），
 //!   设备密码用 AES-256-GCM 加密（附加数据 = 设备 ID），存成 `kc:<base64(nonce|密文)>`。
-//! - 其它平台：[`NoVault`]，不保存。
+//! - Android：主密钥由 `MasterKey.kt` 用系统密钥库（Keystore）里的密钥加密保存，启动时解开交给 [`set_master_key`]；密码的加密和格式与 iOS 相同。
+//! - 其它平台、Android 密钥库不可用时：[`NoVault`]，不保存。
 //! 解不开（钥匙串被清 / 数据被改）时当作没有保存，由调用方清掉。
+use ppdesk_core::store::{b64_decode, b64_encode};
 use ppdesk_core::vault::Vault;
 use std::sync::Arc;
 
 /// 钥匙串条目的服务名（与 PC 端 MAC_SERVICE 一致）
 pub const KEYCHAIN_SERVICE: &str = "PP远程 Rust 保存的设备密码";
 
-/// 不能保存（非 iOS 平台）
+/// 不能保存
 #[allow(dead_code)]
 pub struct NoVault;
 
@@ -25,11 +27,15 @@ impl Vault for NoVault {
     }
 }
 
-/// 本平台的系统加密：iOS 用钥匙串，其它平台不可用
+/// 本平台的系统加密：iOS 用钥匙串，Android 用密钥库，其它平台不可用
 pub fn platform() -> Arc<dyn Vault> {
     #[cfg(target_os = "ios")]
     {
         Arc::new(ios::IosVault::new(KEYCHAIN_SERVICE))
+    }
+    #[cfg(target_os = "android")]
+    if let Some(k) = ANDROID_KEY.get() {
+        return Arc::new(KeyVault(*k));
     }
     #[cfg(not(target_os = "ios"))]
     {
@@ -37,8 +43,43 @@ pub fn platform() -> Arc<dyn Vault> {
     }
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+/// Android 启动时（Dart 初始化核心之前）交来主密钥；长度不对就不用，按不能保存处理
+#[cfg(target_os = "android")]
+pub fn set_master_key(k: &[u8]) {
+    if let Ok(k) = <[u8; 32]>::try_from(k) {
+        let _ = ANDROID_KEY.set(k);
+    }
+}
+
+fn seal_token(key: &[u8; 32], device_id: &str, pw: &str) -> Option<String> {
+    Some(format!("kc:{}", b64_encode(&gcm::seal(key, device_id, pw.as_bytes())?)))
+}
+
+fn open_token(key: &[u8; 32], device_id: &str, token: &str) -> Option<String> {
+    String::from_utf8(gcm::open(key, device_id, &b64_decode(token.strip_prefix("kc:")?)?)?).ok()
+}
+
+/// 主密钥已经在手里（Android）
+#[cfg(any(target_os = "android", test))]
+struct KeyVault([u8; 32]);
+
+#[cfg(any(target_os = "android", test))]
+impl Vault for KeyVault {
+    fn available(&self) -> bool {
+        true
+    }
+    fn seal(&self, device_id: &str, pw: &str) -> Option<String> {
+        seal_token(&self.0, device_id, pw)
+    }
+    fn open(&self, device_id: &str, token: &str) -> Option<String> {
+        open_token(&self.0, device_id, token)
+    }
+}
+
 /// AES-256-GCM：nonce(12) | 密文 | tag，附加数据 = 设备 ID
-#[cfg(target_os = "ios")]
 mod gcm {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
     use ring::rand::{SecureRandom, SystemRandom};
@@ -65,6 +106,7 @@ mod gcm {
         Some(pt.to_vec())
     }
 
+    #[cfg(target_os = "ios")]
     pub fn random_key() -> Option<[u8; 32]> {
         let mut k = [0u8; 32];
         SystemRandom::new().fill(&mut k).ok()?;
@@ -75,7 +117,6 @@ mod gcm {
 #[cfg(target_os = "ios")]
 mod ios {
     use super::*;
-    use ppdesk_core::store::{b64_decode, b64_encode};
     use security_framework::passwords::{get_generic_password, set_generic_password};
     use std::sync::Mutex;
 
@@ -130,12 +171,27 @@ mod ios {
         }
         fn seal(&self, device_id: &str, pw: &str) -> Option<String> {
             let k = self.key(true)?;
-            Some(format!("kc:{}", b64_encode(&gcm::seal(&k, device_id, pw.as_bytes())?)))
+            seal_token(&k, device_id, pw)
         }
         fn open(&self, device_id: &str, token: &str) -> Option<String> {
-            let raw = b64_decode(token.strip_prefix("kc:")?)?;
             let k = self.key(false)?;
-            String::from_utf8(gcm::open(&k, device_id, &raw)?).ok()
+            open_token(&k, device_id, token)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_vault_roundtrip() {
+        let v = KeyVault([7; 32]);
+        let t = v.seal("987654321", "Fixed#123 密码").unwrap();
+        assert!(ppdesk_core::vault::is_token(&t), "store 认识的格式，否则重启后会被丢弃");
+        assert!(!t.contains("Fixed"));
+        assert_eq!(v.open("987654321", &t).as_deref(), Some("Fixed#123 密码"));
+        assert_eq!(v.open("111111111", &t), None, "换到别的设备上解不开");
+        assert_eq!(KeyVault([8; 32]).open("987654321", &t), None, "主密钥不同解不开");
     }
 }
