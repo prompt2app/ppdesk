@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PPDesk PP远程",
   "mainBinaryName": "PPDeskRS",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "identifier": "dev.prompt2app.ppdesk.rs",
   "build": {
     "frontendDist": "../ui"

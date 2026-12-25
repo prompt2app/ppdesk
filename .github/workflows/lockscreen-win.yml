@@ -38,7 +38,9 @@ jobs:
           workspaces: desktop
           shared-key: lockscreen-${{ matrix.os }}
       - run: cargo test -p ppdesk-lock -p ppdesk-input
-      - run: cargo build -p ppdesk -p ppdesk-media --bins --example lockscreen
+      - run: cargo build -p ppdesk -p ppdesk-media --bins --example lockscreen --features ppdesk/dev-flags
+      - name: 设置页「启用 / 停用」按钮
+        run: node tests/lock-settings.mjs target/debug/ppdesk.exe
       - name: 安装服务 → 锁屏 → 远程解锁 → 卸载
         run: |
           $ErrorActionPreference = 'Stop'

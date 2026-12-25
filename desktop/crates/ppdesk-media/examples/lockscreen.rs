@@ -1,5 +1,6 @@
 //! 锁屏控制的整机测试（只在一次性的测试机上跑：会锁屏，并输入参数给的密码解锁）：
 //! `lockscreen <密码> <输出目录>`。先装好锁屏服务。走主程序同样的抓屏入口和键鼠通道。
+//! 密码写 `-`：不解锁（真机上不知道密码时用），只试输入几个字符再删掉，不按回车，也不保存桌面截图；结束后电脑保持锁屏。
 
 #[cfg(not(windows))]
 fn main() {
@@ -42,7 +43,9 @@ fn main() {
         println!("{name}：{}x{}，路径 {}", f.width, f.height, cap.path());
     };
     sleep(1500);
-    save("1-before.pgm");
+    if password != "-" {
+        save("1-before.pgm");
+    }
 
     let ok = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).status().unwrap();
     println!("LockWorkStation {ok}");
@@ -107,6 +110,16 @@ fn main() {
     if flat() {
         settle("5-password");
     }
+    if password == "-" {
+        "abc123".chars().for_each(|c| tap(c.to_ascii_uppercase() as u16, false));
+        sleep(800);
+        save("5-typed.pgm");
+        (0..6).for_each(|_| tap(0x08, false));
+        sleep(800);
+        save("6-cleared.pgm");
+        println!("试输入完成，未解锁");
+        return;
+    }
     for c in password.chars() {
         assert!(c.is_ascii_alphanumeric());
         tap(c.to_ascii_uppercase() as u16, c.is_ascii_uppercase());
@@ -121,6 +134,15 @@ fn main() {
     }
     if ppdesk_lock::locked() {
         save("7-still-locked.pgm");
+        // 诊断：登录页没有列出用户时，点左下角「切换用户」看用户会不会出来
+        for (i, op) in
+            [Op::Move { x: 84, y: 723 }, Op::Button { b: 0, down: true }, Op::Button { b: 0, down: false }].into_iter().enumerate()
+        {
+            println!("诊断输入 {i}：{}", InputClient::default().send(op));
+            sleep(150);
+        }
+        sleep(5000);
+        save("8-switch-user.pgm");
     }
     wait("解锁", 1, &|| !ppdesk_lock::locked());
     wait("画面切回普通抓屏", 10, &|| cap.path() != "锁屏代理");
